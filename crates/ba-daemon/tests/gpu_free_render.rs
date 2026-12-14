@@ -98,6 +98,7 @@ fn cycles_device(stream: &mut ba_protocol::transport::Stream) -> String {
 
 fn client_scenario(socket: &Path, root: &Path) {
     let mut stream = connect(socket);
+    camera_free_views(&mut stream, root);
     ok(
         &mut stream,
         "session.reset",
@@ -300,4 +301,68 @@ fn gpu_free_daemon_never_touches_the_gpu() {
     );
     client_result.expect("client scenario failed");
     let _ = fs::remove_dir_all(&root);
+}
+
+/// A clean, camera-less editor must stay that way even through script.run's
+/// shared RNA handle table or a render error after installing a viewpoint.
+fn camera_free_views(stream: &mut ba_protocol::transport::Stream, root: &Path) {
+    ok(stream, "session.reset", json!({"width":32,"height":32}));
+    let state = |s: &mut ba_protocol::transport::Stream| {
+        let info = ok(s, "session.info", json!({"digest":true,"producer":true}));
+        let scene = ok(
+            s,
+            "script.run",
+            json!({"code":"return [D.objects.length,D.cameras.length,C.scene.camera,C.scene.frame_current,D.is_dirty]"}),
+        );
+        json!([
+            info["dirty"],
+            info["digest"],
+            info["producer"],
+            scene["result"]
+        ])
+    };
+    let copy = |s: &mut ba_protocol::transport::Stream, name: &str| {
+        let path = root.join(name);
+        ok(s, "session.save", json!({"path":path,"copy":true}));
+        fs::read(path).unwrap()
+    };
+    let bytes = copy(stream, "before.blend");
+    let before = state(stream);
+    assert_eq!(before[0], false);
+    assert_eq!(before[3], json!([0, 0, null, 1, false]));
+    let view = json!({"location":[0,-4,2],"target":[0,0,0]});
+    let result = ok(
+        stream,
+        "script.run",
+        json!({"params":{"path":root.join("adhoc.png"),"view":view},"code":r#"
+        const r = await ba.render.frame({path:params.path,view:params.view,engine:"CYCLES",samples:1});
+        return r.camera_source;
+    "#}),
+    );
+    assert_eq!(result["result"], "view");
+    assert!(result.get("changed").is_none(), "{result}");
+    assert_eq!(before, state(stream));
+    expect_gpu_free_error(
+        stream,
+        "render.contact_sheet",
+        json!({"views":[view],"preset":"workbench"}),
+    );
+    assert_eq!(before, state(stream));
+    for bad in [
+        json!({"location":[1,2,3],"target":[1,2,3]}),
+        json!({"location":[null,0,0],"target":[0,0,0]}),
+        json!({"location":[1,2,3],"target":[0,0,0],"lens":0}),
+    ] {
+        let error = call(stream, "render.contact_sheet", json!({"views":[view,bad]}))
+            .error
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert!(error.fix_hint.is_some(), "{error:?}");
+        assert!(error.message.contains("views[1]"), "{error:?}");
+    }
+    assert_eq!(before, state(stream));
+    assert!(
+        bytes == copy(stream, "after.blend"),
+        "view render changed serialized scene bytes"
+    );
 }

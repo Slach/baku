@@ -278,13 +278,33 @@ fn preview_result() -> Value {
     })
 }
 
+fn view_schema(tile: bool) -> Value {
+    let vector = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let mut schema = json!({
+        "type":"object","required":["location","target"],"additionalProperties":false,
+        "description":"Ad hoc world-space perspective: location:[x,y,z] looks along camera -Z at target:[x,y,z]. Optional lens in mm (50), up (world +Z, +Y at the poles), clip_start and clip_end. No scene camera needed or retained. Omit camera.",
+        "properties":{
+            "location":vector, "target":vector, "up":vector,
+            "lens":{"type":"number","minimum":1,"default":50},
+            "clip_start":{"type":"number","minimum":0.000001,"default":0.1},
+            "clip_end":{"type":"number","minimum":0.000001,"default":1000}
+        }
+    });
+    if tile {
+        schema["properties"]["label"] = json!({"type":"string","maxLength":200});
+        schema["properties"]["frame"] =
+            json!({"type":"integer","minimum":-1048574,"maximum":1048574});
+    }
+    schema
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
             name: "render.frame".into(),
             category: "render".into(),
             summary: "Render a still or preview. Compare to a reference for alignment and lighting cues.".into(),
-            description: "Overrides (width, height, percentage, samples, engine, camera, file_format, film_transparent) and the rendered frame are restored after the call; persistent scene settings are unchanged.\nIn a GPU session the call takes a machine-wide GPU slot itself; call it directly, not inside a GPU lock script.\nGPU allocation failure fails the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result.".into(),
+            description: "For a custom viewpoint without scene edits, pass view:{location:[0,-5,2],target:[0,0,0],lens:50} instead of camera.\nOverrides (width, height, percentage, samples, engine, camera, file_format, film_transparent) and the rendered frame are restored after the call; persistent scene settings are unchanged.\nIn a GPU session the call takes a machine-wide GPU slot itself; call it directly, not inside a GPU lock script.\nGPU allocation failure fails the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result.".into(),
             side_effects: "Writes one image file to disk.".into(),
             cost_hint: "Grows with resolution, samples and scene complexity; preview presets are cheap.".into(),
             params_schema: json!({
@@ -302,6 +322,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "percentage": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Resolution percentage override."},
                     "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "description": "Render-samples override."},
                     "engine": {"type": "string", "enum": ["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"], "description": "Engine override; preset scene only."},
+                    "view": view_schema(false),
                     "camera": {"type": "string", "minLength": 1, "description": "Camera object to render through; scene.camera and camera-bound markers are restored afterwards."},
                     "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Output format override (default: the scene's, which must be one of these); preset scene only, as the preview presets always write PNG."},
                     "film_transparent": {"type": "boolean", "description": "Transparent-film override."},
@@ -329,12 +350,16 @@ pub fn specs() -> Vec<CommandSpec> {
                     "samples": {"type": "integer", "description": "Samples rendered with (override, preset's, else the scene's); absent for Workbench in preset scene."},
                     "simplify_subdiv": {"type": ["integer", "null"], "description": "Preview presets: Simplify subdivision level forced for this call; null when the preset turned Simplify off."},
                     "file_format": {"type": "string", "description": "Format written: the file_format param, else the scene's."},
-                    "camera": {"type": ["string", "null"], "description": "Camera rendered through; null only when the scene has none."},
-                    "camera_source": {"type": ["string", "null"], "enum": ["override", "marker", "scene", null], "description": "Where camera came from: the camera param, the camera-bound timeline marker active at the frame, or scene.camera."},
+                    "camera": {"type": ["string", "null"], "description": "Camera object name, or null for an ad hoc view or no camera."},
+                    "camera_source": {"type": ["string", "null"], "enum": ["override", "marker", "scene", "view", null], "description": "Where camera came from: an ad hoc view, the camera param, the camera-bound timeline marker active at the frame, or scene.camera."},
                     "reference": reference_result(),
                 }),
             ),
             examples: vec![
+                CommandExample {
+                    params: json!({"view":{"location":[0,-5,2],"target":[0,0,0],"lens":50},"preset":"workbench"}),
+                    note: "Custom viewpoint without scene edits.".into()
+                },
                 CommandExample {
                     params: json!({"preset": "workbench", "frame": 1}),
                     note: "Small workbench check of framing and layout at frame 1".into()
@@ -367,13 +392,17 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.contact_sheet".into(),
             category: "render".into(),
             summary: "Labelled grid of shots, cameras, frames or images. → render.sequence: every frame.".into(),
-            description: "Source order without shots/frames/count/labels_from_markers: shots when timeline markers have cameras bound; else, when the scene has several cameras, one tile per camera at the current frame, labelled with the camera; else 8 frames sampled across the frame range when an action exists; else the current frame.\nVariant grids: one variant per frame, camera switched by camera-bound timeline markers, properties keyed CONSTANT.\nTiles are rendered with as few render calls as possible; tiling and labels are composed in Rust.\nUnset tile_width and tile_height make the sheet 1024 pixels wide with tiles of the scene's aspect, and the tiles shrink so the composed sheet fits 1536x1300 however many rows the grid has (past that an image is downscaled before it is read, so the pixels cost tokens and show nothing); a tile_width or tile_height you pass is used exactly.\nUse render.frame for a single still.\nSprite sheet: {frames, cols, gutter: 0, label_position: \"none\", alpha: true} with film_transparent; cells gives each frame's rectangle.".into(),
+            description: "For multi-angle inspection use views:[{label:\"Hero\",location:[0,-5,2],target:[0,0,0],lens:50}, ...] instead of adding scene cameras.\nSource order without shots/frames/count/labels_from_markers: shots when timeline markers have cameras bound; else, when the scene has several cameras, one tile per camera at the current frame, labelled with the camera; else 8 frames sampled across the frame range when an action exists; else the current frame.\nVariant grids: one variant per frame, camera switched by camera-bound timeline markers, properties keyed CONSTANT.\nTiles are rendered with as few render calls as possible; tiling and labels are composed in Rust.\nUnset tile_width and tile_height make the sheet 1024 pixels wide with tiles of the scene's aspect, and the tiles shrink so the composed sheet fits 1536x1300 however many rows the grid has (past that an image is downscaled before it is read, so the pixels cost tokens and show nothing); a tile_width or tile_height you pass is used exactly.\nUse render.frame for a single still.\nSprite sheet: {frames, cols, gutter: 0, label_position: \"none\", alpha: true} with film_transparent; cells gives each frame's rectangle.".into(),
             side_effects: "Writes the sheet PNG, its cells.json sidecar and temporary per-tile files; overrides resolution (and samples, engine, simplify in the preview presets) and the current frame during the call, then restores them.".into(),
             cost_hint: "One render per tile; grows with tile count, tile size and preset.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "detail": crate::detail_param("render timings, the tile layout, sheet statistics, the shot report and the rest of the cache report; the path, preview, the cells.json sidecar, source, size, grid, frames, cache counts and warnings stay."),
+                    "views": {
+                        "type":"array","minItems":1,"maxItems":512,"items":view_schema(true),
+                        "description":"Inspect custom 3D viewpoints in order without editing the scene or creating cameras yourself. Each entry: {location:[x,y,z],target:[x,y,z],lens?,up?,clip_start?,clip_end?,label?,frame?}. Defaults: current frame, 50 mm, label above each tile. Replaces shots, frames, labels and images."
+                    },
                     "images": {
                         "title": "Existing PNG/JPEG files to tile instead of rendering",
                         "anyOf": [
@@ -456,7 +485,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "label_position": {"type": "string", "enum": ["over", "above", "none"], "description": "Resolved label placement."},
                     "preset": {"type": "string", "enum": ["scene", "workbench", "wireframe", "eevee_fast", "eevee_full"]},
                     "engine": {"type": "string", "description": "Render engine the tiles used."},
-                    "source": {"type": "string", "enum": ["shots", "cameras", "frames", "still"], "description": "What the tiles show; absent with images."},
+                    "source": {"type": "string", "enum": ["shots", "cameras", "frames", "still", "views"], "description": "What the tiles show; absent with images."},
                     "tile_width": {"type": "integer", "description": "Resolved tile width in pixels."},
                     "tile_height": {"type": "integer", "description": "Resolved tile height in pixels."},
                     "label_scale": {"type": "integer", "description": "Pixel-font scale used, auto-sized when label_scale was 0."},
@@ -490,6 +519,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 "additionalProperties": false
             }),
             examples: vec![
+                CommandExample {
+                    params: json!({"views":[{"label":"Hero","location":[0,-5,2],"target":[0,0,0],"lens":50},{"label":"Top","location":[0,0,6],"target":[0,0,0]}],"preset":"workbench"}),
+                    note: "Custom 3D angles without adding scene cameras.".into()
+                },
                 CommandExample {
                     params: json!({"path": "/tmp/sheet.png", "frames": [1, 24]}),
                     note: "Two frames tiled into one review sheet".into()

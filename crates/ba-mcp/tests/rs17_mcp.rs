@@ -1789,6 +1789,19 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
         let schema = input_schema(spec);
         let props = &schema["properties"];
         for (key, value) in spec_root_properties(&spec.params_schema) {
+            if matches!(
+                (spec.name.as_str(), key.as_str()),
+                ("render.frame", "view") | ("render.contact_sheet", "views")
+            ) {
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                assert!(
+                    ba_spec::describe::short_value(spec, "")["example"]
+                        .get(&key)
+                        .is_some()
+                );
+                continue;
+            }
             if JOB_OPTION_KEYS.contains(&key.as_str()) {
                 continue;
             }

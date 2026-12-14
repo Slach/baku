@@ -108,6 +108,8 @@ pub fn check(cmd: &str, params: &Value, schema: &Value) -> Result<(), Invalid> {
     }
     let fix = fix_for(cmd, params, schema);
     let hint = match fix.as_ref() {
+        None if matches!(cmd, "render.frame" | "render.contact_sheet") && errs.iter().any(|e| e.starts_with("params.view")) =>
+            "Each view needs distinct location and target arrays of three finite numbers; use a nonzero up vector, lens >= 1 mm and 0.000001 <= clip_start < clip_end.".into(),
         Some(fix) if fix.get("accepted").is_some() => {
             // details.fix.accepted as it is: every parameter name, or every value of an enum.
             let accepted: Vec<String> = fix["accepted"]

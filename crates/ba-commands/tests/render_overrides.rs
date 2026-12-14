@@ -65,7 +65,16 @@ fn render_overrides_leave_the_scene_unchanged() {
     let out = dir.join("frame.png").to_string_lossy().into_owned();
 
     let mut call = |cmd: &str, params: Value| -> Result<Value, CommandError> {
-        let res = handlers.dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)?;
+        let before = (state.mirror.revision(), state.dirty);
+        let res = handlers.dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs);
+        if params.get("view").is_some() || params.get("views").is_some() {
+            assert_eq!(
+                (state.mirror.revision(), state.dirty),
+                before,
+                "{cmd}: {res:?}"
+            );
+        }
+        let res = res?;
         let errors = ba_spec::validate_params(&res, &specs.get(cmd).unwrap().result_schema);
         assert!(
             errors.is_empty(),
@@ -116,6 +125,70 @@ fn render_overrides_leave_the_scene_unchanged() {
         json!({"path": out, "frame": 1, "camera": "CamG"})
     );
     assert_eq!(centre_colour(&out), 1, "override beats the marker");
+    // Local Cycles exercises the guard on the author itself. The top-down
+    // pole must match CamG, despite the blue camera bound at this frame.
+    let green = std::fs::read(&out).unwrap();
+    let pose = json!({"location":[100,0,10],"target":[100,0,0],"lens":50});
+    let describe = json!({"code":"return [D.objects.length,D.cameras.length,C.scene.camera.name,C.scene.timeline_markers[0].camera.name,C.scene.frame_current,D.is_dirty]"});
+    let ids = ok!("script.run", describe.clone())["result"].clone();
+    let fingerprint = json!({"producer":true,"digest":true});
+    let before = ok!("session.info", fingerprint.clone());
+    let adhoc = ok!("render.frame", json!({"path":out,"frame":1,"view":pose}));
+    assert_eq!(adhoc["camera_source"], "view");
+    assert!(adhoc["camera"].is_null());
+    assert_eq!(centre_colour(&out), 1);
+    assert!(
+        std::fs::read(&out).unwrap() == green,
+        "view must match an equivalent named camera"
+    );
+
+    let sheet = ok!(
+        "render.contact_sheet",
+        json!({
+            "views":[{"location":[200,0,10],"target":[200,0,0],"frame":3,"label":"Blue"},
+                {"location":[0,0,10],"target":[0,0,0],"label":"Red"},
+                {"location":[100,0,10],"target":[100,0,0],"frame":2,"label":"Green"},
+                {"location":[300,0,10],"target":[300,0,0],"frame":2,"label":"Black"}],
+            "cols":2,"tile_width":64,"tile_height":64,"path":dir.join("views.png"),"warmup":true,"detail":true
+        })
+    );
+    assert_eq!(sheet["source"], "views");
+    assert_eq!(sheet["frames"], json!([3, 1, 2, 2]));
+    let cells: Value =
+        serde_json::from_slice(&std::fs::read(sheet["cells"].as_str().unwrap()).unwrap()).unwrap();
+    let pixels = image::open(dir.join("views.png")).unwrap().to_rgb8();
+    for (i, label) in ["Blue", "Red", "Green", "Black"].iter().enumerate() {
+        let cell = &cells["cells"][i];
+        assert_eq!(cell["label"], *label);
+        let rect = &cell["rect"];
+        let centre = |axis: usize| rect[axis].as_u64().unwrap() as u32 + 32;
+        let rgb = pixels.get_pixel(centre(0), centre(1)).0;
+        let expected = [[0, 0, 255], [255, 0, 0], [0, 255, 0], [0, 0, 0]][i];
+        assert!(
+            rgb.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 3),
+            "{label}: {rgb:?}"
+        );
+    }
+    assert_eq!(ok!("script.run", describe.clone())["result"], ids);
+    let after = ok!("session.info", fingerprint.clone());
+    for key in ["producer", "digest", "dirty"] {
+        assert_eq!(before[key], after[key], "view sheet changed {key}");
+    }
+    // Workbench is unavailable here: fail after the camera has been installed.
+    for (cmd, params) in [
+        ("render.frame", json!({"preset":"workbench","view":pose})),
+        (
+            "render.contact_sheet",
+            json!({"preset":"workbench","views":[pose]}),
+        ),
+    ] {
+        assert_eq!(call(cmd, params).unwrap_err().code, ErrorCode::InvalidState);
+        assert_eq!(ok!("script.run", describe.clone())["result"], ids);
+        let after = ok!("session.info", fingerprint.clone());
+        for key in ["producer", "digest", "dirty"] {
+            assert_eq!(before[key], after[key], "{cmd} changed {key}");
+        }
+    }
     let markers = ok!(
         "script.run",
         json!({"code": "return C.scene.timeline_markers.map(m => ({name: m.name, camera: m.camera ? m.camera.name : null}))"})

@@ -449,7 +449,7 @@ pub fn validate_tool_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The MCP inputSchema of a command: every parameter of the registry schema with
+/// The MCP inputSchema of a command: the listed parameters of the registry schema with
 /// its type, kept no stricter than the registry schema so any call the daemon
 /// accepts stays valid.
 ///
@@ -473,6 +473,17 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
     };
     merge_root_alternatives(&mut root, false);
     if let Some(Value::Object(props)) = root.get_mut("properties") {
+        // ba_describe shows custom perspectives. The open input schema
+        // accepts them without expanding every caller's tools/list.
+        match spec.name.as_str() {
+            "render.frame" => {
+                props.remove("view");
+            }
+            "render.contact_sheet" => {
+                props.remove("views");
+            }
+            _ => {}
+        }
         for key in JOB_OPTION_KEYS {
             props.remove(key);
         }

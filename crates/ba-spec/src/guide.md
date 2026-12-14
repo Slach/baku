@@ -64,9 +64,11 @@ The loop
   3. Keep Psychoscript ES modules as source. Use snapshot.save before risky edits, snapshot.diff
      and snapshot.restore {name} or {steps:-1}. Keep hero assets separate from per-shot .blends
      (session.save {path}) so retakes only need changed shots or frame ranges.
-  4. Review Hero, Macro Close-Up, Side Silhouette and Ground Contact in one render.contact_sheet
-     {path,cols:2,preset:"workbench"}. With four cameras and no camera-bound markers, it tiles
-     all four at the current frame (label_position:"above" by default). Fix defects before rendering.
+  4. Inspect multiple custom 3D viewpoints without creating cameras or modifying the scene:
+     await ba.render.contact_sheet({path,cols:2,preset:"workbench",views:[{label:"Hero",location,target,lens:50},{label:"Top",location:[0,0,6],target}]})
+     Each view can set frame (default current); label_position:"above". Omit views to tile existing shots or cameras.
+     One angle: await ba.render.frame({path,view:{location:[0,-5,2],target:[0,0,0]}}).
+     World XYZ, 50 mm lens, up:[0,0,1] (+Y at the poles), clip_start:0.1, clip_end:1000 by default.
      For disk grids use {path,images:["target.png","round3.png"]} instead of PIL; inspect cells.json.
   5. Submit render.sequence {out_dir,frame_start,frame_end,background:true}, then job.wait {job_id}.
      After success use ba edit conform for PNG shots, holds and WAV trim/fade/pad. Save changes,

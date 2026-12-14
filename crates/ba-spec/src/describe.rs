@@ -62,8 +62,16 @@ pub fn short_text(spec: &CommandSpec, more: &str) -> String {
 /// shows one).
 fn parts(spec: &CommandSpec, more: usize) -> (String, Option<&CommandExample>) {
     let room = SHORT_MAX_BYTES.saturating_sub(first_sentence(&spec.summary).len() + more + 3);
-    let shortest = spec.examples.iter().map(example_bytes).min().unwrap_or(0);
-    let signature = signature(spec, room.saturating_sub(shortest).max(MIN_SIGNATURE_BYTES));
+    // Viewpoints are discoverable here rather than in the wire catalogue.
+    // Reserve room for the concrete vector syntax even on a long sheet signature.
+    let reserve = match spec.name.as_str() {
+        "render.frame" | "render.contact_sheet" => {
+            spec.examples.first().map(|e| example_bytes(e) + 16)
+        }
+        _ => spec.examples.iter().map(example_bytes).min(),
+    }
+    .unwrap_or(0);
+    let signature = signature(spec, room.saturating_sub(reserve).max(MIN_SIGNATURE_BYTES));
     let left = room.saturating_sub(signature.len());
     let example = spec
         .examples
@@ -84,8 +92,8 @@ fn example_bytes(example: &CommandExample) -> usize {
     "e.g. \n".len() + example.params.to_string().len() + note
 }
 
-/// `name a:str b=1 c?:int[mm] mode=x|y -> {k1,k2,…}`: required parameters first, then those
-/// the first example uses, then the rest. Job options (background, priority, job_name) are
+/// `name a:str b=1 c?:int[mm] mode=x|y -> {k1,k2,…}`: required parameters first, then the
+/// sheet's sources and dimensions, then those the first example uses, then the rest. Job options (background, priority, job_name) are
 /// left out (every command but job.* takes them). Past `budget` bytes the remaining parameters
 /// are listed by name only, then counted.
 pub fn signature(spec: &CommandSpec, budget: usize) -> String {
@@ -107,9 +115,28 @@ pub fn signature(spec: &CommandSpec, budget: usize) -> String {
         .enumerate()
         .filter(|(_, name)| !JOB_OPTION_KEYS.contains(&name.as_str()))
         .collect();
+    // A views example cannot also use images or frames. Keep alternate
+    // sources and the destination visible even in the guide's narrow form.
+    let sheet_keys = [
+        "path",
+        "views",
+        "images",
+        "frames",
+        "tile_width",
+        "tile_height",
+        "cols",
+    ];
     names.sort_by_key(|(position, name)| {
         (
             !required.contains(name),
+            if spec.name == "render.contact_sheet" {
+                sheet_keys
+                    .iter()
+                    .position(|k| *k == name.as_str())
+                    .unwrap_or(usize::MAX)
+            } else {
+                0
+            },
             !in_example.contains(name),
             *position,
         )
