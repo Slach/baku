@@ -80,6 +80,28 @@ fn capture_reads_c_stdio_and_restores_the_console() {
     assert_eq!(details["degraded_messages"].as_array().unwrap().len(), 1);
     // fd 1 points at the original target again.
     assert!(same_file(before));
+    // A still uses the resolved frame, even when no frame number is printed.
+    let out = run_captured(|| {
+        clog_stderr(b"Error: Shadow buffer full (8100 pages requested, 4096 available)\n");
+        Ok(json!({"frame": -7, "warnings": ["CPU fallback"]}))
+    })
+    .unwrap();
+    assert_eq!(out["warnings"][0], "CPU fallback");
+    assert_eq!(out["warnings"].as_array().unwrap().len(), 2);
+    let warning = &out["degraded_warnings"][0];
+    assert_eq!(warning["frame"], -7, "{out}");
+    assert!(
+        warning["message"]
+            .as_str()
+            .unwrap()
+            .contains("8100 pages requested")
+    );
+    assert!(
+        warning["fix_hint"]
+            .as_str()
+            .unwrap()
+            .contains("Shadow Pool")
+    );
     // The capture file is gone from the scratch dir.
     let prefix = format!("render-console-{}-", std::process::id());
     let left: Vec<_> = std::fs::read_dir(ba_protocol::scratch_dir())

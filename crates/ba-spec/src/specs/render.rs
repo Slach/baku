@@ -78,6 +78,7 @@ fn still_result_schema(extra: Value) -> Value {
     );
     props.insert("stats".into(), stats_schema());
     props.insert("warnings".into(), render_warnings_schema());
+    props.insert("degraded_warnings".into(), degraded_warnings_schema(false));
     props.insert("preview".into(), preview_result());
     if let Value::Object(extra) = extra {
         props.extend(extra);
@@ -130,6 +131,37 @@ fn shot_cache_schema() -> Value {
 
 fn render_warnings_schema() -> Value {
     json!({"type": "array", "items": {"type": "string"}, "description": "Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. an image MCP could not attach). No judgement of image content: read stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
+}
+
+fn strict_warnings_schema() -> Value {
+    json!({
+        "type": "boolean", "default": false,
+        "description": "Fail with BLENDER_ERROR on severe render degradation (e.g. EEVEE Shadow buffer full). Files are kept; details.degraded_warnings identifies the affected frames and details.result holds the render result. Ordinary warnings do not fail the call."
+    })
+}
+
+fn degraded_warnings_schema(sequence: bool) -> Value {
+    let mut properties = json!({
+        "message": {"type":"string", "description":"Blender's console diagnostic."},
+        "fix_hint": {"type":"string", "description":"How to fix the cause before rendering again."}
+    });
+    let mut required = vec!["message", "fix_hint"];
+    if sequence {
+        properties["frame_start"] =
+            json!({"type":"integer", "description":"First frame in the affected render chunk."});
+        properties["frame_end"] =
+            json!({"type":"integer", "description":"Last frame in that chunk, inclusive."});
+        properties["frame_step"] = json!({"type":"integer", "minimum":1});
+        required.extend(["frame_start", "frame_end", "frame_step"]);
+    } else {
+        properties["frame"] = json!({"type":"integer", "description":"Rendered frame."});
+        required.push("frame");
+    }
+    json!({
+        "type":"array",
+        "description":"Severe console warnings that can mean missing shadows, lighting or passes. Up to 20 diagnostics, deduplicated within each rendered frame or chunk. Absent when none were detected.",
+        "items":{"type":"object", "properties":properties, "required":required, "additionalProperties":false}
+    })
 }
 
 fn first_render_schema() -> Value {
@@ -311,6 +343,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "frame": {"type": "integer", "description": "Frame to render. Defaults to scene.frame_current."},
+                    "strict_warnings": strict_warnings_schema(),
                     "preset": preset_schema(),
                     "path": {
                         "type": "string",
@@ -596,6 +629,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Frame rate used when encoding the MP4. Defaults to the scene's frame rate (fps / fps_base)."},
                     "audio": {"type": "string", "minLength": 1, "description": "Audio file (WAV, FLAC, MP3, AAC, ...) muxed into the video as AAC, padded with silence or cut at the last frame: exactly as long as the video, to the sample, both from time 0; no limiter or loudness normalisation. Needs encode_mp4."},
                     "device": device_schema(),
+                    "strict_warnings": strict_warnings_schema(),
                     "encode_mp4": {
                         "title": "MP4 file path (not a bool)",
                         "type": "string",
@@ -656,6 +690,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3, "description": "[width, height, percentage] the frames rendered at (overrides, else the scene's)."},
                     "device": {"type": "string", "description": "Cycles compute backend (CPU, CUDA, OPTIX, ...), or GPU for EEVEE and Workbench."},
                     "warnings": render_warnings_schema(),
+                    "degraded_warnings": degraded_warnings_schema(true),
                     "blank_frames": {"type": "array", "items": {"type": "integer"}, "description": "Frames whose image has no variance (nothing rendered, or a flat frame): the ones worth looking at. Absent when none are."},
                     "more": {"type": "object", "description": "What the compact result left out and the call that returns it."}
                 },

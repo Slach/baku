@@ -24,7 +24,7 @@
 // device) plus pure-Rust imaging; no Python is involved.
 
 mod views;
-use super::render_console::run_captured;
+use super::render_console::{self, run_captured};
 use crate::{CommandContext, HandlerRegistry};
 use ba_imaging::sequence::{frame_from_file_name, wildcard_match};
 use ba_protocol::{CommandError, ErrorCode};
@@ -4607,6 +4607,14 @@ pub fn handle_sequence(
     ctx: &mut CommandContext<'_>,
     params: &Value,
 ) -> Result<Value, CommandError> {
+    render_console::run_with_chunks(|console| render_sequence(ctx, params, console))
+}
+
+fn render_sequence(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+    console: &mut render_console::Console,
+) -> Result<Value, CommandError> {
     let started = Instant::now();
     let eng = ctx.engine;
     // One clear per command: a failure in one chunk's style modules stops the sequence.
@@ -4814,23 +4822,26 @@ pub fn handle_sequence(
             }
         }
         let t0 = Instant::now();
-        let (res, intervals) = render_sequence_run(
-            eng,
-            run,
-            step,
-            [width, height, percentage, samples],
-            stage,
-            on_timed_frame,
-        )
-        .map_err(|mut error| {
-            // Native write failures should identify the public frame, not a
-            // transient staging file which has already been cleaned up.
-            error.message = error.message.replace(
-                stage.to_string_lossy().as_ref(),
-                out_dir.to_string_lossy().as_ref(),
-            );
-            error
-        })?;
+        let (res, intervals) = console
+            .chunk(run, step, || {
+                render_sequence_run(
+                    eng,
+                    run,
+                    step,
+                    [width, height, percentage, samples],
+                    stage,
+                    on_timed_frame,
+                )
+            })
+            .map_err(|mut error| {
+                // Native write failures should identify the public frame, not a
+                // transient staging file which has already been cleaned up.
+                error.message = error.message.replace(
+                    stage.to_string_lossy().as_ref(),
+                    out_dir.to_string_lossy().as_ref(),
+                );
+                error
+            })?;
         check_freestyle_script_error()?;
         chunks.push(json!({
             "frame_start": res.frame_start,
@@ -5015,9 +5026,26 @@ pub fn handle_sequence(
 // Registration
 // --------------------------------------------------------------------------- //
 
+/// Apply strictness once in the submitting session. The GPU worker returns its
+/// ordinary result: a completed but degraded image is not a failed worker.
+fn dispatch(
+    ctx: &mut CommandContext<'_>,
+    p: &Value,
+    op: crate::render_executor::Operation,
+    local: crate::HandlerFn,
+) -> Result<Value, CommandError> {
+    if p["strict_warnings"] == true {
+        let mut request = p.clone();
+        request["strict_warnings"] = json!(false);
+        let result = dispatch_render(ctx, &request, op, local)?;
+        return render_console::strict(result, p);
+    }
+    dispatch_render(ctx, p, op, local)
+}
+
 /// Choose a process without enumerating devices in the editor. Explicit
 /// CPU and a CPU Cycles scene stay local. File-only sheets need no engine.
-fn dispatch(
+fn dispatch_render(
     ctx: &mut CommandContext<'_>,
     p: &Value,
     op: crate::render_executor::Operation,
@@ -5073,7 +5101,7 @@ fn dispatch(
     // subframe. It isn't covered by the tile digest. Put it back on both
     // success and error before a mirror can accept another patch.
     let subframe = rna_f64(ctx.engine, "scene.frame_subframe").filter(|v| *v != 0.);
-    let result = run_captured(|| local(ctx, p));
+    let result = local(ctx, p);
     if let Some(old) = subframe
         && rna_f64(ctx.engine, "scene.frame_subframe") != Some(old)
     {
@@ -5091,7 +5119,7 @@ pub fn register(reg: &mut HandlerRegistry) {
             ctx,
             p,
             crate::render_executor::Operation::Frame,
-            handle_frame,
+            |ctx, p| run_captured(|| handle_frame(ctx, p)),
         )
         .map_err(|e| with_gpu_free_retry(e, "render.frame"))
     });
@@ -5100,7 +5128,7 @@ pub fn register(reg: &mut HandlerRegistry) {
             ctx,
             p,
             crate::render_executor::Operation::Sheet,
-            handle_contact_sheet,
+            |ctx, p| run_captured(|| handle_contact_sheet(ctx, p)),
         )
         .map_err(|e| with_gpu_free_retry(e, "render.contact_sheet"))
     });

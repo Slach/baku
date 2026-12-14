@@ -8,7 +8,9 @@
 //! lights, shadows or geometry). Render handlers therefore run with fds 1 and 2 redirected to an
 //! unlinked scratch file (Unix and Windows: Blender writes through the C runtime on both);
 //! afterwards the text is copied to the daemon log unchanged and the known
-//! lines become result warnings, or a BLENDER_ERROR when GPU memory ran out. A render that failed
+//! lines become result warnings. Severe diagnostics include a frame or chunk and a fix;
+//! strict_warnings turns these into BLENDER_ERROR after publication. GPU memory exhaustion
+//! is always a BLENDER_ERROR. A render that failed
 //! because the GPU ran out of memory (Cycles: "Out of memory in CUDA queue enqueue ...") gets the
 //! same out-of-memory hint and details instead of the generic BLENDER_ERROR hint.
 
@@ -40,15 +42,35 @@ const OUT_OF_MEMORY_MARKERS: &[&str] = &[
 ];
 
 /// EEVEE errors that degrade the frame without an allocation failure.
-const DEGRADED_MARKERS: &[&str] = &[
-    "Shadow buffer full",
-    "Too many shadow updates",
-    "Reached max shadow updates",
-    "Too many lights",
-    "Too many AOVs",
-    "Too many irradiance grids",
-    "Malformed irradiance grid data",
-];
+fn degradation_hint(line: &str) -> Option<&'static str> {
+    const SHADOW_HINT: &str = "Shadows may be missing. Increase EEVEE's Shadow Pool Size (scene.eevee.shadow_pool_size) if VRAM permits, or reduce the number of shadow-casting lights, then render again.";
+    const UPDATE_HINT: &str =
+        "Reduce the number of shadow-casting lights or moving shadow casters, then render again.";
+    const FIXES: &[(&str, &str)] = &[
+        ("Shadow buffer full", SHADOW_HINT),
+        ("Too many shadow updates", UPDATE_HINT),
+        ("Reached max shadow updates", UPDATE_HINT),
+        (
+            "Too many lights",
+            "Disable or combine lights to fit EEVEE's light limit, then render again.",
+        ),
+        (
+            "Too many AOVs",
+            "Remove unused AOVs from the view layer, then render again.",
+        ),
+        (
+            "Too many irradiance grids",
+            "Reduce the number of irradiance volume probes and rebake indirect lighting.",
+        ),
+        (
+            "Malformed irradiance grid data",
+            "Clear and rebake the irradiance volume probes before rendering again.",
+        ),
+    ];
+    FIXES
+        .iter()
+        .find_map(|(marker, hint)| line.contains(marker).then_some(*hint))
+}
 
 /// At most this many distinct console lines are reported per call.
 const MAX_MESSAGES: usize = 20;
@@ -94,30 +116,61 @@ fn failed_out_of_memory(error: CommandError, report: &ConsoleReport) -> CommandE
 pub(crate) struct ConsoleReport {
     pub out_of_memory: Vec<String>,
     pub degraded: Vec<String>,
+    degraded_warnings: Vec<Value>,
+    truncated: bool,
 }
 
 impl ConsoleReport {
     fn is_empty(&self) -> bool {
         self.out_of_memory.is_empty() && self.degraded.is_empty()
     }
-}
 
-/// Pick the GPU allocation and EEVEE error lines out of captured console text.
-pub(crate) fn scan(text: &str) -> ConsoleReport {
-    let mut report = ConsoleReport::default();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let bucket = if OUT_OF_MEMORY_MARKERS.iter().any(|m| line.contains(m)) {
-            &mut report.out_of_memory
-        } else if DEGRADED_MARKERS.iter().any(|m| line.contains(m)) {
-            &mut report.degraded
-        } else {
-            continue;
-        };
-        if bucket.len() < MAX_MESSAGES && !bucket.iter().any(|seen| seen == line) {
-            bucket.push(line.to_string());
+    /// Deduplicate plain warnings across the command, but keep the same diagnostic
+    /// in two different chunks: both ranges need review.
+    fn read(&mut self, text: &str, affected: Option<Affected>) {
+        let first = self.degraded_warnings.len();
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let bucket = if OUT_OF_MEMORY_MARKERS.iter().any(|m| line.contains(m)) {
+                &mut self.out_of_memory
+            } else if let Some(hint) = degradation_hint(line) {
+                if let Some(scope) = affected
+                    && !self.degraded_warnings[first..]
+                        .iter()
+                        .any(|w| w["message"] == line)
+                {
+                    if self.degraded_warnings.len() < MAX_MESSAGES {
+                        self.degraded_warnings.push(scope.warning(line, hint));
+                    } else {
+                        self.truncated = true;
+                    }
+                }
+                &mut self.degraded
+            } else {
+                continue;
+            };
+            if bucket.len() < MAX_MESSAGES && !bucket.iter().any(|seen| seen == line) {
+                bucket.push(line.to_string());
+            }
         }
     }
-    report
+}
+
+#[derive(Clone, Copy)]
+enum Affected {
+    Frame(i64),
+    Chunk { start: i32, end: i32, step: i32 },
+}
+
+impl Affected {
+    fn warning(self, message: &str, fix_hint: &str) -> Value {
+        match self {
+            Self::Frame(frame) => json!({ "frame":frame, "message":message, "fix_hint":fix_hint }),
+            Self::Chunk { start, end, step } => json!({
+                "frame_start":start, "frame_end":end, "frame_step":step,
+                "message":message, "fix_hint":fix_hint,
+            }),
+        }
+    }
 }
 
 /// Merge a console report into a render result: degraded lines become warnings, allocation
@@ -137,6 +190,12 @@ pub(crate) fn apply(
         .chain(&report.degraded)
         .map(|line| format!("Blender reported during the render: {line}"))
         .collect();
+    if !report.degraded_warnings.is_empty() {
+        out["degraded_warnings"] = Value::Array(report.degraded_warnings);
+    }
+    if report.truncated {
+        lines.push(format!("Only the first {MAX_MESSAGES} degraded warnings are listed. Check the daemon log for further affected chunks."));
+    }
     if let Some(Value::Array(existing)) = out.get_mut("warnings") {
         existing.extend(lines.drain(..).map(Value::String));
     } else if let Some(obj) = out.as_object_mut() {
@@ -161,17 +220,103 @@ pub(crate) fn apply(
     })))
 }
 
-/// Run a render handler with the console captured, then report what Blender printed.
-///
-/// Public so `tests/render_console_capture.rs`, its own test binary, can exercise the fd
-/// redirection in isolation: it redirects the process-wide fds 1 and 2.
+/// Enforce policy on the finished result, after staging files have been published.
+/// Only severe console diagnostics count, never e.g. a CPU fallback or a cache miss.
+pub(super) fn strict(mut result: Value, params: &Value) -> Result<Value, CommandError> {
+    let Some(first) = result["degraded_warnings"]
+        .as_array()
+        .and_then(|rows| rows.first())
+    else {
+        return Ok(result);
+    };
+    let location = match first.get("frame") {
+        Some(frame) => format!("frame {frame}"),
+        None => format!(
+            "chunk {}..{} (step {})",
+            first["frame_start"], first["frame_end"], first["frame_step"]
+        ),
+    };
+    let error = CommandError::new(
+        ErrorCode::BlenderError,
+        format!(
+            "Render degraded at {location} (strict_warnings); files were written: {}",
+            first["message"].as_str().unwrap_or_default()
+        ),
+    )
+    .with_hint(first["fix_hint"].as_str().unwrap_or_default());
+    if result.get("out_dir").is_some() && !crate::compact::wants_detail(params) {
+        crate::compact::compact("render.sequence", params, &mut result);
+    }
+    let mut details =
+        json!({"strict_warnings":true, "degraded_warnings":result["degraded_warnings"]});
+    details["result"] = result;
+    Err(error.with_details(details))
+}
+
+/// Record byte boundaries in the same capture file, not "Fra:" lines: EEVEE's
+/// buffered printf can arrive after the next progress line. A run may be only
+/// part of the requested range when ba_frames is repairing cache misses.
+pub(super) struct Console {
+    capture: Option<Capture>,
+    chunks: Vec<(std::ops::Range<usize>, Affected)>,
+}
+
+impl Console {
+    pub(super) fn chunk<T>(&mut self, run: &[i32], step: i32, render: impl FnOnce() -> T) -> T {
+        let Some(capture) = &self.capture else {
+            return render();
+        };
+        let start = capture.position();
+        let result = render();
+        if let (Some(from), Some(to)) = (start, capture.position()) {
+            self.chunks.push((
+                from..to,
+                Affected::Chunk {
+                    start: run[0],
+                    end: run[run.len() - 1],
+                    step,
+                },
+            ));
+        }
+        result
+    }
+}
+
+pub(super) fn run_with_chunks(
+    f: impl FnOnce(&mut Console) -> Result<Value, CommandError>,
+) -> Result<Value, CommandError> {
+    let mut console = Console {
+        capture: Capture::start(),
+        chunks: Vec::new(),
+    };
+    let result = f(&mut console);
+    let bytes = console.capture.map(Capture::finish).unwrap_or_default();
+    let mut report = ConsoleReport::default();
+    let mut pos = 0;
+    for (range, scope) in console.chunks {
+        // A short read should never turn a best-effort diagnostic into a panic.
+        if range.start < pos || range.end < range.start || range.end > bytes.len() {
+            break;
+        }
+        report.read(&String::from_utf8_lossy(&bytes[pos..range.start]), None);
+        report.read(&String::from_utf8_lossy(&bytes[range.clone()]), Some(scope));
+        pos = range.end;
+    }
+    let frame = result
+        .as_ref()
+        .ok()
+        .and_then(|out| out["frame"].as_i64())
+        .map(Affected::Frame);
+    report.read(&String::from_utf8_lossy(&bytes[pos..]), frame);
+    apply(result, report)
+}
+
+/// Run a still or sheet with the console captured. Public so the isolated
+/// `tests/render_console_capture.rs` binary can exercise the fd redirection.
 pub fn run_captured(
     f: impl FnOnce() -> Result<Value, CommandError>,
 ) -> Result<Value, CommandError> {
-    let capture = Capture::start();
-    let result = f();
-    let text = capture.map(Capture::finish).unwrap_or_default();
-    apply(result, scan(&text))
+    run_with_chunks(|_| f())
 }
 
 /// fds 1 and 2 pointed at a scratch file; restored on finish or drop.
@@ -231,14 +376,14 @@ impl Capture {
     }
 
     /// Restore the console, copy the captured text to it (the daemon log) and return it.
-    fn finish(mut self) -> String {
+    fn finish(mut self) -> Vec<u8> {
         restore(&mut self.saved);
         let mut bytes = Vec::new();
         if self.file.seek(SeekFrom::Start(0)).is_ok() {
             let _ = self.file.read_to_end(&mut bytes);
         }
         copy_to_console(&bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
+        bytes
     }
 }
 
@@ -274,7 +419,7 @@ impl Capture {
     }
 
     /// Restore the console, copy the captured text to it (the daemon log) and return it.
-    fn finish(mut self) -> String {
+    fn finish(mut self) -> Vec<u8> {
         restore(&mut self.saved);
         let mut bytes = Vec::new();
         if unsafe { libc::lseek64(self.fd, 0, libc::SEEK_SET) } >= 0 {
@@ -294,7 +439,18 @@ impl Capture {
             }
         }
         copy_to_console(&bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
+        bytes
+    }
+}
+
+impl Capture {
+    fn position(&self) -> Option<usize> {
+        flush_all();
+        #[cfg(unix)]
+        let offset = self.file.metadata().ok()?.len();
+        #[cfg(windows)]
+        let offset = unsafe { libc::lseek64(self.fd, 0, libc::SEEK_CUR) };
+        usize::try_from(offset).ok()
     }
 }
 
@@ -350,6 +506,12 @@ fn flush_all() {
 mod tests {
     use super::*;
 
+    fn scan(text: &str) -> ConsoleReport {
+        let mut report = ConsoleReport::default();
+        report.read(text, Some(Affected::Frame(263)));
+        report
+    }
+
     const EEVEE_SHADOW_OOM: &str = "Fra:263 Mem:812.00M | Rendering 24 / 24 samples\n\
         Error: Could not allocate shadow atlas. Most likely out of GPU memory.\n\
         Error: Shadow buffer full, may result in missing shadows and lower performance. (4096 / 4096)\n";
@@ -380,6 +542,7 @@ mod tests {
         assert!(err.message.contains("shadow atlas"), "{}", err.message);
         let details = err.details.unwrap();
         assert_eq!(details["gpu_out_of_memory"], true);
+        assert_eq!(details["result"]["degraded_warnings"][0]["frame"], 263);
         assert_eq!(details["result"]["path"], "/tmp/f.png");
         assert_eq!(details["result"]["warnings"].as_array().unwrap().len(), 2);
     }
@@ -425,6 +588,62 @@ mod tests {
             .with_details(json!({"gpu_out_of_memory": true, "worker": 1}));
         let kept = apply(Err(forwarded), ConsoleReport::default()).unwrap_err();
         assert_eq!(kept.fix_hint.as_deref(), Some("worker hint"));
+    }
+
+    #[test]
+    fn strict_ignores_ordinary_warnings_and_preserves_worker_compaction() {
+        let params = json!({"strict_warnings":true, "out_dir":"/frames"});
+        let mut out = json!({"warnings":["CPU fallback"],"out_dir":"/frames","frames":[{"frame":3, "is_blank":true}],"chunks":[]});
+        assert_eq!(strict(out.clone(), &params).unwrap(), out);
+        let mut report = ConsoleReport::default();
+        report.read(
+            "Error: Too many AOVs",
+            Some(Affected::Chunk {
+                start: 3,
+                end: 3,
+                step: 1,
+            }),
+        );
+        out = apply(Ok(out), report).unwrap();
+        crate::compact::compact(
+            "render.sequence",
+            &json!({"strict_warnings":false,"out_dir":"/frames"}),
+            &mut out,
+        );
+        let err = strict(out, &params).unwrap_err();
+        assert!(err.message.contains("chunk 3..3"));
+        let result = &err.details.unwrap()["result"];
+        assert_eq!(result["blank_frames"], json!([3]));
+        assert_eq!(result["more"]["params"]["strict_warnings"], true);
+        assert_eq!(result["warnings"][0], "CPU fallback");
+    }
+
+    #[test]
+    fn repeated_warnings_are_bounded_and_say_when_more_chunks_were_affected() {
+        let mut report = ConsoleReport::default();
+        for frame in 0..=MAX_MESSAGES as i32 {
+            report.read(
+                "Shadow buffer full",
+                Some(Affected::Chunk {
+                    start: frame,
+                    end: frame,
+                    step: 1,
+                }),
+            );
+        }
+        let out = apply(Ok(json!({})), report).unwrap();
+        assert_eq!(
+            out["degraded_warnings"].as_array().unwrap().len(),
+            MAX_MESSAGES
+        );
+        let warnings = out["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(
+            warnings[1]
+                .as_str()
+                .unwrap()
+                .contains("further affected chunks")
+        );
     }
 
     #[test]
