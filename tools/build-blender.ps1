@@ -338,7 +338,14 @@ if ($null -ne $mxItem -and ($mxItem.Attributes -band [System.IO.FileAttributes]:
     $mxTmp = "$mxLibs.real"
     if (Test-Path -LiteralPath $mxTmp) { Remove-Item -LiteralPath $mxTmp -Recurse -Force }
     Copy-Item -LiteralPath $mxTarget -Destination $mxTmp -Recurse -Force
-    [System.IO.Directory]::Delete($mxLibs, $false)
+    # CMake can create a file symlink to a directory. Unlink by the type of
+    # the reparse point, not its target, and never recurse through the link.
+    if ($mxItem -is [System.IO.DirectoryInfo]) {
+        [System.IO.Directory]::Delete($mxLibs, $false)
+    } else {
+        [System.IO.File]::Delete($mxLibs)
+    }
+    if (Test-Path -LiteralPath $mxLibs) { throw "MaterialX link still exists: $mxLibs" }
     Move-Item -LiteralPath $mxTmp -Destination $mxLibs
 }
 
