@@ -9,8 +9,7 @@
 # local cold build calls it - and builds/installs, with ccache when CCACHE names it. A
 # Python/GL/X11/Vulkan-free OpenUSD is built there through tools/build-usd-nopy.sh.
 #
-# The release workflow's cache key must hash BOTH build-blender.sh and build-usd-nopy.sh (and the
-# kernel fetcher); the recipe hashes below make a stale key visible in the log.
+# The release plan hashes the complete recipe in .github/release/lib-recipe-key.sh.
 #
 # usage: tools/ci-build-lib.sh <install dir>
 # Environment: BA_CI_SRC (sources and build tree; default $RUNNER_TEMP/src), CCACHE, JOBS.
@@ -27,24 +26,7 @@ case "$(uname -s)" in
 esac
 mkdir -p "$src"
 
-recipe_sha() {
-  if command -v sha256sum > /dev/null 2>&1; then
-    sha256sum "$1" | awk '{ print $1 }'
-  else
-    shasum -a 256 "$1" | awk '{ print $1 }'
-  fi
-}
-
-# The whole library recipe as one digest, over exactly these three files. The release workflow's
-# library cache key must hash the same set: a key that leaves out build-usd-nopy.sh reuses a
-# Blender dependency tree whose OpenUSD inputs (tarball digest, patches, options) differ from the
-# ones this run builds, and a key that leaves out the kernel fetcher reuses kernels of another
-# version. Both lines below are printed so a stale key is visible in the log.
-for f in build-blender.sh build-usd-nopy.sh fetch-cycles-kernels.sh; do
-  echo "recipe $f sha256 $(recipe_sha "$here/$f")"
-done
-recipe_key="$(for f in build-blender.sh build-usd-nopy.sh fetch-cycles-kernels.sh; do recipe_sha "$here/$f"; done | recipe_sha /dev/stdin)"
-echo "lib recipe key sha256 $recipe_key"
+echo "lib recipe key sha256 ${LIB_RECIPE_KEY:-not set (local build)}"
 git init -q "$src/blender"
 git -C "$src/blender" remote add origin https://projects.blender.org/blender/blender.git
 git -C "$src/blender" fetch -q --depth 1 origin "$commit"
@@ -77,7 +59,8 @@ fi
 # overlay through tools/build-usd-nopy.sh with LIBDIR_OVERLAY, BLENDER_LIBDIR and PATCHDIR under
 # $src, so CI and a developer build cannot take different code paths or discover different trees.
 repo="$(cd "$here/.." && pwd)"
-BLENDER_SRC_ROOT="$src" BLENDER_DIR="$src/blender" BLENDER_LIBDIR="$libs" \
+# Keep the release-cache recipe independent of opt-in local Metal experiments.
+BAKU_METAL_M5=0 BLENDER_SRC_ROOT="$src" BLENDER_DIR="$src/blender" BLENDER_LIBDIR="$libs" \
   BLENDER_BUILD_DIR="$src/build" BAKU_LIB_DIR="$install" \
   BAKU_PATCH="$repo/patches/blender-5.4-ba-lib.patch" \
   JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN)}" \

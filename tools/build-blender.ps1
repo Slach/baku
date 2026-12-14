@@ -339,12 +339,23 @@ foreach ($file in 'baku.dll','baku.lib','include\ba_shim.h','include\ba_shim_fre
 $mxLibs = Join-Path $prefix 'materialx\libraries'
 $mxItem = Get-Item -LiteralPath $mxLibs -Force -ErrorAction SilentlyContinue
 if ($null -ne $mxItem -and ($mxItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-    $mxTarget = $mxItem.Target
-    if ($mxTarget -is [array]) { $mxTarget = $mxTarget[0] }
+    # PowerShell can return an NT (\??\) or extended (\\?\) junction target.
+    $mxTarget = @($mxItem.Target)[0] -replace '^(\\\?\?\\|\\\\\?\\)', ''
+    if (-not $mxTarget) { throw "Cannot resolve MaterialX link: $mxLibs" }
+    if (-not [IO.Path]::IsPathRooted($mxTarget)) {
+        $mxTarget = Join-Path (Split-Path -Parent $mxLibs) $mxTarget
+    }
     $mxTmp = "$mxLibs.real"
     if (Test-Path -LiteralPath $mxTmp) { Remove-Item -LiteralPath $mxTmp -Recurse -Force }
     Copy-Item -LiteralPath $mxTarget -Destination $mxTmp -Recurse -Force
-    [System.IO.Directory]::Delete($mxLibs, $false)
+    # CMake can create a file symlink to a directory. Unlink by the type of
+    # the reparse point, not its target, and never recurse through the link.
+    if ($mxItem -is [System.IO.DirectoryInfo]) {
+        [System.IO.Directory]::Delete($mxLibs, $false)
+    } else {
+        [System.IO.File]::Delete($mxLibs)
+    }
+    if (Test-Path -LiteralPath $mxLibs) { throw "MaterialX link still exists: $mxLibs" }
     Move-Item -LiteralPath $mxTmp -Destination $mxLibs
 }
 
