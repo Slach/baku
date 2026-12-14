@@ -284,3 +284,17 @@ Each daemon model opens fresh daemons per trial in the trial's own runtime direc
 Filled in as the suite lands; see the list at the end of this file.
 
 - Each `render.sequence` frame is compared with a cold `render.frame` in B (M-REN-1). EEVEE runs through `render.frame` (scene settings, i.e. eevee_full fidelity) and `render.frame` preview presets / contact sheets (all three preview modes).
+
+### Hair guide geometry — `tests/pbt_hair_gpu.rs`
+
+- **P-HAIR-GPU-1**: moving head poses round-trip world and bind coordinates.
+- **P-HAIR-GPU-2**: a translating sphere and moving edge can cross strictly
+  between two clear samples. Detect either traversal and certify a separated pass.
+- **P-HAIR-GPU-3**: rest-frame increments of coiled guides are unit
+  quaternions; a collapsed edge is invalid.
+- **P-HAIR-GPU-4**: an incomplete or truncated PC2 stream fails; a complete
+  carrier has the declared point count, byte length and little-endian fields.
+
+The GPU-free properties do not instantiate a device. The ignored
+`ba-hair-gpu/tests/gpu_hair.rs` test exercises real hardware, including hard
+length projection, swept segment checks and repeatable output on one device.

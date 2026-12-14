@@ -334,6 +334,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-hair-gpu"
+version = "0.4.30"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
 name = "ba-imaging"
 version = "0.4.30"
 dependencies = [
@@ -403,6 +413,7 @@ dependencies = [
  "ba-farm",
  "ba-fluid-gpu",
  "ba-frames",
+ "ba-hair-gpu",
  "ba-imaging",
  "ba-mcp",
  "ba-protocol",

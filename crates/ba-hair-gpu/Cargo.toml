@@ -1,0 +1,21 @@
+[package]
+name = "ba-hair-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Guide-strand rod dynamics and Blender point-cache playback for Baku"
+publish = false
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.30"
+thiserror.workspace = true
+wgpu = "30"
+
+[dev-dependencies]
+anyhow.workspace = true
+pollster = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

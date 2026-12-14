@@ -375,6 +375,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-hair-gpu"
+version = "0.4.30"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
 name = "ba-imaging"
 version = "0.4.30"
 dependencies = [
