@@ -27,7 +27,7 @@
 # already present, refused when it neither applies nor reverses, and its sha256 built into the
 # library, which ba_lib_patch() reports), BLENDER_CONFIGURE_ONLY=1 (stop after cmake),
 # BAKU_SCAN_ONLY=1 (run only the Python-free gate against the existing install),
-# BAKU_METAL_M5=0 (macOS: build the Baku-only control from a fresh Blender checkout).
+# BAKU_METAL_M5=1 (macOS: apply the candidate Metal layer on a fresh Blender checkout).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -469,7 +469,7 @@ fi
 METAL_PATCH="${REPO_ROOT}/patches/blender-5.4-metal-m5.patch"
 PATCH_SERIES=("$PATCH_FILE")
 if [ "$PLATFORM_LIBS" = macos_arm64 ]; then
-  case "${BAKU_METAL_M5:-1}" in
+  case "${BAKU_METAL_M5:-0}" in
     1) PATCH_SERIES+=("$METAL_PATCH") ;;
     0) ;;
     *) echo "BAKU_METAL_M5 must be 0 or 1" >&2; exit 1 ;;

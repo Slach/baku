@@ -27,9 +27,9 @@ including OpenUSD. `BAKU_SCAN_ONLY=1` repeats the installation gate.
    RNA registration, headless render, #194 triangle guard and missing-pipeline error,
    and Python-free build changes. With 5.4's delayed audio recording, sample counters
    and the final short audio packet must use the recording lock and frame state.
-2. `blender-5.4-metal-m5.patch` is the macOS-only layer. The installer applies the
-   concatenation and stamps its SHA-256. Use `BAKU_METAL_M5=0` for the control build
-   and its tests. Start with a fresh tree when changing variants. The layer changes
+2. `blender-5.4-metal-m5.patch` is the opt-in macOS layer. The installer applies the
+   concatenation and stamps its SHA-256. Export `BAKU_METAL_M5=1` for both the
+   candidate build and its tests. The default is the 5.4 control. Start with a fresh tree when changing variants. The layer changes
    the packed state and shadow kernel argument list; Linux and Windows use stock
    precompiled kernels and must never apply it.
 
@@ -38,6 +38,20 @@ Validate either series against a clean source without modifying the checkout:
 ```sh
 cat patches/blender-5.4-{ba-lib,metal-m5}.patch | git -C "$BLENDER_DIR" apply --check -
 ```
+
+## Validation on M5 Max
+
+The opt-in layer waits for specialized pipelines before starting headless samples.
+Switching from generic to optimized kernels during a frame caused large, intermittent
+differences in the first production frame. With the wait, three 30-frame candidate
+renders agreed within one 16-bit step. The cost is longer first use on some scenes.
+
+Warm steady-frame times in ms (stock 5.4 → candidate): hair 34.57 → 17.93,
+324-material volume 174.55 → 126.27, Thin Ice 1267.14 → 1176.01. All 30 hair
+regression frames completed. Against an equally synchronized control, max differences
+were 1/255, 4/65535 and 1/65535 respectively. Against stock's asynchronous default,
+the maxima were 13/255, 1367/65535 and 5608/65535. This is not bit-exact; the layer
+stays opt-in while those differences are reviewed. No M4 speedup is claimed.
 
 ## Ryan Vogel's series
 
@@ -59,7 +73,7 @@ against the same 5.4 build before treating any difference as a speed/quality win
 | 07 `59cf1110d51` | drain-only main and space-aware shadow compaction | Reuse state moves; keep split reserve and forced shadow compaction under pressure. |
 | 08 `6baa9d09069` | packed path / shadow state | 64/48-byte static assertions; hot queue keys remain separate. |
 | 09 `94d448d5147` | skip unused normal for single-hit Metal SSS | Keep full initialization of volume closures; avoid partial initialization in shared code. |
-| 39 `234aceb1e6d` | archive retention, overlapping blocking PSOs, uniform specialization | Bound retention override, omit unrelated cache fields. |
+| 39 `234aceb1e6d` | archive retention, overlapping blocking PSOs, uniform specialization | Bound retention override, omit unrelated cache fields. Queue both levels before waiting in headless renders; switching pipelines during frame 305 changed pixels depending on compile timing. |
 
 | # skipped | Reason |
 | --- | --- |

@@ -15,7 +15,7 @@ fn session_info_reports_the_libs_patch() {
     let patches = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../patches");
     let mut hash = Sha256::new();
     hash.update(std::fs::read(patches.join("blender-5.4-ba-lib.patch")).unwrap());
-    if cfg!(target_os = "macos") && std::env::var("BAKU_METAL_M5").as_deref() != Ok("0") {
+    if cfg!(target_os = "macos") && std::env::var("BAKU_METAL_M5").as_deref() == Ok("1") {
         hash.update(std::fs::read(patches.join("blender-5.4-metal-m5.patch")).unwrap());
     }
     let want = format!("{:x}", hash.finalize());

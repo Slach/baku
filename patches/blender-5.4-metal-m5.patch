@@ -44,7 +44,7 @@ index c515973..0eab338 100644
    /* ------------------------------------------------------------------ */
    /* low-level memory management */
 diff --git a/intern/cycles/device/metal/device_impl.mm b/intern/cycles/device/metal/device_impl.mm
-index 7a1315e..93ef9f4 100644
+index 7a1315e..397a7f4 100644
 --- a/intern/cycles/device/metal/device_impl.mm
 +++ b/intern/cycles/device/metal/device_impl.mm
 @@ -85,7 +85,10 @@ MetalDevice::MetalDevice(const DeviceInfo &info, Stats &stats, Profiler &profile
@@ -115,12 +115,20 @@ index 7a1315e..93ef9f4 100644
        MetalDeviceKernels::wait_for_all();
  
        metal_printf("Back-end compilation finished in %.1f seconds (%s)",
-@@ -960,8 +965,19 @@ void MetalDevice::optimize_for_scene(Scene *scene)
-    * existing "optimize_for_scene" request in flight. */
+@@ -956,29 +961,29 @@ void MetalDevice::optimize_for_scene(Scene *scene)
+     specialization_level = (MetalPipelineType)min(specialization_level, PSO_SPECIALIZED_INTERSECT);
+   }
+ 
+-  /* For responsive rendering, specialize the kernels in the background, and only if there isn't an
+-   * existing "optimize_for_scene" request in flight. */
++  /* A headless render must not switch from generic to specialized kernels mid-frame.
++   * Their floating-point paths can diverge, making the first frame depend on when
++   * compilation finishes. Enqueue both levels before waiting, as for benchmark warm-up. */
++  const bool blocking_pso_build = (headless && scene->params.background) ||
++                                  getenv("CYCLES_METAL_PROFILING") ||
++                                  MetalDeviceKernels::is_benchmark_warmup();
    int this_device_id = this->device_id;
    auto specialize_kernels_fn = ^() {
-+    const bool blocking_pso_build = (getenv("CYCLES_METAL_PROFILING") ||
-+                                     MetalDeviceKernels::is_benchmark_warmup());
 +    const double starttime = time_dt();
 +    /* Queue all specialization levels first so intersect, shade, and any in-flight generic
 +     * compiles overlap across the full ShaderCache worker pool before waiting once. */
@@ -136,6 +144,24 @@ index 7a1315e..93ef9f4 100644
      }
    };
  
+-  /* In normal use, we always compile the specialized kernels in the background. */
+-  bool specialize_in_background = true;
+-
+-  /* Block if a per-kernel profiling is enabled (ensure steady rendering rate). */
+-  if (getenv("CYCLES_METAL_PROFILING") != nullptr) {
+-    specialize_in_background = false;
+-  }
+-
+-  /* Block during benchmark warm-up to ensure kernels are cached prior to the observed run. */
+-  if (MetalDeviceKernels::is_benchmark_warmup()) {
+-    specialize_in_background = false;
+-  }
+-
+-  if (specialize_in_background) {
++  if (!blocking_pso_build) {
+     if (MetalDeviceKernels::num_incomplete_specialization_requests() == 0) {
+       dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
+                      specialize_kernels_fn);
 diff --git a/intern/cycles/device/metal/kernel.mm b/intern/cycles/device/metal/kernel.mm
 index eb9949c..d07e448 100644
 --- a/intern/cycles/device/metal/kernel.mm
