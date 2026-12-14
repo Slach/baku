@@ -6,6 +6,7 @@
 //! read. A refresh never blesses a path it has not seen; an input without a
 //! load-time stamp fails closed.
 use crate::eligibility::{self, Rna};
+use crate::file_rollback;
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::{BlenderEngine, rna};
 use serde_json::json;
@@ -22,11 +23,15 @@ const MAX_PATTERN_FILES: usize = 8192;
 /// A cache directory with more entries than this fails closed.
 const MAX_DIR_ENTRIES: usize = 8192;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Inputs {
-    /// Every external path the scene can read, by path: images sharing one
-    /// file cost one stamp. A path without a load-time stamp is unverified.
+    /// Ordinary inputs by path: images sharing one file cost one stamp.
+    /// A path without a load-time stamp is unverified.
     files: BTreeMap<PathBuf, State>,
+    /// A numbered still may become a sequence on the very next script line.
+    /// Its sibling receipts belong to that Image.session_uid, not to the
+    /// global file table: they never authorize another image or filepath.
+    sequences: BTreeMap<i64, Sequence>,
     /// The id that names each path, so an error points at the scene.
     labels: BTreeMap<PathBuf, String>,
     /// External kinds that exist but name no file we can check (fail closed).
@@ -54,6 +59,93 @@ enum State {
     Unverified,
     /// A cache or bake directory, by the files it held at load.
     Dir(Vec<(OsString, Stamp)>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boundary {
+    Import,
+    ScriptLoad(Option<i64>),
+    Refresh,
+    Reload(i64),
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct Frame {
+    identity: (u64, u64, u64),
+    stamp: file_rollback::Stamp,
+}
+
+impl Frame {
+    fn read(path: &Path) -> Option<Self> {
+        // Both checks reject symbolic links. Identity also catches a
+        // replacement that preserves bytes and modification time.
+        let identity = file_rollback::file_identity(path)?;
+        let stamp = file_rollback::stamp(path).ok()?;
+        (file_rollback::file_identity(path)? == identity).then_some(Self { identity, stamp })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Sequence {
+    anchor: PathBuf,
+    frames: std::sync::Arc<BTreeMap<PathBuf, Option<Frame>>>,
+    /// Only set while the image uses SEQUENCE. A still reads just its anchor.
+    active: Option<(String, i64)>,
+}
+
+impl Sequence {
+    fn capture(anchor: PathBuf) -> Option<Self> {
+        let paths = expand_path(&anchor, 1, true)?;
+        let frames = paths
+            .into_iter()
+            .map(|path| {
+                let receipt = Frame::read(&path);
+                (path, receipt)
+            })
+            .collect();
+        Some(Self {
+            anchor,
+            frames: std::sync::Arc::new(frames),
+            active: None,
+        })
+    }
+
+    fn verify(&self) -> Result<(), CommandError> {
+        let Some((label, duration)) = &self.active else {
+            return Ok(());
+        };
+        // A warm worker can skip the RNA scan. Check membership here too;
+        // Blender often reports duration 1 even for a longer sequence.
+        let paths = expand_path(&self.anchor, *duration, true)
+            .ok_or_else(|| invalid(format!("{label}: cannot verify an external input")))?;
+        for path in paths {
+            if !self.frames.contains_key(&path) {
+                return Err(input_error(label, &path, "unverified file or path change"));
+            }
+        }
+        // Walk the original list, not only today's directory entries: a
+        // deleted or renamed sibling must not disappear from verification.
+        for (path, before) in self.frames.iter() {
+            if before.is_none() || Frame::read(path) != *before {
+                return Err(input_error(
+                    label,
+                    path,
+                    "sequence frame changed, missing or unreadable",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn input_error(label: &str, path: &Path, reason: &str) -> CommandError {
+    let name = if label.is_empty() {
+        path.display().to_string()
+    } else {
+        format!("{label}: {}", path.display())
+    };
+    invalid(format!("{name}: {reason}"))
+        .with_details(json!({"inputs":[{"path":path,"reason":reason,"id":label}]}))
 }
 
 fn invalid(reason: impl Into<String>) -> CommandError {
@@ -120,25 +212,95 @@ fn dir_stamp(path: &Path) -> State {
     State::Dir(stamps)
 }
 
+/// Blender assigns new session UIDs on reopening an atomic preimage.
+/// Match by full ID name *only* at that boundary, never during an edit.
+/// Keep the original frame hashes: reopening must not bless changed bytes.
+#[cfg(feature = "script")]
+pub(crate) struct InputSnapshot {
+    inputs: Inputs,
+    names: BTreeMap<String, i64>,
+}
+
+#[cfg(feature = "script")]
+impl InputSnapshot {
+    fn image_ids() -> Result<BTreeMap<String, i64>, CommandError> {
+        let data = rna::root(0).map_err(|e| invalid(e.message))?;
+        let mut r = Rna::default();
+        let mut ids = BTreeMap::new();
+        for image in r.items(data, "images").map_err(invalid)? {
+            ids.insert(
+                r.text(image, "name_full").map_err(invalid)?,
+                r.int(image, "session_uid").map_err(invalid)?,
+            );
+        }
+        Ok(ids)
+    }
+
+    pub(crate) fn restore(mut self) -> Result<Inputs, CommandError> {
+        let mut original = std::mem::take(&mut self.inputs.sequences);
+        for (name, uid) in Self::image_ids()? {
+            if let Some(old) = self.names.get(&name)
+                && let Some(sequence) = original.remove(old)
+            {
+                self.inputs.sequences.insert(uid, sequence);
+            }
+        }
+        Ok(self.inputs)
+    }
+}
+
 impl Inputs {
+    #[cfg(feature = "script")]
+    pub(crate) fn checkpoint_sequences(&self) -> Result<Option<InputSnapshot>, CommandError> {
+        if self.sequences.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(InputSnapshot {
+            inputs: self.clone(),
+            names: InputSnapshot::image_ids()?,
+        }))
+    }
+
     /// Only the load boundary can introduce a verified path. A later
     /// scan sees file names, but cannot know which bytes Blender read.
     pub fn rebase(&mut self, eng: &BlenderEngine) -> Result<(), CommandError> {
         self.files.clear();
+        self.sequences.clear();
         self.imported(eng)
     }
     pub fn imported(&mut self, eng: &BlenderEngine) -> Result<(), CommandError> {
-        self.rescan(eng, true)
+        self.rescan(eng, Boundary::Import)
+    }
+    /// An RNA load scans the whole scene. Only its return value tells us
+    /// which image the script loaded; another may just have had its path set.
+    #[cfg(feature = "script")]
+    pub(crate) fn rna_loaded(
+        &mut self,
+        eng: &BlenderEngine,
+        value: &rna::Value,
+    ) -> Result<(), CommandError> {
+        let image = if value.tag == rna::HANDLE
+            && crate::mirror::descriptor(value.num).is_some_and(|ty| ty["name"] == "Image")
+        {
+            Some(
+                Rna::default()
+                    .int(value.num, "session_uid")
+                    .map_err(invalid)?,
+            )
+        } else {
+            None
+        };
+        self.rescan(eng, Boundary::ScriptLoad(image))
     }
     pub fn refresh(&mut self, eng: &BlenderEngine) -> Result<(), CommandError> {
-        self.rescan(eng, false)
+        self.rescan(eng, Boundary::Refresh)
     }
-    fn rescan(&mut self, eng: &BlenderEngine, import: bool) -> Result<(), CommandError> {
+    fn rescan(&mut self, eng: &BlenderEngine, boundary: Boundary) -> Result<(), CommandError> {
         let blend = PathBuf::from(eng.file_path());
         self.inspection_error = Some("Could not resolve external render inputs".into());
-        let found = crate::mirror::with_scope(|| scan(&blend).map_err(invalid))
+        let found = crate::mirror::with_scope(|| scan(&blend, self).map_err(invalid))
             .inspect_err(|e| self.inspection_error = Some(e.message.clone()))?;
-        self.adopt(blend, found, import);
+        self.adopt(blend, found, boundary);
         self.inspection_error = None;
         Ok(())
     }
@@ -160,20 +322,43 @@ impl Inputs {
         self.verify()
     }
 
-    fn adopt(&mut self, blend: PathBuf, found: Found, import: bool) {
+    fn adopt(&mut self, blend: PathBuf, mut found: Found, boundary: Boundary) {
+        let mut sequences = BTreeMap::new();
+        for image in found.numbered {
+            let receipt = if boundary == Boundary::Reload(image.uid)
+                || (boundary == Boundary::ScriptLoad(Some(image.uid))
+                    && !self.sequences.contains_key(&image.uid))
+            {
+                Sequence::capture(image.anchor)
+            } else {
+                self.sequences.remove(&image.uid)
+            };
+            if let Some(mut sequence) = receipt {
+                sequence.active = image.active;
+                sequences.insert(image.uid, sequence);
+            } else if let Some((label, _)) = image.active {
+                found.unverified.insert(label);
+            }
+        }
+        self.sequences = sequences;
         self.blend = (!blend.as_os_str().is_empty()).then_some(blend);
         let mut files = BTreeMap::new();
         let mut labels = BTreeMap::new();
         for (label, path) in found.files.into_iter().chain(found.dirs) {
-            let state = self.files.remove(&path).unwrap_or_else(|| {
-                if import {
-                    load(&path)
-                } else {
-                    State::Unverified
-                }
-            });
-            labels.entry(path.clone()).or_insert(label);
-            files.entry(path).or_insert(state);
+            let image = found.image_ids.get(&label).copied();
+            if let Boundary::Reload(uid) = boundary
+                && image == Some(uid)
+            {
+                files.insert(path.clone(), load(&path));
+            } else {
+                let state = self.files.remove(&path).unwrap_or_else(|| match boundary {
+                    Boundary::Import => load(&path),
+                    Boundary::ScriptLoad(target) if image == target => load(&path),
+                    _ => State::Unverified,
+                });
+                files.entry(path.clone()).or_insert(state);
+            }
+            labels.entry(path).or_insert(label);
         }
         self.files = files;
         self.labels = labels;
@@ -188,7 +373,18 @@ impl Inputs {
     /// happens, before the program can write the file.
     pub fn loaded(&mut self, path: &Path) {
         let path = self.resolve_loaded(path);
-        self.files.insert(path.clone(), load(&path));
+        let mut member = false;
+        for sequence in self.sequences.values_mut() {
+            if sequence.active.is_some()
+                && let Some(frame) = std::sync::Arc::make_mut(&mut sequence.frames).get_mut(&path)
+            {
+                *frame = Frame::read(&path);
+                member = true;
+            }
+        }
+        if !member || self.files.contains_key(&path) {
+            self.files.insert(path.clone(), load(&path));
+        }
     }
 
     fn resolve_loaded(&self, path: &Path) -> PathBuf {
@@ -220,26 +416,12 @@ impl Inputs {
         }
         let blend = self.blend.clone().unwrap_or_default();
         let inspected = crate::mirror::with_scope(|| {
-            let image = Rna::default().text(h, "name_full").map_err(invalid)?;
-            Ok((image, scan(&blend).map_err(invalid)?))
+            let uid = Rna::default().int(h, "session_uid").map_err(invalid)?;
+            Ok((uid, scan(&blend, self).map_err(invalid)?))
         });
-        let (image, found) = match inspected {
-            Ok(v) => v,
-            Err(e) => {
-                self.inspection_error = Some(e.message);
-                return;
-            }
-        };
-        let label = format!("image {image}");
-        let adopted: Vec<PathBuf> = found
-            .files
-            .iter()
-            .filter(|(name, _)| *name == label)
-            .map(|(_, path)| path.clone())
-            .collect();
-        self.adopt(blend, found, false);
-        for path in adopted {
-            self.files.insert(path.clone(), load(&path));
+        match inspected {
+            Ok((uid, found)) => self.adopt(blend, found, Boundary::Reload(uid)),
+            Err(e) => self.inspection_error = Some(e.message),
         }
     }
 
@@ -284,19 +466,26 @@ impl Inputs {
                 .get(path)
                 .map(String::as_str)
                 .unwrap_or_default();
-            let name = if label.is_empty() {
-                path.display().to_string()
-            } else {
-                format!("{label}: {}", path.display())
-            };
-            return Err(invalid(format!("{name}: {reason}"))
-                .with_details(json!({"inputs":[{"path":path,"reason":reason,"id":label}]})));
+            return Err(input_error(label, path, reason));
+        }
+        for sequence in self.sequences.values() {
+            sequence.verify()?;
         }
         Ok(())
     }
 
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
-        self.files.keys().map(PathBuf::as_path)
+        self.files
+            .keys()
+            .chain(
+                self.sequences
+                    .values()
+                    .filter(|sequence| sequence.active.is_some())
+                    .flat_map(|sequence| sequence.frames.keys()),
+            )
+            .map(PathBuf::as_path)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -308,8 +497,16 @@ impl Inputs {
 // The dependency walk
 // --------------------------------------------------------------------------- //
 
+struct NumberedImage {
+    uid: i64,
+    anchor: PathBuf,
+    active: Option<(String, i64)>,
+}
+
 #[derive(Default)]
 struct Found {
+    numbered: Vec<NumberedImage>,
+    image_ids: BTreeMap<String, i64>,
     files: Vec<(String, PathBuf)>,
     dirs: Vec<(String, PathBuf)>,
     unverified: BTreeSet<String>,
@@ -332,7 +529,7 @@ impl Found {
 /// Collect dependencies in the same RNA scope as the author. A property
 /// absent by design is not an RNA read failure: only explicitly optional
 /// properties use the optional accessors. Never adopt a partial scan.
-fn scan(blend: &Path) -> Result<Found, String> {
+fn scan(blend: &Path, inputs: &Inputs) -> Result<Found, String> {
     let data = rna::root(0).map_err(|e| e.message)?;
     let mut r = Rna::default();
     let mut found = Found::default();
@@ -359,6 +556,8 @@ fn scan(blend: &Path) -> Result<Found, String> {
         if packed.is_empty() && r.pointer(image, "packed_file")?.is_some() {
             continue;
         }
+        let uid = r.int(image, "session_uid")?;
+        found.image_ids.insert(label.clone(), uid);
         match source.as_str() {
             "TILED" => {
                 let packed = packed
@@ -393,6 +592,29 @@ fn scan(blend: &Path) -> Result<Found, String> {
                 } else {
                     0
                 };
+                let path = file(&raw, &base)?;
+                let previous = inputs.sequences.get(&uid);
+                if packed.is_empty()
+                    && previous.is_none_or(|s| s.anchor == path)
+                    && matches!(source.as_str(), "FILE" | "SEQUENCE")
+                    && path.is_absolute()
+                    && !path.to_string_lossy().contains('#')
+                    && path
+                        .file_stem()
+                        .and_then(|s| s.as_encoded_bytes().last())
+                        .is_some_and(u8::is_ascii_digit)
+                {
+                    let active = (source == "SEQUENCE").then(|| (label.clone(), frames));
+                    if active.is_none() || previous.is_some() {
+                        found.file(&label, path.clone());
+                        found.numbered.push(NumberedImage {
+                            uid,
+                            anchor: path,
+                            active,
+                        });
+                        continue;
+                    }
+                }
                 found.series(&label, &raw, &base, frames, &packed);
             }
             _ => found.unknown(format!("{label}: source {source}")),
@@ -675,7 +897,10 @@ fn library_file(r: &mut Rna, library: f64, blend: &Path, depth: usize) -> Result
 /// files that match its `#` pattern, so a sequence starting at frame 100 is
 /// still stamped. `frames` is the sequence length, 0 for a single file.
 fn expand(raw: &str, base: &Path, frames: i64) -> Option<Vec<PathBuf>> {
-    let path = resolve(raw, base)?;
+    expand_path(&resolve(raw, base)?, frames, false)
+}
+
+fn expand_path(path: &Path, frames: i64, numbered_image: bool) -> Option<Vec<PathBuf>> {
     let text = path.to_string_lossy();
     if frames > MAX_PATTERN_FILES as i64 {
         return None;
@@ -696,12 +921,12 @@ fn expand(raw: &str, base: &Path, frames: i64) -> Option<Vec<PathBuf>> {
         }
         let offset = stem.len() - digits;
         (
-            text.rfind(stem)? + offset,
+            text.len() - path.file_name()?.to_str()?.len() + offset,
             digits,
             stem[offset..].parse::<i64>().ok()?,
         )
     } else {
-        return Some(vec![path]);
+        return Some(vec![path.to_owned()]);
     };
     if digits > 18 {
         return None;
@@ -711,7 +936,11 @@ fn expand(raw: &str, base: &Path, frames: i64) -> Option<Vec<PathBuf>> {
     let directory = path.parent().unwrap_or(Path::new("."));
     let stem = prefix.rsplit(std::path::is_separator).next()?;
     let mut paths = BTreeSet::new();
-    if let Ok(entries) = std::fs::read_dir(directory) {
+    let entries = std::fs::read_dir(directory);
+    if numbered_image && entries.is_err() {
+        return None;
+    }
+    if let Ok(entries) = entries {
         for entry in entries {
             let entry = entry.ok()?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -722,6 +951,13 @@ fn expand(raw: &str, base: &Path, frames: i64) -> Option<Vec<PathBuf>> {
                 continue;
             }
             let middle = &name[stem.len()..name.len() - suffix.len()];
+            // e.g. f_0001.png can reach f_10000.png but never f_2.png
+            // or f_00002.png. Do not even open unrelated numbered stills.
+            if numbered_image
+                && (middle.len() < digits || (middle.len() > digits && middle.starts_with('0')))
+            {
+                continue;
+            }
             if !middle.is_empty() && middle.bytes().all(|b| b.is_ascii_digit()) {
                 paths.insert(directory.join(&name));
                 if paths.len() > MAX_PATTERN_FILES {
