@@ -18,6 +18,9 @@ Model
   Optional log appends a JSON object with the output paths under root after all steps succeed.
   New files need a filesystem with hard links. By default a throw undoes scene edits,
   fs.write, fs.write_bytes and image.save. Posted copies, renders and log entries persist across restores.
+  To measure temporary text or geometry, use script.run {rollback:true,code:...} and return JSON.
+  The scene and tracked files are restored even on success. Keep atomic:true, omit post; save,
+  render and other persistent commands are refused. Read ba describe script.run --full for limits.
   Check post.error: the edit and completed files stand; retry only missing work.
   Inspect post.preview.reference.guide. Offsets move the render toward the reference; match
   pose first. ev_approx is display-based, positive to brighten. A large detail8 on the render
@@ -120,8 +123,13 @@ Blender 5.3 itself
   Drive per-frame values through an Attribute node (attribute_type 'VIEW_LAYER') reading a
   keyed FLOAT scene custom property (an INT one rounds the curve): create it non-integer, then
   key it: C.scene['pulse'] = 0.5; C.scene['pulse'] = 1; C.scene.keyframe_insert('["pulse"]').
-  compositor Image Coordinates and Image Info give constant defaults unless their Image input
-  is linked.
+  Compositor: use a CompositorNodeTree on C.scene.compositing_node_group (Blender 5.3).
+    const t=D.node_groups.new("Comp","CompositorNodeTree");
+    t.interface.new_socket("Image",{in_out:"OUTPUT",socket_type:"NodeSocketColor"});
+    const layers=t.nodes.new("CompositorNodeRLayers"), out=t.nodes.new("NodeGroupOutput");
+    t.links.new(layers.outputs.get("Image"),out.inputs.get("Image")); C.scene.compositing_node_group=t;
+    C.scene.render.use_compositing=true; // layers.scene defaults to C.scene.
+    Link Image Coordinates / Image Info's Image input or it returns constants. Check with scene.validate.
   drivers: expression ≤ 255 bytes, simple only; drivers.new is AVERAGE until
   driver.type = 'SCRIPTED'.
   ID props: JS 0.0 === 0 makes an IDP_INT; start a float control non-integer.
@@ -174,9 +182,18 @@ Errors, jobs, config
   An error is {code, message, fix_hint, retryable, params?, details?}; details.fix is the
   corrected call or the accepted values: apply it. Retry only if retryable. A script error is
   three lines: file:line:col, message, hint.
+  render base differs after load: the GPU worker reloaded a different scene. No pixels were accepted.
+    Inspect error.details.first_difference (kind, name, section, block) and run scene.validate.
+    Compare the named datablock before/after reopening a copy in a fresh session. Keep the original
+    open; if unexpected, report the .blend, build and differing field. Retrying unchanged is not a fix.
   background: true on any command but job.* returns a job_id (refused inside script.run);
   job.wait {job_id} blocks until done. Check success before assembly; never poll files/processes.
   A job holds its session: work in another named one.
+  Check degraded_warnings for the affected frame or stepped chunk and fix_hint. For EEVEE
+  "Shadow buffer full", raise C.scene.eevee.shadow_pool_size (e.g. '1024') if VRAM permits or reduce shadow casters.
+  render.frame and render.sequence accept strict_warnings:true: fail on degradation and keep written files.
+  Unix socket bind denied? Use BAKU_RUNTIME_DIR=/tmp/baku in a writable sandbox that permits sockets.
+  No GPU/Metal device? BAKU_GPU=0 allows CPU Cycles, not EEVEE or Workbench.
   Without a GPU Cycles runs on the CPU and EEVEE/Workbench are refused (session.info says why);
   renders queue for a GPU slot, first come first served, with no deadline (session.ping and
   job.status show gpu_queue). Only cancelling ends a wait or a command: job.cancel, the client

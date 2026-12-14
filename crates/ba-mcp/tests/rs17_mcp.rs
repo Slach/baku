@@ -1805,6 +1805,18 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
             if JOB_OPTION_KEYS.contains(&key.as_str()) {
                 continue;
             }
+            if matches!(
+                (spec.name.as_str(), key.as_str()),
+                ("script.run", "rollback")
+                    | ("render.frame" | "render.sequence", "strict_warnings")
+            ) {
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                assert_eq!(value["type"], "boolean");
+                assert_eq!(value["default"], false);
+                assert!(value["description"].is_string());
+                continue;
+            }
             match props.get(&key) {
                 Some(found) => {
                     check_coverage(&value, found, &format!("{}.{key}", spec.name), &mut errs)

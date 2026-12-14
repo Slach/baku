@@ -99,3 +99,23 @@ pub fn config_keys(registry: &SpecRegistry) -> Vec<String> {
         .map(|keys| keys.keys().cloned().collect())
         .unwrap_or_default()
 }
+
+/// Diagnostic subsections live in the guide, so search and the MCP guide
+/// give the same advice without adding tools or top-level topics.
+pub fn search_help(query: &str) -> Option<String> {
+    let q = query.trim().to_ascii_lowercase();
+    let title = if q.contains("render base differs") || q.contains("reload_digest_mismatch") {
+        "  render base differs after load:"
+    } else if q.split_whitespace().any(|word| word == "compositor") {
+        "  Compositor:"
+    } else {
+        return None;
+    };
+    let mut lines = core().lines().skip_while(|line| !line.starts_with(title));
+    let mut out = lines.next()?.trim_start().to_owned();
+    for line in lines.take_while(|line| line.starts_with("    ")) {
+        out.push('\n');
+        out.push_str(&line[2..]);
+    }
+    Some(out)
+}

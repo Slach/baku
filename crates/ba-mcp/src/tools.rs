@@ -473,16 +473,17 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
     };
     merge_root_alternatives(&mut root, false);
     if let Some(Value::Object(props)) = root.get_mut("properties") {
-        // ba_describe shows custom perspectives. The open input schema
-        // accepts them without expanding every caller's tools/list.
-        match spec.name.as_str() {
-            "render.frame" => {
-                props.remove("view");
-            }
-            "render.contact_sheet" => {
-                props.remove("views");
-            }
-            _ => {}
+        // Full ba_describe documents custom perspectives and opt-in policies.
+        // The open schema accepts them without growing every tools/list.
+        let advanced: &[&str] = match spec.name.as_str() {
+            "render.frame" => &["view", "strict_warnings"],
+            "render.contact_sheet" => &["views"],
+            "render.sequence" => &["strict_warnings"],
+            "script.run" => &["rollback"],
+            _ => &[],
+        };
+        for key in advanced {
+            props.remove(*key);
         }
         for key in JOB_OPTION_KEYS {
             props.remove(key);
@@ -539,6 +540,7 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
     if let Some(Value::Object(props)) = root.get_mut("properties") {
         props.remove("kernel_compile_ms");
         props.remove("device_fallback_reason");
+        props.remove("degraded_warnings");
         props.remove("farm_ineligibility");
         props.remove("frame_reuse");
         if matches!(spec.name.as_str(), "bake.physics" | "script.run") {
