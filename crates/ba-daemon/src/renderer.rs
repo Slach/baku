@@ -686,33 +686,12 @@ impl Replica {
                     .global;
                 if got != digest {
                     // Only pay for the per-ID comparison on a real refusal.
-                    let first = std::fs::read(dir.join(".render.blend"))
-                        .ok()
+                    let difference = std::fs::read(dir.join(".render.blend"))
+                        .map_err(|err| err.to_string())
                         .and_then(|base| {
-                            ba_commands::blend_digest::diff_saved_ids(
-                                &base,
-                                &blender_sys::ExactSave::from(&loaded[..]),
-                            )
-                            .ok()
-                        })
-                        .and_then(|diff| diff.categories.into_iter().next())
-                        .and_then(|(kind, changes)| {
-                            [
-                                ("changed", changes.changed),
-                                ("added", changes.added),
-                                ("removed", changes.removed),
-                            ]
-                            .into_iter()
-                            .find_map(|(change, names)| {
-                                names
-                                    .into_iter()
-                                    .next()
-                                    .map(|name| json!({"kind":kind,"change":change,"name":name}))
-                            })
+                            ba_commands::blend_digest::first_render_difference(&base, &loaded)
                         });
-                    return Err(CommandError::new(ErrorCode::InvalidState,format!("render base differs after load: expected {digest:016x}, got {got:016x}"))
-                        .with_details(json!({"reason":"reload_digest_mismatch","first_difference":first,"expected":format!("{digest:016x}"),"actual":format!("{got:016x}")}))
-                        .with_hint("Check scene.validate and the first differing datablock before retrying."));
+                    return Err(reload_mismatch(digest, got, difference));
                 }
                 self.state.shot_tiles = Default::default();
                 ba_commands::render_bake::restore_scoped(&dir.join(".render-pixels"))?;
@@ -785,6 +764,33 @@ impl Replica {
             }
         }
     }
+}
+
+fn reload_mismatch(
+    expected: u64,
+    actual: u64,
+    difference: Result<Option<ba_commands::blend_digest::RenderDifference>, String>,
+) -> CommandError {
+    let (why, first) = match difference {
+        Ok(Some(diff)) => (
+            format!(
+                "{} '{}' {} at {} (block {})",
+                diff.kind, diff.name, diff.change, diff.section, diff.block
+            ),
+            json!(diff),
+        ),
+        Ok(None) => (
+            "datablock order or staged copy changed".into(),
+            json!({"section":"datablock order"}),
+        ),
+        Err(err) => (
+            format!("could not compare .render.blend: {err}"),
+            json!({"section":".render.blend","error":err}),
+        ),
+    };
+    CommandError::new(ErrorCode::InvalidState, format!("render base differs after load: {why}; expected {expected:016x}, got {actual:016x}"))
+        .with_details(json!({"reason":"reload_digest_mismatch","first_difference":first,"expected":format!("{expected:016x}"),"actual":format!("{actual:016x}")}))
+        .with_hint("Inspect details.first_difference and run scene.validate. Check the named datablock after save/reopen; ba search 'render base differs' explains the replica check.")
 }
 
 fn admission_error(message: String) -> CommandError {
