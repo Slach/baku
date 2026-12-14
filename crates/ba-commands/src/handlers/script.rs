@@ -1755,14 +1755,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     struct MeshArrays {
         object: String,
-        positions: Vec<f32>,
-        face_vertices: Vec<i32>,
-        face_sizes: Vec<i32>,
+        positions: TypedArray,
+        face_vertices: TypedArray,
+        face_sizes: TypedArray,
         smooth: bool,
-        material_indices: Option<Vec<i32>>,
-        uvs: Option<Vec<f32>>,
+        material_indices: Option<TypedArray>,
+        uvs: Option<TypedArray>,
         uv_name: String,
-        colors: Option<Vec<f32>>,
+        colors: Option<TypedArray>,
         color_name: String,
         color_domain: String,
     }
@@ -3267,13 +3267,42 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
     }
 
+    // Each column is a view into VM-owned storage. Do not nest with_bytes:
+    // views into the same frame share a non-reentrant buffer lock.
+    fn column<T: bytemuck::Pod>(
+        array: &TypedArray,
+        f: impl FnOnce(&mut [T]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        array.with_bytes_mut(|bytes| {
+            if bytes.is_empty() {
+                return f(&mut []);
+            }
+            let values =
+                bytemuck::try_cast_slice_mut(bytes).map_err(|_| "unaligned mesh attribute")?;
+            f(values)
+        })
+    }
+
     impl MeshArrays {
         fn validate_attributes(&self) -> Result<(), &'static str> {
+            let finite = |values: &TypedArray| {
+                values.with_bytes(|b| {
+                    b.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|v| f32::from_le_bytes(*v).is_finite())
+                })
+            };
             if let Some(indices) = &self.material_indices {
                 if indices.len() != self.face_sizes.len() {
                     return Err("material_indices requires one index per face");
                 }
-                if indices.iter().any(|&i| i < 0) {
+                if indices.with_bytes(|b| {
+                    b.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|v| i32::from_le_bytes(*v) < 0)
+                }) {
                     return Err("material_indices must be non-negative");
                 }
             }
@@ -3282,7 +3311,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 if uvs.len() != 2 * corners {
                     return Err("uvs requires two floats per face corner");
                 }
-                if !uvs.iter().all(|v| v.is_finite()) {
+                if !finite(uvs) {
                     return Err("uvs must be finite");
                 }
             }
@@ -3297,7 +3326,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                         "colors requires four floats per vertex (POINT) or face corner (CORNER)",
                     );
                 }
-                if !colors.iter().all(|v| v.is_finite()) {
+                if !finite(colors) {
                     return Err("colors must be finite");
                 }
                 if self.uvs.is_some() && self.color_name == self.uv_name {
@@ -3309,7 +3338,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
         // The shim replaces geometry, including its attributes. Resolve fresh handles
         // afterwards, writing each column with a single RNA foreach_set.
-        fn write_attributes(&mut self) -> Result<(), String> {
+        fn write_attributes(&self) -> Result<(), String> {
             use crate::handlers::asset::rna::{Arg, R};
             if self.material_indices.is_none() && self.uvs.is_none() && self.colors.is_none() {
                 return Ok(());
@@ -3319,18 +3348,20 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .named(&self.object)?
                 .ok_or("uploaded object not found")?
                 .ptr("data")?;
-            if let Some(indices) = &mut self.material_indices {
-                data.ptr("polygons")?.put_ints("material_index", indices)?;
+            if let Some(indices) = &self.material_indices {
+                column(indices, |v| {
+                    data.ptr("polygons")?.put_ints("material_index", v)
+                })?;
             }
-            if let Some(uvs) = &mut self.uvs {
+            if let Some(uvs) = &self.uvs {
                 let layers = data.ptr("uv_layers")?;
                 let uv = match layers.named(&self.uv_name)? {
                     Some(layer) => layer,
                     None => layers.make("new", &[Arg::Str(&self.uv_name), Arg::Bool(false)])?,
                 };
-                uv.ptr("uv")?.put("vector", uvs)?;
+                column(uvs, |v| uv.ptr("uv")?.put("vector", v))?;
             }
-            if let Some(colors) = &mut self.colors {
+            if let Some(colors) = &self.colors {
                 let attrs = data.ptr("color_attributes")?;
                 let color = match attrs.named(&self.color_name)? {
                     Some(layer) => layer,
@@ -3343,7 +3374,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                         ],
                     )?,
                 };
-                color.ptr("data")?.put("color", colors)?;
+                column(colors, |v| color.ptr("data")?.put("color", v))?;
             }
             Ok(())
         }
@@ -3351,25 +3382,45 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     /// Replace a mesh object's geometry from flat arrays (xyz per vertex; face vertex
     /// indices and per-face sizes), without JSON.
-    fn mesh_upload(
-        ctx: &mut CommandContext<'_>,
-        mut mesh: MeshArrays,
-    ) -> Result<Value, CommandError> {
+    fn mesh_upload(ctx: &mut CommandContext<'_>, mesh: MeshArrays) -> Result<Value, CommandError> {
         let invalid = |message: &str| bulk_invalid("bulk.mesh_upload", message);
-        if !mesh.positions.len().is_multiple_of(3) {
+        // SAFETY: Psychoscript lends each backing Vec to this synchronous
+        // callback until it returns. No handle escapes, the VM cannot run, and
+        // no mutable access occurs until all three shared slices are dead.
+        // Locking all three at once would deadlock for a packed frame.
+        unsafe fn view<T: bytemuck::Pod>(array: &TypedArray) -> Result<&[T], CommandError> {
+            if array.is_empty() {
+                return Ok(&[]);
+            }
+            let (ptr, len) = array.with_bytes(|b| (b.as_ptr(), b.len()));
+            if len != array.byte_len() {
+                return Err(bulk_invalid(
+                    "bulk.mesh_upload",
+                    "mesh buffer is unavailable",
+                ));
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+            bytemuck::try_cast_slice(bytes)
+                .map_err(|_| bulk_invalid("bulk.mesh_upload", "unaligned mesh data"))
+        }
+        let (positions, face_vertices, face_sizes) = unsafe {
+            (
+                view::<f32>(&mesh.positions)?,
+                view::<i32>(&mesh.face_vertices)?,
+                view::<i32>(&mesh.face_sizes)?,
+            )
+        };
+        if !positions.len().is_multiple_of(3) {
             return Err(invalid("positions length must be a multiple of 3"));
         }
-        let corners: i64 = mesh.face_sizes.iter().map(|size| i64::from(*size)).sum();
-        if mesh.face_sizes.iter().any(|size| *size < 3)
-            || corners != mesh.face_vertices.len() as i64
-        {
+        let corners: i64 = face_sizes.iter().map(|size| i64::from(*size)).sum();
+        if face_sizes.iter().any(|size| *size < 3) || corners != face_vertices.len() as i64 {
             return Err(invalid(
                 "face_sizes must be at least 3 each and sum to face_vertices' length",
             ));
         }
-        let vertices = (mesh.positions.len() / 3) as i64;
-        if mesh
-            .face_vertices
+        let vertices = (positions.len() / 3) as i64;
+        if face_vertices
             .iter()
             .any(|index| i64::from(*index) >= vertices || *index < 0)
         {
@@ -3394,9 +3445,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         ctx.engine
             .mesh_upload(
                 &mesh.object,
-                &mesh.positions,
-                &mesh.face_vertices,
-                &mesh.face_sizes,
+                positions,
+                face_vertices,
+                face_sizes,
                 mesh.smooth,
             )
             .map_err(crate::handlers::scene::shim_err)?;
@@ -3421,7 +3472,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         budget: Arc<Budget>,
         policy: Arc<Policy>,
     ) -> Result<Option<Outcome>, CommandError> {
-        let fs = fs_object(fs.0, fs.1);
+        let fs = fs_object(fs.0, fs.1, &limits);
         let ext = ext_host_object(ext_binding.0, ext_binding.1);
         let fluid = fluid_host_object();
         let bulk = bulk();
@@ -4897,23 +4948,22 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .unwrap_or(default)
                 .to_owned()
         };
+        // bulk_arg has already checked the constructors. Clone only
+        // the view handles, never their backing data.
+        let array = |key| match field(key) {
+            Some(HostValue::TypedArray(view)) => Some(view.clone()),
+            _ => None,
+        };
         MeshArrays {
             object: string_field(arg, "object"),
-            positions: typed(field("positions"), TypedKind::F32, f32::from_le_bytes)
-                .unwrap_or_default(),
-            face_vertices: typed(field("face_vertices"), TypedKind::I32, i32::from_le_bytes)
-                .unwrap_or_default(),
-            face_sizes: typed(field("face_sizes"), TypedKind::I32, i32::from_le_bytes)
-                .unwrap_or_default(),
+            positions: array("positions").expect("validated positions"),
+            face_vertices: array("face_vertices").expect("validated face_vertices"),
+            face_sizes: array("face_sizes").expect("validated face_sizes"),
             smooth: matches!(field("smooth"), Some(HostValue::Bool(true))),
-            material_indices: typed(
-                field("material_indices"),
-                TypedKind::I32,
-                i32::from_le_bytes,
-            ),
-            uvs: typed(field("uvs"), TypedKind::F32, f32::from_le_bytes),
+            material_indices: array("material_indices"),
+            uvs: array("uvs"),
             uv_name: text("uv_name", "UVMap"),
-            colors: typed(field("colors"), TypedKind::F32, f32::from_le_bytes),
+            colors: array("colors"),
             color_name: text("color_name", "Color"),
             color_domain: text("color_domain", "CORNER"),
         }
@@ -4921,25 +4971,30 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     #[test]
     fn mesh_attribute_lengths_follow_their_domains() {
-        let mut mesh = mesh_arrays(&HostValue::Object(vec![]));
-        mesh.positions = vec![0.; 12];
-        mesh.face_vertices = vec![0, 1, 2, 0, 2, 3];
-        mesh.face_sizes = vec![3, 3];
-        mesh.material_indices = Some(vec![0]);
+        let ints = |n: usize| TypedArray::new(TypedKind::I32, vec![0; n * 4]).unwrap();
+        let mut mesh = mesh_arrays(&HostValue::Object(vec![
+            (
+                "positions".into(),
+                HostValue::TypedArray(TypedArray::from_f32(&[0.; 12])),
+            ),
+            ("face_vertices".into(), HostValue::TypedArray(ints(6))),
+            ("face_sizes".into(), HostValue::TypedArray(ints(2))),
+        ]));
+        mesh.material_indices = Some(ints(1));
         assert!(
             mesh.validate_attributes()
                 .unwrap_err()
                 .contains("material_indices")
         );
-        mesh.material_indices = Some(vec![0, 1]);
-        mesh.uvs = Some(vec![0.; 8]);
+        mesh.material_indices = Some(ints(2));
+        mesh.uvs = Some(TypedArray::from_f32(&[0.; 8]));
         assert!(mesh.validate_attributes().unwrap_err().contains("uvs"));
-        mesh.uvs = Some(vec![0.; 12]);
-        mesh.colors = Some(vec![1.; 16]);
+        mesh.uvs = Some(TypedArray::from_f32(&[0.; 12]));
+        mesh.colors = Some(TypedArray::from_f32(&[1.; 16]));
         assert!(mesh.validate_attributes().unwrap_err().contains("colors"));
         mesh.color_domain = "POINT".into();
         mesh.validate_attributes().unwrap();
-        mesh.colors = Some(vec![1.; 24]);
+        mesh.colors = Some(TypedArray::from_f32(&[1.; 24]));
         assert!(mesh.validate_attributes().is_err());
     }
 
@@ -4959,13 +5014,93 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
     }
 
-    /// A failed command as a catchable Error carrying the wire error's fields.
-    /// Paths fs.write wrote in a run, for its files.
+    /// Paths written by fs.write and fs.write_bytes, for the run's files.
     type Written = Arc<std::sync::Mutex<Vec<String>>>;
 
-    /// fs: read, write, list, exists and stat under root and the module paths (read and write
-    /// are text; the others work for any file).
-    fn fs_object(roots: Arc<crate::handlers::script_fs::Roots>, written: Written) -> HostValue {
+    // Use direct calls: the normal host argument conversion copies Uint8Array.
+    // HostCtx::bytes borrows just the view, including for a nonzero byteOffset.
+    fn fs_writer(
+        op: &'static str,
+        roots: Arc<crate::handlers::script_fs::Roots>,
+        written: Written,
+    ) -> HostFunction {
+        HostFunction::direct(move |cx, args| {
+            if run_stopped() {
+                return Err(cx.error("script.run cancelled"));
+            }
+            let write = || -> Result<String, CommandError> {
+                let invalid =
+                    |message: String| CommandError::new(ErrorCode::ValidationError, message);
+                let path = cx
+                    .text(args.get(0))
+                    .ok_or_else(|| invalid(format!("fs.{op}(path): path is a string")))?;
+                let text;
+                let body = if op == "write" {
+                    text = cx.text(args.get(1)).ok_or_else(|| {
+                        invalid(format!(
+                            "fs.write('{path}', text): text is a string; JSON.stringify data first"
+                        ))
+                    })?;
+                    text.as_bytes()
+                } else {
+                    cx.bytes(args.get(1)).ok_or_else(|| {
+                        invalid(format!("fs.write_bytes('{path}', data): expected an ArrayBuffer or typed array view"))
+                    })?
+                };
+                // Capture exactly the confined destination. The preimage is
+                // shared by repeated writes, even across text and binary calls.
+                let mut tracked = None;
+                let result = roots.write_data(op, &path, body, &mut |full| {
+                    tracked = with_session(|ctx, _| {
+                        ctx.state
+                            .before_file_write(full, ctx.config.file_rollback_max_bytes)
+                    })
+                    .ok_or_else(cancelled)??;
+                    Ok(())
+                });
+                if let Some(full) = &tracked {
+                    with_session(|ctx, _| ctx.state.after_file_write(full));
+                }
+                let full = result?.to_string_lossy().into_owned();
+                let mut list = written.lock().unwrap_or_else(|e| e.into_inner());
+                if !list.contains(&full) {
+                    list.push(full.clone());
+                }
+                Ok(full)
+            };
+            match write() {
+                Ok(full) => Ok(cx.string(&full)),
+                Err(mut error) => {
+                    let thrown = cx.error(&error.message);
+                    let command = cx.string(&format!("fs.{op}"));
+                    let code = cx.string(error.code.as_str());
+                    let hint = cx.string(error.fix_hint.get_or_insert_with(|| {
+                        "Write only under script.run root; module paths are read-only.".into()
+                    }));
+                    cx.set(thrown, "code", code)?;
+                    cx.set(thrown, "command", command)?;
+                    cx.set(thrown, "retryable", Val::bool(error.code.is_retryable()))?;
+                    cx.set(thrown, "fix_hint", hint)?;
+                    if let Some(details) = &error.details {
+                        let details = json_to_val(cx, details)?;
+                        cx.set(thrown, "details", details)?;
+                    }
+                    with_session(|_, stats| {
+                        stats.last_error = Some((error.message.clone(), error))
+                    });
+                    Err(thrown)
+                }
+            }
+        })
+    }
+
+    /// Binary reads allocate outside the VM first. Check both VM limits before
+    /// allocating, then transfer ownership to its ordinary metered heap.
+    fn fs_object(
+        roots: Arc<crate::handlers::script_fs::Roots>,
+        written: Written,
+        limits: &Limits,
+    ) -> HostValue {
         fn text(args: &[HostValue], i: usize) -> Option<String> {
             match args.get(i) {
                 Some(HostValue::String(s)) => Some(s.to_string_lossy().into_owned()),
@@ -4977,7 +5112,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
         fn report(op: &str, error: CommandError) -> HostValue {
             let error = error.with_hint(
-                "fs reads and writes UTF-8 text under script.run root (module paths read only); fs.list, fs.exists and fs.stat work for any file. Paths are relative to the root, or absolute inside it.",
+                "fs reads and writes UTF-8 text or binary data under script.run root (module paths read only); fs.list, fs.exists and fs.stat work for any file. Paths are relative to the root, or absolute inside it.",
             );
             with_session(|_, stats| {
                 stats.last_error = Some((error.message.clone(), error.clone()));
@@ -5018,59 +5153,57 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .map(|t| HostValue::from_json(&Value::String(t)))
                 .map_err(|e| report("read", e))
         });
-        let write_roots = Arc::clone(&roots);
-        let write = HostFunction::new(move |args, _| {
+        let byte_roots = Arc::clone(&roots);
+        let max_array = limits.max_array_length.unwrap_or(usize::MAX) as u64;
+        let max_heap = limits.max_heap_bytes.unwrap_or(u64::MAX);
+        let read_bytes = HostFunction::new(move |args, _| {
             if run_stopped() {
                 return Err(HostValue::Interrupt);
             }
-            let path = path_arg("write", &args, None)?;
-            let Some(body) = text(&args, 1) else {
-                return Err(thrown(
-                    "write",
-                    format!(
-                        "fs.write('{path}', text): text is a string; JSON.stringify data first"
-                    ),
-                ));
-            };
-            // A file write is tracked for rollback: its previous state is kept first when a
-            // restore point needs it, and a state an atomic run cannot keep refuses the write.
-            let mut refused = false;
-            let mut tracked = None;
-            let result = write_roots.write(&path, &body, &mut |full| match with_session(|ctx, _| {
-                let cap = ctx.config.file_rollback_max_bytes;
-                ctx.state.before_file_write(full, cap)
-            }) {
-                Some(Err(error)) => {
-                    refused = true;
-                    Err(error)
+            let path = path_arg("read_bytes", &args, None)?;
+            let invalid =
+                |message: &str| thrown("read_bytes", format!("fs.read_bytes '{path}': {message}"));
+            let (mut offset, mut length) = (0, None);
+            match args.get(1) {
+                None | Some(HostValue::Undefined) => {}
+                Some(HostValue::Object(opts)) => {
+                    for (name, value) in opts {
+                        let n = match value {
+                            HostValue::Undefined => continue,
+                            HostValue::Number(n)
+                                if (0.0..=9_007_199_254_740_991.).contains(n)
+                                    && n.fract() == 0. =>
+                            {
+                                *n as u64
+                            }
+                            _ => {
+                                return Err(invalid(
+                                    "offset and length must be non-negative safe integers",
+                                ));
+                            }
+                        };
+                        match name.to_string_lossy().as_ref() {
+                            "offset" => offset = n,
+                            "length" => length = Some(n),
+                            _ => return Err(invalid("expected only offset and length")),
+                        }
+                    }
                 }
-                Some(Ok(Some(key))) => {
-                    tracked = Some(key);
-                    Ok(())
+                _ => {
+                    return Err(invalid(
+                        "expected an options object with offset and/or length",
+                    ));
                 }
-                _ => Ok(()),
-            });
-            if let Some(full) = &tracked {
-                with_session(|ctx, _| ctx.state.after_file_write(full));
             }
-            let full = match result {
-                Ok(full) => full,
-                // The refusal's own hint says what to do.
-                Err(error) if refused => {
-                    with_session(|_, stats| {
-                        stats.last_error = Some((error.message.clone(), error.clone()));
-                    });
-                    return Err(error_value("fs.write", &error));
-                }
-                Err(error) => return Err(report("write", error)),
-            };
-            let full = full.to_string_lossy().into_owned();
-            let mut list = written.lock().unwrap_or_else(|e| e.into_inner());
-            if !list.contains(&full) {
-                list.push(full.clone());
-            }
-            Ok(HostValue::from_json(&Value::String(full)))
+            let bytes = byte_roots
+                .read_bytes(&path, offset, length, max_array, max_heap)
+                .map_err(|e| report("read_bytes", e))?;
+            Ok(HostValue::TypedArray(
+                TypedArray::new(TypedKind::U8, bytes).expect("byte array"),
+            ))
         });
+        let write = fs_writer("write", Arc::clone(&roots), Arc::clone(&written));
+        let write_bytes = fs_writer("write_bytes", Arc::clone(&roots), written);
         let list_roots = Arc::clone(&roots);
         let list = HostFunction::new(move |args, _| {
             if run_stopped() {
@@ -5106,6 +5239,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         HostValue::Object(vec![
             ("read".into(), HostValue::Function(read)),
             ("write".into(), HostValue::Function(write)),
+            ("read_bytes".into(), HostValue::Function(read_bytes)),
+            ("write_bytes".into(), HostValue::Function(write_bytes)),
             ("list".into(), HostValue::Function(list)),
             ("exists".into(), HostValue::Function(exists)),
             ("stat".into(), HostValue::Function(stat)),

@@ -135,7 +135,7 @@ fn config_properties() -> Value {
             "minimum": 1,
             "maximum": SCRIPT_MAX_SOURCE_BYTES_CEILING,
             "default": DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
-            "description": "Cap on a script.run program's UTF-8 source and on each module file it imports. Env BAKU_SCRIPT_MAX_SOURCE_BYTES."
+            "description": "Cap on a script.run program's UTF-8 source, each imported module and each fs text or binary transfer. Env BAKU_SCRIPT_MAX_SOURCE_BYTES."
         },
         "file_rollback_max_bytes": {
             "type": "integer",

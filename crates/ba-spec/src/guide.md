@@ -17,7 +17,7 @@ Model
   attaches the current view up to 512 px. Use attach:"full" for render | reference | difference.
   Optional log appends a JSON object with the output paths under root after all steps succeed.
   New files need a filesystem with hard links. By default a throw undoes scene edits,
-  fs.write and image.save. Posted copies, renders and log entries persist across restores.
+  fs.write, fs.write_bytes and image.save. Posted copies, renders and log entries persist across restores.
   Check post.error: the edit and completed files stand; retry only missing work.
   Inspect post.preview.reference.guide. Offsets move the render toward the reference; match
   pose first. ev_approx is display-based, positive to brighten. A large detail8 on the render
@@ -154,6 +154,9 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   ob['k'] = 2.0     a new property is INT; an existing FLOAT stays FLOAT; null stores None
   ctrl['k'] = v     tags the owner for drivers
   foreach_get/_set  typed or plain arrays: vertices, UVs, shape keys, Image.pixels, keyframe_points
+  fs.read_bytes(path, {offset, length}) reads a Uint8Array (default: whole file); fs.write_bytes(path, viewOrBuffer) writes under root with rollback.
+  const b = fs.read_bytes('frame.bin'); // little-endian xyz; reuse Int32Array topology
+  bulk.mesh_upload({object:'Cloth', positions:new Float32Array(b.buffer,b.byteOffset,b.byteLength/4), face_vertices, face_sizes});
   bulk.mesh_read    {object:'Cube'} returns evaluated typed arrays; evaluated:false reads the base mesh
   bulk.*            typed arrays: mesh_upload, vertex_groups, vertex_group_weights;
                     mesh_upload takes Float32Array positions, Int32Array face_vertices and face_sizes.

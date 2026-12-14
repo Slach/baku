@@ -1,16 +1,15 @@
-//! script.run's fs: text files under the run's root (read and write) and its module paths
+//! script.run's fs: files under the run's root (read and write) and its module paths
 //! (read only). A path is relative to the base, or absolute inside it (the paths commands
 //! return are absolute); anything outside, '..' above a base and symlinks (a Windows junction
 //! too) leading out are refused, as for imports, and so are the Windows forms that are no file
-//! under the base at all: a device name and an NTFS alternate data stream. Text only (UTF-8),
-//! each file at most config.script_max_source_bytes; writes go to a temporary file renamed over
+//! under the base at all: a device name and an NTFS alternate data stream. Text (UTF-8) and binary,
+//! each transfer at most config.script_max_source_bytes; writes go to a temporary file renamed over
 //! the target, through a symbolic link to its target, and in place into a file with more than one
-//! name (hard links), so every name sees the text: that write is staged beside the file but not
+//! name (hard links), so every name sees the bytes: that write is staged beside the file but not
 //! atomic, the final copy into it can be interrupted.
 //!
 //! Names are names: [`Roots::list`], [`Roots::exists`] and [`Roots::stat`] see every file, a
-//! .blend included; only reading and writing are text, and the read error says so and names
-//! session.open.
+//! .blend included. Use `read_bytes` for data that is not UTF-8.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,13 +80,14 @@ fn dir_contains_identity(dir: &Path, target_dev: u64, target_ino: u64) -> bool {
 /// extension store (`.baku/extensions/...`), including through directory symlinks, file symlinks,
 /// and hard links (comparing resolved `file_key` + OS `(dev, ino)` / Windows file index).
 fn refuse_extension_store_write(
+    op: &str,
     path: &str,
     full: &Path,
     root: &Path,
     ext_project: Option<&Path>,
 ) -> Result<(), CommandError> {
     let key = crate::file_rollback::file_key(full)
-        .map_err(|e| invalid(format!("fs.write '{path}': {e}")))?;
+        .map_err(|e| invalid(format!("fs.{op} '{path}': {e}")))?;
 
     // 1. Check both lexical path and fully resolved target path (catches directory symlinks
     //    like `store -> .baku/extensions` and leaf symlinks to `baku.extensions.lock`).
@@ -95,7 +95,7 @@ fn refuse_extension_store_write(
         return Err(CommandError::new(
             ErrorCode::ValidationError,
             format!(
-                "fs.write '{path}': refused write to Baku's extension lockfile or store (.baku/extensions is read-only to scripts)"
+                "fs.{op} '{path}': refused write to Baku's extension lockfile or store (.baku/extensions is read-only to scripts)"
             ),
         )
         .with_hint("Manage extensions only via `ba extension install|remove|verify`."));
@@ -134,7 +134,7 @@ fn refuse_extension_store_write(
                 return Err(CommandError::new(
                     ErrorCode::ValidationError,
                     format!(
-                        "fs.write '{path}': refused write to hard link targeting '{}' (the extension lockfile is read-only to scripts)",
+                        "fs.{op} '{path}': refused write to hard link targeting '{}' (the extension lockfile is read-only to scripts)",
                         ba_ext::LOCKFILE_NAME
                     ),
                 )
@@ -145,7 +145,7 @@ fn refuse_extension_store_write(
                 return Err(CommandError::new(
                     ErrorCode::ValidationError,
                     format!(
-                        "fs.write '{path}': refused write to hard link targeting '.baku/extensions' (the extension store is read-only to scripts)"
+                        "fs.{op} '{path}': refused write to hard link targeting '.baku/extensions' (the extension store is read-only to scripts)"
                     ),
                 )
                 .with_hint("Manage extensions only via `ba extension install|remove|verify`."));
@@ -278,7 +278,7 @@ impl Roots {
             .root
             .as_deref()
             .ok_or_else(|| invalid("missing script root".into()))?;
-        refuse_extension_store_write(path, full, root, self.ext_project.as_deref())
+        refuse_extension_store_write("write", path, full, root, self.ext_project.as_deref())
     }
 
     pub fn read(&self, path: &str) -> Result<String, CommandError> {
@@ -311,58 +311,116 @@ impl Roots {
         }
         String::from_utf8(bytes).map_err(|_| {
             invalid(format!(
-                "fs.read '{path}' is not UTF-8 text: fs reads and writes text files only. Open a .blend with session.open; fs.list and fs.exists work for any file."
+                "fs.read '{path}' is not UTF-8 text: fs.read handles text files only; use fs.read_bytes for binary data. Open a .blend with session.open; fs.list and fs.exists work for any file."
             ))
         })
     }
 
-    /// Write text atomically (a temporary file renamed over the target), creating parent
-    /// directories. `before` sees the target once it is resolved and confined, before anything
-    /// is created; its error refuses the write. Returns the file's absolute path.
+    /// Read an exact range into the buffer that will become the JS array.
+    /// A short solver frame is an error, never a partially initialized mesh.
+    pub(super) fn read_bytes(
+        &self,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        max_array_length: u64,
+        max_heap_bytes: u64,
+    ) -> Result<Vec<u8>, CommandError> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let full = self.resolve("read_bytes", path, false).map_err(invalid)?;
+        let io = |e| io_error("read_bytes", path, e);
+        let bad = |why: &str| invalid(format!("fs.read_bytes '{path}': {why}"));
+        if !std::fs::metadata(&full).map_err(io)?.is_file() {
+            return Err(bad("not a file"));
+        }
+        let mut file = std::fs::File::open(full).map_err(io)?;
+        let size = file.metadata().map_err(io)?.len();
+        let available = size
+            .checked_sub(offset)
+            .ok_or_else(|| bad("offset past end of file"))?;
+        let count = length.unwrap_or(available);
+        if count > available {
+            return Err(bad("requested range extends past end of file"));
+        }
+        for (limit, name) in [
+            (self.max_bytes, "config.script_max_source_bytes"),
+            (max_array_length, "max_array_length"),
+            (max_heap_bytes, "max_heap_mb"),
+        ] {
+            if count > limit {
+                return Err(bad(&format!(
+                    "{count} bytes exceeds {name} ({limit} bytes)"
+                )));
+            }
+        }
+        if offset != 0 {
+            file.seek(SeekFrom::Start(offset)).map_err(io)?;
+        }
+        let len = usize::try_from(count).map_err(|_| bad("range too large"))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .map_err(|_| bad("cannot allocate byte buffer"))?;
+        data.resize(len, 0);
+        file.read_exact(&mut data).map_err(io)?;
+        Ok(data)
+    }
+
     pub fn write(
         &self,
         path: &str,
         text: &str,
         before: &mut dyn FnMut(&Path) -> Result<(), CommandError>,
     ) -> Result<PathBuf, CommandError> {
-        if text.len() as u64 > self.max_bytes {
+        self.write_data("write", path, text.as_bytes(), before)
+    }
+
+    /// Write text or bytes atomically (a temporary file renamed over the target), creating parent
+    /// directories. `before` sees the target once it is resolved and confined, before anything
+    /// is created; its error refuses the write. Returns the file's absolute path.
+    pub(super) fn write_data(
+        &self,
+        op: &str,
+        path: &str,
+        mut data: &[u8],
+        before: &mut dyn FnMut(&Path) -> Result<(), CommandError>,
+    ) -> Result<PathBuf, CommandError> {
+        if data.len() as u64 > self.max_bytes {
             return Err(invalid(format!(
-                "fs.write '{path}': {} bytes, over config.script_max_source_bytes ({})",
-                text.len(),
+                "fs.{op} '{path}': {} bytes, over config.script_max_source_bytes ({})",
+                data.len(),
                 self.max_bytes
             )));
         }
-        let full = self.resolve("write", path, true).map_err(invalid)?;
+        let full = self.resolve(op, path, true).map_err(invalid)?;
         // Through a symbolic link, the write goes to its target (inside the root too): the link
         // itself is never replaced.
         let full = crate::file_rollback::resolve_link(&full)
-            .map_err(|e| invalid(format!("fs.write '{path}': {e}")))?;
+            .map_err(|e| invalid(format!("fs.{op} '{path}': {e}")))?;
         if full.is_dir() {
-            return Err(invalid(format!("fs.write '{path}' is a directory")));
+            return Err(invalid(format!("fs.{op} '{path}' is a directory")));
         }
         let root = self.root.as_ref().expect("resolve checked the root");
-        confined("write", path, root, &full, true).map_err(invalid)?;
-        refuse_extension_store_write(path, &full, root, self.ext_project.as_deref())?;
+        confined(op, path, root, &full, true).map_err(invalid)?;
+        refuse_extension_store_write(op, path, &full, root, self.ext_project.as_deref())?;
         before(&full)?;
         let dir = full
             .parent()
-            .ok_or_else(|| invalid(format!("fs.write '{path}': no file name")))?;
-        std::fs::create_dir_all(dir).map_err(|e| io_error("write", path, e))?;
+            .ok_or_else(|| invalid(format!("fs.{op} '{path}': no file name")))?;
+        std::fs::create_dir_all(dir).map_err(|e| io_error(op, path, e))?;
         // A directory created through a symlink would have escaped: check again.
-        confined("write", path, root, &full, true).map_err(invalid)?;
-        refuse_extension_store_write(path, &full, root, self.ext_project.as_deref())?;
+        confined(op, path, root, &full, true).map_err(invalid)?;
+        refuse_extension_store_write(op, path, &full, root, self.ext_project.as_deref())?;
         // A file with more than one name (hard links) is written in place, so every name sees the
-        // text; a rename over this name would leave the others as they were. Not atomic: the text
+        // data; a rename over this name would leave the others as they were. Not atomic: the data
         // is staged beside it first, so only the final copy into the file can be interrupted.
         if crate::file_rollback::in_place(&full) {
-            crate::file_rollback::copy_in_place(&full, &mut text.as_bytes()).map_err(
-                |(e, staged)| {
-                    if let Some(staged) = staged {
-                        let _ = std::fs::remove_file(staged);
-                    }
-                    invalid(format!("fs.write '{path}': {e}"))
-                },
-            )?;
+            crate::file_rollback::copy_in_place(&full, &mut data).map_err(|(e, staged)| {
+                if let Some(staged) = staged {
+                    let _ = std::fs::remove_file(staged);
+                }
+                invalid(format!("fs.{op} '{path}': {e}"))
+            })?;
             return Ok(full);
         }
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -372,13 +430,15 @@ impl Roots {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let written = std::fs::write(&tmp, text)
-            .and_then(|()| ba_protocol::platform::replace_file(&tmp, &full));
+        let mut staging = std::fs::File::create_new(&tmp).map_err(|e| io_error(op, path, e))?;
+        let written = std::io::Write::write_all(&mut staging, data);
+        drop(staging);
+        let written = written.and_then(|()| ba_protocol::platform::replace_file(&tmp, &full));
         if let Err(e) = written {
             // The write's own error is the one to report; a temporary file that is already
             // gone needs no removal.
             let _ = std::fs::remove_file(&tmp);
-            return Err(io_error("write", path, e));
+            return Err(io_error(op, path, e));
         }
         Ok(full)
     }
@@ -492,6 +552,31 @@ fn confined(op: &str, path: &str, base: &Path, full: &Path, root: bool) -> Resul
             if root { "root" } else { "module path" },
             base.display()
         ))
+    }
+}
+
+#[test]
+fn binary_ranges_are_exact_and_bounded_before_allocation() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data"), [1, 2, 0xff, 0, 5, 6]).unwrap();
+    let roots = Roots {
+        root: Some(dir.path().canonicalize().unwrap()),
+        max_bytes: 4,
+        ..Roots::default()
+    };
+    let read = |offset, length| roots.read_bytes("data", offset, length, 4, 4);
+    assert_eq!(read(2, None).unwrap(), [0xff, 0, 5, 6]);
+    assert_eq!(read(1, Some(2)).unwrap(), [2, 0xff]);
+    assert!(read(6, Some(0)).unwrap().is_empty());
+    for error in [
+        read(0, None),
+        read(5, Some(2)),
+        read(7, None),
+        read(1, Some(u64::MAX)),
+        roots.read_bytes("data", 2, None, 3, 4),
+        roots.read_bytes("data", 2, None, 4, 3),
+    ] {
+        assert_eq!(error.unwrap_err().code, ErrorCode::ValidationError);
     }
 }
 

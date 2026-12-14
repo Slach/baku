@@ -29,6 +29,17 @@ Everything not listed here is spelled as in bpy: `coll['name']`, `coll[0]`, `ob[
 - **Smooth shading:** `ob.data.shade_smooth()` (`shade_flat()` back).
 - **Operators that run Python are refused.**
 
+## Binary solver frames
+
+`fs.read_bytes(path, {offset, length})` returns a `Uint8Array`. Both byte counts are optional (start at 0, read to EOF); a short range throws. Read under `--root` or read-only `--module_paths`. With little-endian XYZ and existing `Int32Array` topology:
+
+```js
+const b = fs.read_bytes('frame.bin');
+bulk.mesh_upload({object:'Cloth', positions:new Float32Array(b.buffer,b.byteOffset,b.byteLength/4), face_vertices, face_sizes});
+```
+
+`fs.write_bytes('out.bin', bulk.mesh_read({object:'Cloth'}).positions)` writes only the view’s bytes (or pass a whole `ArrayBuffer`) under `--root`, returns the absolute path and rolls back like `fs.write`. Each transfer must fit `config.script_max_source_bytes`; a read must also fit `max_array_length` and `max_heap_mb`.
+
 ## Blender 5.3
 
 - Prefer named sockets. Use `Subsurface Weight`, `Specular IOR Level`, `Emission Color` and `Emission Strength` (default 0).

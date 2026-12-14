@@ -92,6 +92,100 @@ fn make_links(outside: &Path, root: &Path) -> bool {
 }
 
 #[test]
+fn binary_views_respect_roots_limits_and_atomic_rollback() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (root, kit, outside) = (base.join("out"), base.join("kit"), base.join("other"));
+        for d in [&root, &kit, &outside] {
+            fs::create_dir(d).unwrap();
+        }
+        let original = [0xff, 0, 1, 2, 3, 4, 0xfe];
+        fs::write(kit.join("frame.bin"), original).unwrap();
+        fs::write(outside.join("secret.txt"), original).unwrap();
+        let links = make_links(&outside, &root);
+        let params = |code: &str| json!({"root":root,"module_paths":[kit],"code":code});
+        let ok = s.ok("script.run",params(r#"
+            import {read_bytes,write_bytes} from "fs";
+            const data = read_bytes("frame.bin");
+            const path = write_bytes("view.bin", data.subarray(1,6));
+            fs.write_bytes("all.bin",data.buffer);
+            return [path,[...fs.read_bytes("view.bin")],fs.read_bytes("view.bin",{offset:5}).length];
+        "#));
+        assert_eq!(
+            ok["result"],
+            json!([root.join("view.bin"), [0, 1, 2, 3, 4], 0])
+        );
+        assert_eq!(ok["files"].as_array().unwrap().len(), 2);
+        assert_eq!(fs::read(root.join("all.bin")).unwrap(), original);
+
+        let mut denied = vec![
+            "fs.read_bytes('../other/secret.txt')".to_string(),
+            "fs.write_bytes('../other/new',new Uint8Array(1))".into(),
+            format!(
+                "fs.write_bytes({:?},new Uint8Array(1))",
+                kit.join("frame.bin")
+            ),
+            "fs.write_bytes('.baku/extensions/x',new Uint8Array(1))".into(),
+            "fs.write_bytes('x', [1,2])".into(),
+            "fs.read_bytes('frame.bin',{offset:-1})".into(),
+            "fs.read_bytes('frame.bin',{length:1.5})".into(),
+            "fs.read_bytes('frame.bin',{length:8})".into(),
+            "fs.read_bytes('frame.bin',{start:0})".into(),
+        ];
+        if links {
+            denied.extend([
+                "fs.read_bytes('link/secret.txt')".into(),
+                "fs.read_bytes('secret-link.txt')".into(),
+                "fs.write_bytes('link/new',new Uint8Array(1))".into(),
+                "fs.write_bytes('secret-link.txt',new Uint8Array(1))".into(),
+            ]);
+        }
+        for code in denied {
+            let err = s.call("script.run", params(&code)).unwrap_err();
+            assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{code}: {err:?}");
+        }
+        assert_eq!(fs::read(kit.join("frame.bin")).unwrap(), original);
+        assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), original);
+        assert!(!outside.join("new").exists());
+        fs::File::create(root.join("large"))
+            .unwrap()
+            .set_len(10 << 20)
+            .unwrap();
+        for (key, limit) in [("max_array_length", 4096), ("max_heap_mb", 8)] {
+            let mut request = params("fs.read_bytes('large')");
+            request[key] = json!(limit);
+            let err = s.call("script.run", request).unwrap_err();
+            assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+            assert!(err.message.contains(key), "{err:?}");
+        }
+        let failed = s
+            .call(
+                "script.run",
+                params(
+                    r#"
+            fs.write_bytes("all.bin",new Int32Array([12]));
+            fs.write_bytes("new/deep/frame.bin",new Uint8Array([2]));
+            fs.write("all.bin","second write");
+            throw Error("rollback");
+        "#,
+                ),
+            )
+            .unwrap_err();
+        let details = failed.details.unwrap();
+        assert_eq!(details["files"]["restored"], json!([root.join("all.bin")]));
+        assert_eq!(
+            details["files"]["removed"],
+            json!([root.join("new/deep/frame.bin")])
+        );
+        assert_eq!(fs::read(root.join("all.bin")).unwrap(), original);
+        assert!(!root.join("new").exists());
+        assert!(leftovers(&root).is_empty());
+    });
+}
+
+#[test]
 fn fs_reads_writes_and_lists_text_inside_the_roots_only() {
     shared_engine(|eng| {
         let mut s = Session::new(eng);
@@ -315,6 +409,10 @@ return {path, back: JSON.parse(fs.read('out/report.json')), list: fs.list(), out
             "{err}"
         );
         assert!(!root.join("big.txt").exists());
+        let error = run(&mut s, "fs.write_bytes('too-big',new Uint8Array(201))").unwrap_err();
+        assert_eq!(error.code.as_str(), "VALIDATION_ERROR");
+        assert!(error.message.contains("script_max_source_bytes"));
+        assert!(!root.join("too-big").exists());
         let _ = fs::remove_dir_all(&base);
     });
 }
@@ -410,7 +508,15 @@ return seen;",
             assert_eq!(entry[0], json!(true), "{out}");
             let message = entry[1].as_str().unwrap_or_default();
             assert!(message.contains(member), "{message}");
-            for method in ["read", "write", "list", "exists", "stat"] {
+            for method in [
+                "read",
+                "write",
+                "read_bytes",
+                "write_bytes",
+                "list",
+                "exists",
+                "stat",
+            ] {
                 assert!(message.contains(method), "{message}");
             }
         }
@@ -438,7 +544,15 @@ return [fs.read('a.txt'), fsd.read('a.txt'), require('fs').exists('a.txt'), ns.r
                 true,
                 "A",
                 ["a.txt"],
-                ["read", "write", "list", "exists", "stat"],
+                [
+                    "read",
+                    "write",
+                    "read_bytes",
+                    "write_bytes",
+                    "list",
+                    "exists",
+                    "stat"
+                ],
                 true,
                 "{}",
                 true

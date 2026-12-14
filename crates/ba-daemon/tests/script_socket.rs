@@ -127,6 +127,7 @@ fn client_scenario(socket: &Path) {
     ok(&mut stream, "scene.object_inspect", json!({"name": "E2"}));
     concurrent_clients(socket);
     ok(&mut stream, "scene.object_inspect", json!({"name": "E2"}));
+    binary_solver_frame(&mut stream, socket.parent().unwrap());
     mesh_attributes_round_trip(&mut stream);
     evaluated_mesh(&mut stream, socket.parent().unwrap());
     a_runs_edits_survive_save_and_reopen(socket);
@@ -462,6 +463,68 @@ return 'built';";
     assert_eq!(ctrl["fcurves"][0]["data_path"], json!("location"), "{ctrl}");
     assert_eq!(ctrl["fcurves"][0]["keyframe_count"], json!(400), "{ctrl}");
     let _ = fs::remove_file(&blend);
+}
+
+/// Six views share one buffer, each bounded by a non-zero offset and
+/// explicit length. Markers around the frame catch accidental whole-buffer IO.
+fn binary_solver_frame(stream: &mut ba_protocol::transport::Stream, root: &Path) {
+    let xyz = [0f32, 0., 0., 1.25, 0., 0., 0., -2.5, 0.];
+    let uv = [0f32, 0., 1., 0., 0.25, 1.];
+    let rgba = [1f32, 0., 0., 1., 0., 1., 0., 0.5, 0., 0., 1., 1.];
+    let mut data = vec![0xff; 5];
+    data.extend(xyz.into_iter().flat_map(f32::to_le_bytes));
+    data.extend([0i32, 1, 2, 3].into_iter().flat_map(i32::to_le_bytes));
+    data.extend(uv.into_iter().flat_map(f32::to_le_bytes));
+    data.extend(rgba.into_iter().flat_map(f32::to_le_bytes));
+    data.extend(1i32.to_le_bytes());
+    data.extend([0xff; 5]);
+    fs::write(root.join("solver.bin"), &data).unwrap();
+    let result = ok(
+        stream,
+        "script.run",
+        json!({"root":root,"code":r#"
+        const ob = D.objects.new("Solver",D.meshes.new("Solver"));
+        C.scene.collection.objects.link(ob);
+        ob.data.materials.append(D.materials.new("A"));
+        ob.data.materials.append(D.materials.new("B"));
+        const b = fs.read_bytes("solver.bin",{offset:1,length:136});
+        const f = (start,n) => new Float32Array(b.buffer,b.byteOffset+start,n);
+        const i = (start,n) => new Int32Array(b.buffer,b.byteOffset+start,n);
+        bulk.mesh_upload({object:"Solver",positions:f(4,9),face_vertices:i(40,3),face_sizes:i(52,1),
+            uvs:f(56,6),colors:f(80,12),material_indices:i(128,1)});
+        const m = bulk.mesh_read({object:"Solver"});
+        fs.write_bytes("out.bin",m.positions);
+        fs.write_bytes("uv.bin",m.uvs);
+        fs.write_bytes("colors.bin",m.colors);
+        fs.write_bytes("indices.bin",i(40,3));
+        const bytes = fs.read_bytes("out.bin");
+        return {typed:b instanceof Uint8Array && b.buffer instanceof ArrayBuffer,
+            identical:bytes.length===36 && bytes.every((n,k)=>n===b[k+4]),
+            indices:[...m.face_vertices],sizes:[...m.face_sizes],materials:[...m.material_indices]};
+    "#}),
+    );
+    assert_eq!(
+        result["result"],
+        json!({"typed":true,"identical":true,"indices":[0,1,2],"sizes":[3],"materials":[1]})
+    );
+    assert_eq!(fs::read(root.join("out.bin")).unwrap(), data[5..41]);
+    assert_eq!(fs::read(root.join("uv.bin")).unwrap(), data[57..81]);
+    assert_eq!(fs::read(root.join("colors.bin")).unwrap(), data[81..129]);
+    assert_eq!(fs::read(root.join("indices.bin")).unwrap(), data[41..53]);
+
+    // A refused access rolls both writes back, including the binary preimage.
+    let failed = call(
+        stream,
+        "script.run",
+        json!({"root":root,"code":r#"
+        fs.write_bytes("solver.bin", new Uint8Array([0]));
+        fs.write_bytes("partial.bin", new Uint8Array([1]));
+        fs.read_bytes("../outside.bin");
+    "#}),
+    );
+    assert_eq!(failed.error.unwrap().code, ErrorCode::ValidationError);
+    assert_eq!(fs::read(root.join("solver.bin")).unwrap(), data);
+    assert!(!root.join("partial.bin").exists());
 }
 
 /// Read a subdivided quad, then replace it with a Geometry Nodes cube.

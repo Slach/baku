@@ -138,3 +138,102 @@ fn script_file_imports_next_to_it_takes_module_paths_and_names_itself_in_errors(
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Build ba-daemon --release first, then run:
+/// cargo test --release -p ba-cli --test script_file solver_150k -- --ignored --nocapture
+#[test]
+#[ignore = "live binary vs JSON throughput benchmark"]
+fn solver_150k() {
+    let dir = tempfile::tempdir_in(ba_test_support::test_root()).unwrap();
+    let root = dir.path();
+    let rt = root.join("rt");
+    std::fs::create_dir(&rt).unwrap();
+    let session = format!("solver-{}", std::process::id());
+    let run = |code: &str| {
+        std::fs::write(root.join("frame.js"), code).unwrap();
+        let out = ba(
+            root,
+            &rt,
+            &session,
+            &["script", "frame.js", "--root", ".", "--atomic", "false"],
+        );
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    // A 300 x 250 quad grid, split into two triangles per cell. Both
+    // inputs supply the entire frame, including topology, on each run.
+    let mut xyz = Vec::new();
+    let mut indices = Vec::new();
+    for y in 0..=250 {
+        for x in 0..=300 {
+            let (u, v) = (x as f32 / 30., y as f32 / 30.);
+            xyz.extend([u, v, u.sin() * v.cos()]);
+            if y < 250 && x < 300 {
+                let a: i32 = y * 301 + x;
+                indices.extend([a, a + 1, a + 301, a + 1, a + 302, a + 301]);
+            }
+        }
+    }
+    let sizes = vec![3i32; 150_000];
+    let bytes: Vec<u8> = xyz
+        .iter()
+        .flat_map(|n| n.to_le_bytes())
+        .chain(indices.iter().chain(&sizes).flat_map(|n| n.to_le_bytes()))
+        .collect();
+    std::fs::write(root.join("data.bin"), bytes).unwrap();
+    std::fs::write(
+        root.join("data.json"),
+        serde_json::to_vec(&(&xyz, &indices, &sizes)).unwrap(),
+    )
+    .unwrap();
+    let binary = format!(
+        r#"
+        const b = fs.read_bytes("data.bin");
+        const positions = new Float32Array(b.buffer,0,{});
+        const face_vertices = new Int32Array(b.buffer,{},450000);
+        const face_sizes = new Int32Array(b.buffer,{},150000);
+    "#,
+        xyz.len(),
+        4 * xyz.len(),
+        4 * (xyz.len() + indices.len())
+    );
+    let json = r#"
+        const a = JSON.parse(fs.read("data.json"));
+        const positions = new Float32Array(a[0]);
+        const face_vertices = new Int32Array(a[1]);
+        const face_sizes = new Int32Array(a[2]);
+    "#;
+    run("C.scene.collection.objects.link(D.objects.new('Bench',D.meshes.new('Bench')));");
+    for (label, end) in [
+        (
+            "read + views",
+            "return [positions.length,face_vertices[449999],face_sizes.length];",
+        ),
+        (
+            "through upload",
+            "return bulk.mesh_upload({object:'Bench',positions,face_vertices,face_sizes,smooth:true});",
+        ),
+    ] {
+        let mut times = [vec![], vec![]];
+        for i in 0..13 {
+            let mut results = vec![];
+            for k in [i % 2, 1 - i % 2] {
+                let out = run(&format!("{}{}", [&binary, json][k], end));
+                results.push(out["result"].clone());
+                if i >= 2 {
+                    times[k].push(out["summary"]["elapsed_ms"].as_f64().unwrap());
+                }
+            }
+            assert_eq!(results[0], results[1]);
+        }
+        let [bin, text] = times.map(|mut ms| {
+            ms.sort_by(f64::total_cmp);
+            ms[ms.len() / 2]
+        });
+        eprintln!(
+            "{label}, median of 11: binary {bin:.3} ms vs JSON {text:.3} ms ({:.2}x)",
+            text / bin
+        );
+    }
+    ba(root, &rt, &session, &["daemon", "stop"]);
+}
