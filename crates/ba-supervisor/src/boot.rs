@@ -25,6 +25,15 @@ use std::time::{Duration, Instant};
 /// What a boot line starts with: `[ba-daemon] boot: <stage>`.
 const LINE_PREFIX: &str = "[ba-daemon] boot: ";
 
+/// Also printed by a directly launched daemon when bind returns PermissionDenied.
+pub const SOCKET_BIND_DENIED_HINT: &str = if cfg!(windows) {
+    "Unix socket bind was denied. Use a writable BAKU_RUNTIME_DIR=C:\\baku and check that the sandbox permits local sockets."
+} else {
+    "Unix socket bind was denied. Use a short writable directory (BAKU_RUNTIME_DIR=/tmp/baku). If it is already writable, allow Unix socket binding in the sandbox or run outside it."
+};
+
+const GPU_UNAVAILABLE_HINT: &str = "No usable GPU device (Metal on macOS). Start with BAKU_GPU=0 for CPU work, or run where the sandbox permits GPU access.";
+
 /// The stages of a daemon's boot, in order. Ready (it answers session.ping) follows the last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
@@ -88,6 +97,51 @@ impl Stage {
         match self {
             Self::Residency => crate::residency::PARK_WAIT + stall,
             _ => stall,
+        }
+    }
+
+    /// Only diagnose the failing stage: an earlier GPU warning can be followed by
+    /// successful CPU initialisation and an unrelated socket failure.
+    pub(crate) fn diagnosis(self, log_tail: &str) -> Option<(&'static str, &'static str)> {
+        let log = log_tail
+            .rsplit_once(LINE_PREFIX)
+            .map_or(log_tail, |(_, tail)| tail);
+        // Prefer the daemon's actual error over warnings. A native crash can leave
+        // only the library's own diagnostics, without a final daemon error.
+        let error = log
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("daemon error: "));
+        match self {
+            Self::Socket => {
+                // Older daemons printed just the OS error, without the actionable hint.
+                let denied = error.is_some_and(|line| {
+                    line.starts_with("cannot bind ")
+                        && (line.ends_with(SOCKET_BIND_DENIED_HINT)
+                            || line.contains(": Operation not permitted")
+                            || line.contains(": Permission denied"))
+                });
+                denied.then_some(("socket_bind_denied", SOCKET_BIND_DENIED_HINT))
+            }
+            Self::Blender | Self::Devices => {
+                let lower = error.unwrap_or(log).to_ascii_lowercase();
+                let unavailable = [
+                    "no gpu backend could be initialised",
+                    "no gpu backend could be initialized",
+                    "no usable gpu device",
+                    "no gpu device",
+                    "no metal device",
+                    "no usable metal device",
+                    "no supported metal device",
+                    "failed to create metal device",
+                    "mtlcreatesystemdefaultdevice returned nil",
+                    "mtlcreatesystemdefaultdevice() returned nil",
+                ]
+                .iter()
+                .any(|message| lower.contains(message));
+                unavailable.then_some(("gpu_unavailable", GPU_UNAVAILABLE_HINT))
+            }
+            _ => None,
         }
     }
 
