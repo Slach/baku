@@ -1,5 +1,5 @@
 // =============================================================================
-// pressure_solve.wgsl (V2 — Algebraically Compatible Staggered MAC Projection)
+// pressure_solve.wgsl (V3 — Algebraically Compatible Staggered MAC Projection)
 //
 // Standalone WGSL 1.0 compute shader shared by Liquids (MAC staggered) and
 // Gas/Smoke/Fire (collocated).
@@ -16,11 +16,12 @@
 //       operator as mode 0 without free-surface air classification; used for
 //       closed/periodic interior wave verification and all-fluid solves).
 //
-// Four entry points, all @workgroup_size(128):
+// Reference MAC and gas passes, all @workgroup_size(128):
 //   1) compute_divergence
 //   2) pressure_sor_red
 //   3) pressure_sor_black
 //   4) subtract_pressure_gradient
+// Liquid: assemble_tiles, size_tiles, solve_tiles, subtract_pressure_gradient.
 // =============================================================================
 
 struct PressureParams {
@@ -36,9 +37,11 @@ struct PressureParams {
 @group(0) @binding(3) var<storage, read_write> grid_div: array<f32>;
 @group(0) @binding(4) var<storage, read> grid_obs_sdf: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> grid_obs_vel: array<vec4<f32>>;
-@group(0) @binding(6) var<storage, read> grid_expansion: array<f32>;
+@group(0) @binding(6) var<storage, read> frozen_source: array<f32>;
 
-const AIR_EPS: f32 = 1e-6;
+// Below 1/8 of a rest cell the B-spline halo is not a pressure cell.
+// Leave the velocity valid for APIC; pressure is atmospheric on these faces.
+const AIR_EPS: f32 = 0.125;
 const P_CLAMP_LO: f32 = -1.0e7;
 const P_CLAMP_HI: f32 = 1.0e7;
 const WARM_DAMP: f32 = 0.85;
@@ -103,7 +106,9 @@ fn is_solid(cidx: u32) -> bool {
 }
 
 fn cell_mass_mac(x: u32, y: u32, z: u32, d: Dims) -> f32 {
-  return grid_vel[face_idx(x, y, z, d)].w;
+  // Binding 6: liquid uses the immutable viscosity RHS (w = occupancy),
+  // gas uses scalar expansion. The gradient pass writes grid_vel in place!
+  return frozen_source[4u * face_idx(x, y, z, d) + 3u];
 }
 
 fn is_air_coord(x: u32, y: u32, z: u32, d: Dims) -> bool {
@@ -301,24 +306,26 @@ fn compute_divergence(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
 
     div = ((u_p - u_m) + (v_p - v_m) + (w_p - w_m)) * inv_dx;
 
-    // Gentle interior-only volume conservation density-error feedback:
-    // Only engages in fully surrounded interior liquid cells where normalized
-    // rest-mass > 1.0 (e.g. compression/pile-up), never at free surfaces.
+    // Relax compression over a physical time, not a fraction *per substep*.
+    // Apply only in the supported interior; an air-facing parcel has no
+    // information about what fraction of the voxel is liquid.
     if (d.mode == 0u && expansion_scale > 0.0) {
-      let m_self = cell_mass_mac(ux, uy, uz, d);
-      if (m_self > 1.05) {
-        let air_xm = in_bounds(ix - 1, iy, iz, d) && !is_solid(cell_idx(u32(ix - 1), uy, uz, d)) && is_air_coord(u32(ix - 1), uy, uz, d);
-        let air_xp = in_bounds(ix + 1, iy, iz, d) && !is_solid(cell_idx(u32(ix + 1), uy, uz, d)) && is_air_coord(u32(ix + 1), uy, uz, d);
-        let air_ym = in_bounds(ix, iy - 1, iz, d) && !is_solid(cell_idx(ux, u32(iy - 1), uz, d)) && is_air_coord(ux, u32(iy - 1), uz, d);
-        let air_yp = in_bounds(ix, iy + 1, iz, d) && !is_solid(cell_idx(ux, u32(iy + 1), uz, d)) && is_air_coord(ux, u32(iy + 1), uz, d);
-        let air_zm = in_bounds(ix, iy, iz - 1, d) && !is_solid(cell_idx(ux, uy, u32(iz - 1), d)) && is_air_coord(ux, uy, u32(iz - 1), d);
-        let air_zp = in_bounds(ix, iy, iz + 1, d) && !is_solid(cell_idx(ux, uy, u32(iz + 1), d)) && is_air_coord(ux, uy, u32(iz + 1), d);
-        let interior = !(air_xm || air_xp || air_ym || air_yp || air_zm || air_zp);
-        if (interior) {
-          let dt = max(params.domain_dx.z, 1e-6);
-          let excess = clamp(m_self - 1.0, 0.0, 1.5);
-          div = div - clamp(excess * expansion_scale / dt, 0.0, 0.35 / dt);
+      let m = cell_mass_mac(ux, uy, uz, d);
+      if (m > 1.08) {
+        var interior = true;
+        for (var axis = 0u; axis < 3u; axis++) {
+          let e = vec3<i32>(vec3<u32>(0u, 1u, 2u) == vec3<u32>(axis));
+          for (var sign = -1; sign <= 1; sign += 2) {
+            let c = vec3<i32>(ix, iy, iz) + sign * e;
+            if (in_bounds(c.x, c.y, c.z, d)) {
+              let q = vec3<u32>(c);
+              if (!is_solid(cell_idx(q.x, q.y, q.z, d)) && is_air_coord(q.x, q.y, q.z, d)) {
+                interior = false;
+              }
+            }
+          }
         }
+        if (interior) { div -= min((m - 1.08) * expansion_scale, 8.0); }
       }
     }
   } else {
@@ -330,7 +337,7 @@ fn compute_divergence(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
     let vz_p = sample_collocated_vel(cidx, ix, iy, iz + 1, d, 2u, true);
     let vz_m = sample_collocated_vel(cidx, ix, iy, iz - 1, d, 2u, false);
     div = (vx_p - vx_m + vy_p - vy_m + vz_p - vz_m) * (0.5 * inv_dx);
-    div = div - grid_expansion[cidx] * expansion_scale;
+    div = div - frozen_source[cidx] * expansion_scale;
   }
 
   grid_div[cidx] = div;
@@ -653,4 +660,178 @@ fn subtract_pressure_gradient(@builtin(global_invocation_id) gid: vec3<u32>, @bu
   v.y = vy;
   v.z = vz;
   grid_vel[idx] = v;
+}
+
+// ---------------------------------------------------------------------------
+// Liquid cut-cell operator. A lane owns one even/odd pair of an 8³ tile.
+// Coefficients are assembled once per substep, not once per SOR iteration.
+// Each tile colour is a separate dispatch. Only face-neighbour halos (the
+// OTHER colour) may be read; edge/corner tiles can be writing concurrently.
+// ---------------------------------------------------------------------------
+@group(0) @binding(7) var<storage, read_write> stencil: array<vec4<u32>>;
+@group(0) @binding(8) var<storage, read_write> tiles: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read_write> tile_args: array<u32>;
+
+var<workgroup> any_liquid: atomic<u32>;
+var<workgroup> tile_pressure: array<f32, 1000>; // 8^3 interior + one-cell apron
+
+// Exact open area of a square cut by the local tangent plane. Projecting
+// the unit square on its normal gives the sum of two uniform variables;
+// integrate the resulting trapezoid analytically (linear limit for b=0).
+fn open_area(sd: f32, n: vec2<f32>) -> f32 {
+  let a = max(abs(n.x), abs(n.y));
+  let b = min(abs(n.x), abs(n.y));
+  let t = sd + 0.5 * (a + b);
+  if (t <= 0.0) { return 0.0; }
+  if (t >= a + b) { return 1.0; }
+  if (b < 1e-5) { return clamp(t / max(a, 1e-5), 0.0, 1.0); }
+  if (t < b) { return t * t / (2.0 * a * b); }
+  if (t < a) { return (t - 0.5 * b) / a; }
+  let h = a + b - t;
+  return 1.0 - h * h / (2.0 * a * b);
+}
+
+struct Face {
+  area: f32,
+  wall: f32,
+};
+
+fn cut_face(lo: vec3<i32>, hi: vec3<i32>, axis: u32, d: Dims) -> Face {
+  if (lo[axis] < 0) { return Face(select(0.0, 1.0, face_open_low(axis)), 0.0); }
+  if (hi[axis] >= i32(params.grid_dims[axis])) { return Face(select(0.0, 1.0, face_open_high(axis)), 0.0); }
+  let l = cell_idx(u32(lo.x), u32(lo.y), u32(lo.z), d);
+  let h = cell_idx(u32(hi.x), u32(hi.y), u32(hi.z), d);
+  let a = grid_obs_sdf[l];
+  let b = grid_obs_sdf[h];
+  if (min(a.w, b.w) > 1.25 * params.domain_dx.x) { return Face(1.0, 0.0); }
+  let lower = a.w <= b.w;
+  let sd = select(b, a, lower);
+  let wall = grid_obs_vel[select(h, l, lower)][axis];
+  // Eliminate solid-centred pressure unknowns (homogeneous Neumann).
+  if (sd.w <= 0.0) { return Face(0.0, wall); }
+  let tangent = vec2<f32>(sd[(axis + 1u) % 3u], sd[(axis + 2u) % 3u]);
+  let centre = sd.w * params.domain_dx.y + select(-0.5, 0.5, lower) * sd[axis];
+  // The matrix uses this same rounded face weight on both sides.
+  let area = round(255.0 * open_area(centre, tangent)) / 255.0;
+  return Face(select(area, 0.0, area < 0.02), wall);
+}
+
+fn assemble_cell(q: vec3<u32>, d: Dims) {
+  if (any(q >= params.grid_dims.xyz)) { return; }
+  let i = cell_idx(q.x, q.y, q.z, d);
+  let mass = cell_mass_mac(q.x, q.y, q.z, d);
+  if (mass <= AIR_EPS || is_solid(i)) {
+    grid_pressure[i] = 0.0;
+    stencil[i] = vec4<u32>(0u);
+    return;
+  }
+  atomicStore(&any_liquid, 1u);
+  let c = vec3<i32>(q);
+  let fi = face_idx(q.x, q.y, q.z, d);
+  var minus = vec3<f32>();
+  var plus = vec3<f32>();
+  var div = 0.0;
+  var interior = true;
+  for (var axis = 0u; axis < 3u; axis++) {
+    let e = vec3<i32>(vec3<u32>(0u, 1u, 2u) == vec3<u32>(axis));
+    let low = cut_face(c - e, c, axis, d);
+    let high = cut_face(c, c + e, axis, d);
+    minus[axis] = low.area;
+    plus[axis] = high.area;
+    let upper = q + vec3<u32>(e);
+    let fp = face_idx(upper.x, upper.y, upper.z, d);
+    // Variational flux through open area plus the swept wall flux on the
+    // complement. The pressure gradient acts on fluid velocity, NOT on
+    // wall velocity (applying this weight twice would break D*G).
+    div += mix(high.wall, grid_vel[fp][axis], high.area) - mix(low.wall, grid_vel[fi][axis], low.area);
+    if (low.area > 0.0 && (c[axis] == 0 || frozen_source[4u * (fi - (fp - fi)) + 3u] <= AIR_EPS)) { interior = false; }
+    if (high.area > 0.0 && (upper[axis] == params.grid_dims[axis] || frozen_source[4u * fp + 3u] <= AIR_EPS)) { interior = false; }
+  }
+  // Implicit density projection: drive the supported interior back toward
+  // rest over a physical time scale. A dead band ignores sampling noise.
+  if (interior) {
+    let error = mass - clamp(mass, 0.92, 1.08);
+    div -= params.domain_dx.x * clamp(error * params.solver.z, -3.0, 8.0);
+  }
+  let diagonal = dot(minus + plus, vec3<f32>(1.0));
+  let inv = select(0.0, 1.0 / max(diagonal, 0.1), diagonal >= 0.1);
+  let rhs = div * params.domain_dx.w * params.domain_dx.x / params.domain_dx.z;
+  stencil[i] = vec4<u32>(pack4x8unorm(vec4<f32>(minus, 0.0)), pack4x8unorm(vec4<f32>(plus, 0.0)), bitcast<u32>(inv), bitcast<u32>(rhs));
+  grid_pressure[i] = select(0.0, grid_pressure[i] * WARM_DAMP, params.flags.z != 0u && inv > 0.0);
+}
+
+@compute @workgroup_size(4, 8, 8)
+fn assemble_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) lane: vec3<u32>) {
+  let q = group * 8u + vec3<u32>(lane.x * 2u, lane.yz);
+  let d = get_dims();
+  assemble_cell(q, d);
+  assemble_cell(q + vec3<u32>(1u, 0u, 0u), d);
+  workgroupBarrier();
+  if (all(lane == vec3<u32>(0u)) && atomicLoad(&any_liquid) != 0u) {
+    let colour = (group.x + group.y + group.z) & 1u;
+    let slot = atomicAdd(&tiles[colour], 1u);
+    atomicStore(&tiles[4u + 2u * slot + colour], group.x | (group.y << 8u) | (group.z << 16u));
+  }
+}
+
+// Kept in a distinct bind group: the indirect argument buffer is never
+// bound as storage during dispatch_workgroups_indirect.
+@compute @workgroup_size(1)
+fn size_tiles() {
+  for (var colour = 0u; colour < 2u; colour++) {
+    let count = atomicExchange(&tiles[colour], 0u);
+    atomicStore(&tiles[2u + colour], count);
+    let offset = colour * 4u;
+    tile_args[offset] = clamp(count, 1u, 65535u);
+    tile_args[offset + 1u] = max((count + 65534u) / 65535u, 1u);
+    tile_args[offset + 2u] = 1u;
+  }
+}
+
+fn load_stencil(p: vec3<u32>, d: Dims) -> vec4<u32> {
+  if (any(p >= params.grid_dims.xyz)) { return vec4<u32>(0u); }
+  return stencil[cell_idx(p.x, p.y, p.z, d)];
+}
+
+fn update_local(i: u32, st: vec4<u32>) {
+  if (st.z == 0u) { return; }
+  let lo = vec3<f32>(tile_pressure[i - 1u], tile_pressure[i - 10u], tile_pressure[i - 100u]);
+  let hi = vec3<f32>(tile_pressure[i + 1u], tile_pressure[i + 10u], tile_pressure[i + 100u]);
+  let sum = dot(lo, unpack4x8unorm(st.x).xyz) + dot(hi, unpack4x8unorm(st.y).xyz);
+  let value = (sum - bitcast<f32>(st.w)) * bitcast<f32>(st.z);
+  tile_pressure[i] = clamp(mix(tile_pressure[i], value, params.solver.x), P_CLAMP_LO, P_CLAMP_HI);
+}
+
+@compute @workgroup_size(4, 8, 8)
+fn solve_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) lane: vec3<u32>,
+               @builtin(local_invocation_index) lid: u32) {
+  let d = get_dims();
+  let colour = params.flags.y;
+  let slot = group.x + 65535u * group.y;
+  let id = atomicLoad(&tiles[min(4u + 2u * slot + colour, arrayLength(&tiles) - 1u)]);
+  let valid = slot < atomicLoad(&tiles[2u + colour]);
+  let base = select(vec3<u32>(1024u), 8u * (vec3<u32>(id, id >> 8u, id >> 16u) & vec3<u32>(255u)), valid);
+  for (var j = lid; j < 1000u; j += 256u) {
+    let local = vec3<u32>(j % 10u, (j / 10u) % 10u, j / 100u);
+    let e = vec3<u32>(local == vec3<u32>(0u)) + vec3<u32>(local == vec3<u32>(9u));
+    let p = base + local - vec3<u32>(1u);
+    if (e.x + e.y + e.z <= 1u && all(p < params.grid_dims.xyz)) {
+      tile_pressure[j] = grid_pressure[cell_idx(p.x, p.y, p.z, d)];
+    }
+  }
+  let parity = (lane.y + lane.z) & 1u;
+  let q = vec3<u32>(lane.x * 2u, lane.yz);
+  let a = base + q + vec3<u32>(parity, 0u, 0u);
+  let b = base + q + vec3<u32>(1u - parity, 0u, 0u);
+  let sa = load_stencil(a, d);
+  let sb = load_stencil(b, d);
+  let i = 111u + q.x + 10u * q.y + 100u * q.z;
+  for (var it = 0u; it < params.flags.w; it++) {
+    workgroupBarrier();
+    update_local(i + parity, sa);
+    workgroupBarrier();
+    update_local(i + 1u - parity, sb);
+  }
+  if (sa.z != 0u) { grid_pressure[cell_idx(a.x, a.y, a.z, d)] = tile_pressure[i + parity]; }
+  if (sb.z != 0u) { grid_pressure[cell_idx(b.x, b.y, b.z, d)] = tile_pressure[i + 1u - parity]; }
 }

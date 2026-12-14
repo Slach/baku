@@ -340,6 +340,7 @@ version = "0.4.30"
 dependencies = [
  "blake3",
  "bytemuck",
+ "glam",
  "pollster",
  "serde",
  "serde_json",

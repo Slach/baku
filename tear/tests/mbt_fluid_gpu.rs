@@ -319,6 +319,8 @@ fn valid_obstacle() -> Collider {
         },
         linear_velocity: [0.0; 3],
         angular_velocity: [0.0; 3],
+        keyframes: Vec::new(),
+        pivot: None,
         sticky: true,
         friction_override: None,
         adhesion_override: None,

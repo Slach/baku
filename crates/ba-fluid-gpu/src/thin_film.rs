@@ -216,6 +216,7 @@ pub struct ThinFilmSolver {
     layout: wgpu::BindGroupLayout,
     clear_pipe: wgpu::ComputePipeline,
     deposit_pipe: wgpu::ComputePipeline,
+    apply_pipe: wgpu::ComputePipeline,
     pressure_pipe: wgpu::ComputePipeline,
     step_pipe: wgpu::ComputePipeline,
     front_is_a: bool,
@@ -313,7 +314,8 @@ impl ThinFilmSolver {
 
         let clear_pipe = make_pipe("film_clear_deposit");
         let deposit_pipe = make_pipe("film_deposit_particles");
-        let pressure_pipe = make_pipe("film_apply_deposit_and_pressure");
+        let apply_pipe = make_pipe("film_apply_deposit");
+        let pressure_pipe = make_pipe("film_pressure");
         let step_pipe = make_pipe("film_step_conservative");
 
         Ok(Self {
@@ -332,6 +334,7 @@ impl ThinFilmSolver {
             layout,
             clear_pipe,
             deposit_pipe,
+            apply_pipe,
             pressure_pipe,
             step_pipe,
             front_is_a: true,
@@ -433,6 +436,11 @@ impl ThinFilmSolver {
         particles: Option<(&wgpu::Buffer, u32)>,
     ) -> FluidResult<ThinFilmStats> {
         let started = Instant::now();
+        if !frame_dt.is_finite() || frame_dt <= 0.0 {
+            return Err(FluidError::InvalidConfig(
+                "thin-film frame_dt must be finite and positive".into(),
+            ));
+        }
         let substeps = self.config.substeps_per_frame.max(1);
         let dt = frame_dt / substeps as f32;
 
@@ -478,16 +486,12 @@ impl ThinFilmSolver {
                 pass.set_pipeline(&self.deposit_pipe);
                 pass.set_bind_group(0, init_bg, &[]);
                 pass.dispatch_workgroups(part_wg, 1, 1);
+                pass.set_pipeline(&self.apply_pipe);
+                pass.dispatch_workgroups(cell_wg, 1, 1);
             }
 
-            for s in 0..substeps {
+            for _ in 0..substeps {
                 let bg = if self.front_is_a { &bg_ab } else { &bg_ba };
-                if s > 0 {
-                    // Clear deposit accumulator after substep 0 applied it
-                    pass.set_pipeline(&self.clear_pipe);
-                    pass.set_bind_group(0, bg, &[]);
-                    pass.dispatch_workgroups(cell_wg, 1, 1);
-                }
                 pass.set_pipeline(&self.pressure_pipe);
                 pass.set_bind_group(0, bg, &[]);
                 pass.dispatch_workgroups(cell_wg, 1, 1);
@@ -585,7 +589,7 @@ impl ThinFilmConfig {
                 let i = u + v * nu;
                 if [i, i + 1, i + nu, i + nu + 1]
                     .iter()
-                    .any(|&j| state[j][0] > min_thickness_m)
+                    .any(|&j| state[j][0] > min_thickness_m || state[j][3] > 0.02)
                 {
                     active[i] = true;
                     count += 1;
@@ -614,7 +618,13 @@ impl ThinFilmConfig {
         let mut front = vec![u32::MAX; nu * nv];
         // Keep a micron of relief even on dry rim vertices: coincident pairs
         // would produce zero-area side faces. The attribute is always physical.
-        let height = |i: usize| (state[i][0] * scale).max(1e-6);
+        // The optical residue persists after the mobile film drains. Keep
+        // thickness and wet_mask as separate physical and shading attributes.
+        let height = |i: usize| {
+            (state[i][0] * scale)
+                .max(state[i][3].clamp(0.0, 1.0) * 0.00042)
+                .max(1e-6)
+        };
         let mut vertex = |u: usize, v: usize, isolated: bool| {
             let i = u + v * nu;
             if !isolated && front[i] != u32::MAX {
@@ -683,7 +693,7 @@ impl ThinFilmSolver {
         let gu = dot3(g, tu);
         let gv = dot3(g, tv);
         let gn = dot3(g, nw);
-        let mut flags = 3u32; // closed u & v sides
+        let mut flags = 3u32 | (self.config.substeps_per_frame << 8); // closed u & v plus frame/substep ratio
         if self.config.open_bottom {
             flags |= 4u32;
         }

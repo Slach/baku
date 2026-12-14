@@ -16,6 +16,7 @@ fn solve(dir: &Path, scene: &str, args: &[&str]) -> Value {
             scene,
             "--res",
             "48",
+            "--allow-coarse",
             "--particles",
             "40000",
             "--out-dir",
@@ -47,6 +48,16 @@ fn help_and_layer_errors_are_available_before_gpu_startup() {
     ] {
         assert!(text.contains(word), "{word}");
     }
+    let coarse = ba()
+        .args(["fluid", "solve", "--scene", "lake_splash", "--res", "48"])
+        .output()
+        .unwrap();
+    assert!(!coarse.status.success());
+    let error = String::from_utf8_lossy(&coarse.stderr);
+    assert!(
+        error.contains("COARSE_LIQUID_VOXEL") && error.contains("increase resolution"),
+        "{error}"
+    );
     for layers in ["liquid,waves", "shallow_water", "liquid,liquid", "vdb"] {
         let out = ba()
             .args([
@@ -87,13 +98,17 @@ fn wall_lake_swamp_and_smoke_export_their_own_frames() {
                 assert!(header.contains(&format!("property float {name}\n")));
             }
         }
-        assert_eq!(
-            seq.layers.keys().copied().collect::<Vec<_>>(),
-            [Layer::Liquid, grid]
-        );
+        // The ooze preset disables secondaries. Enabled spray is a
+        // separate indexed binary track, even during empty intervals.
+        let layers = if scene == "swamp_plunge" {
+            vec![Layer::Liquid, grid]
+        } else {
+            vec![Layer::Liquid, Layer::Spray, grid]
+        };
+        assert_eq!(seq.layers.keys().copied().collect::<Vec<_>>(), layers);
         let mut binary_bytes = fs::metadata(dir.join(MANIFEST)).unwrap().len() as usize;
         let mut json_bytes = 0;
-        for layer in [Layer::Liquid, grid] {
+        for layer in layers {
             assert_eq!(receipt["export"]["layers"][layer.name()]["frames"], 12);
             let mut previous = None;
             let mut changed = 0;
@@ -105,6 +120,16 @@ fn wall_lake_swamp_and_smoke_export_their_own_frames() {
                 }
                 let surface = seq.load(&dir, layer, f).unwrap();
                 let mesh = &surface.mesh;
+                if layer == Layer::Spray {
+                    assert_eq!(mesh.vertex_count(), sample.vertices);
+                    assert!(
+                        surface
+                            .scalars
+                            .iter()
+                            .all(|(_, a)| a.len() == sample.vertices)
+                    );
+                    continue;
+                }
                 if mesh.is_empty() {
                     continue;
                 }
@@ -137,7 +162,9 @@ fn wall_lake_swamp_and_smoke_export_their_own_frames() {
                 .len();
                 previous = Some(surface.mesh.positions);
             }
-            assert!(changed >= 2, "{scene} {layer:?}: only {changed} changes");
+            if layer != Layer::Spray {
+                assert!(changed >= 2, "{scene} {layer:?}: only {changed} changes");
+            }
         }
         eprintln!(
             "{scene} {}: {binary_bytes} native vs {json_bytes} compact JSON bytes ({:.2}x)",

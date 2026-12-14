@@ -2,6 +2,7 @@
 //! meshes: variable topology, empty intervals and visibility survive a .blend
 //! round trip and work in Blender's batched renderer without a frame callback.
 
+use super::material::Materials;
 use super::{
     DEFAULT_OUTPUT_OBJECT, count, fluid_error, get, option, output_name, round_ms, validation,
 };
@@ -64,14 +65,16 @@ fn upload(engine: &BlenderEngine, name: &str, mut surface: Surface) -> Result<R,
     let object = objects
         .named(name)?
         .ok_or_else(|| format!("mesh '{name}' not found after upload"))?;
-    if !mesh.is_empty() {
+    if !mesh.positions.is_empty() {
         let data = object.ptr("data")?;
-        field(
-            data,
-            "custom_normal",
-            "FLOAT_VECTOR",
-            mesh.normals.as_flattened_mut(),
-        )?;
+        if !mesh.indices.is_empty() {
+            field(
+                data,
+                "custom_normal",
+                "FLOAT_VECTOR",
+                mesh.normals.as_flattened_mut(),
+            )?;
+        }
         field(
             data,
             "velocity",
@@ -85,27 +88,15 @@ fn upload(engine: &BlenderEngine, name: &str, mut surface: Surface) -> Result<R,
     Ok(object)
 }
 
-fn resolve_materials(names: &BTreeMap<Layer, String>) -> Result<BTreeMap<Layer, R>, String> {
-    let materials = R::data()?.ptr("materials")?;
-    names
-        .iter()
-        .map(|(&layer, name)| {
-            let mat = materials
-                .named(name)?
-                .ok_or_else(|| format!("material '{name}' not found"))?;
-            Ok((layer, mat))
-        })
-        .collect()
-}
-
 pub(super) fn last(
     engine: &BlenderEngine,
+    seq: &Sequence,
     base: &str,
     surfaces: BTreeMap<Layer, Surface>,
     materials: &BTreeMap<Layer, String>,
 ) -> Result<Vec<String>, CommandError> {
     let _handles = Handles::acquire().map_err(error)?;
-    let materials = resolve_materials(materials).map_err(error)?;
+    let mut materials = Materials::resolve(seq, materials).map_err(error)?;
     let mut names = vec![];
     for (layer, surface) in surfaces {
         let name = if layer == Layer::Liquid {
@@ -114,9 +105,7 @@ pub(super) fn last(
             format!("{base}.{}", layer.name())
         };
         let ob = upload(engine, &name, surface).map_err(error)?;
-        if let Some(&mat) = materials.get(&layer) {
-            ob.set_ptr("active_material", Some(mat)).map_err(error)?;
-        }
+        materials.bind(ob, layer, Some(ob)).map_err(error)?;
         names.push(name);
     }
     Ok(names)
@@ -198,7 +187,7 @@ pub(super) fn keyed(
         ));
     }
     let _handles = Handles::acquire().map_err(error)?;
-    let materials = resolve_materials(materials).map_err(error)?;
+    let mut materials = Materials::resolve(seq, materials).map_err(error)?;
     let scene = R::context().and_then(|c| c.ptr("scene")).map_err(error)?;
     let children = scene
         .ptr("collection")
@@ -220,7 +209,15 @@ pub(super) fn keyed(
         group.custom(OWNER, Arg::Str(base))?;
         let objects = data.ptr("objects")?;
         let meshes = data.ptr("meshes")?;
-        for (&layer, track) in &seq.layers {
+        let mut tracks: Vec<_> = seq
+            .layers
+            .iter()
+            .map(|(&layer, track)| (layer, track))
+            .collect();
+        if seq.embedded_spray() {
+            tracks.push((Layer::Spray, &seq.layers[&Layer::Liquid]));
+        }
+        for (layer, track) in tracks {
             if layer == Layer::Vdb {
                 continue;
             }
@@ -231,7 +228,7 @@ pub(super) fn keyed(
                 let surface = seq
                     .load(dir, layer, sample.frame)
                     .map_err(|e| e.to_string())?;
-                if surface.mesh.is_empty() {
+                if surface.mesh.positions.is_empty() {
                     continue;
                 }
                 let name = format!("{base}.{}.{:04}", layer.name(), sample.frame);
@@ -246,14 +243,7 @@ pub(super) fn keyed(
                 group.ptr("objects")?.exec("link", &[Arg::Ptr(ob)])?;
                 ob.custom(OWNER, Arg::Str(base))?;
                 upload(engine, &ob.string("name")?, surface)?;
-                let mat = match (materials.get(&layer), prior) {
-                    (Some(&mat), _) => Some(mat),
-                    (None, Some(old)) => old.opt("active_material")?,
-                    (None, None) => None,
-                };
-                if let Some(mat) = mat {
-                    ob.set_ptr("active_material", Some(mat))?;
-                }
+                materials.bind(ob, layer, prior)?;
                 let after = sample
                     .frame
                     .saturating_add(seq.output.stride)
@@ -296,7 +286,14 @@ pub(super) fn load(
     import: bool,
 ) -> Result<Value, CommandError> {
     let started = Instant::now();
-    let seq = Sequence::open(dir).map_err(fluid_error)?;
+    let mut seq = Sequence::open(dir).map_err(fluid_error)?;
+    if let Some(enabled) = option(map, "auto_material")? {
+        seq.auto_material = Some(enabled);
+    }
+    if let Some(look) = option(map, "preset")? {
+        seq.look = Some(look);
+    }
+    let materials = option(map, "materials")?.unwrap_or_default();
     if import {
         if seq.layers.keys().all(|&layer| layer == Layer::Vdb) {
             return Err(validation(
@@ -305,7 +302,6 @@ pub(super) fn load(
             ));
         }
         let base = output_name(map, "output_object")?;
-        let materials = option(map, "materials")?.unwrap_or_default();
         let names = keyed(engine, dir, &seq, &base, &materials)?;
         return Ok(json!({
             "collection": base, "uploads": names.len(), "layers": seq.summary(),
@@ -338,7 +334,9 @@ pub(super) fn load(
     });
     let decoded = started.elapsed();
     let _handles = Handles::acquire().map_err(error)?;
-    upload(engine, &object, surface).map_err(error)?;
+    let mut materials = Materials::resolve(&seq, &materials).map_err(error)?;
+    let ob = upload(engine, &object, surface).map_err(error)?;
+    materials.bind(ob, layer, Some(ob)).map_err(error)?;
     let elapsed = started.elapsed();
     Ok(json!({
         "object":object, "frame":frame, "layer":layer, "vertices":vertices, "triangles":triangles,

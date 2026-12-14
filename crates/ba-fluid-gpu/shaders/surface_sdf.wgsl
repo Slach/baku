@@ -1,9 +1,9 @@
 // =============================================================================
-// surface_sdf.wgsl (V2 — True Spatial Yu & Turk (2013) Covariance PCA +
+// surface_sdf.wgsl (V3 — True Spatial Yu & Turk (2013) Covariance PCA +
 // Volume-Conserving Normalized Anisotropic Splat + Galilean-Invariant Filter)
 //
 // Standalone WGSL 1.0 (Vulkan / Metal / DX12 portable).
-// Zero extra bindings (same 6 bindings), zero extra VRAM:
+// Optional half-pitch mode marks and compacts particle-support pages first.
 //   Pass 1: clear_surface          - zeroes sdf_fixed, sdf_a, sdf_b, surf_vel
 //   Pass 2: accumulate_moments     - scatters particle mass + sub-voxel offset into sdf_fixed
 //   Pass 3: finalize_moments       - writes per-cell (centroid_offset.xyz, mass) to surf_vel
@@ -16,12 +16,13 @@
 //                                      F(x) = sum (m/rho / dx^3) * (315/(64*pi)) * det(G) * (1-r^2)^3
 //   Pass 5: finalize_sdf           - phi = iso_level - F(x), overwrites surf_vel with surface velocity
 //   Pass 6: smooth_sdf_narrow_band - Galilean-invariant narrow-band bilateral curvature filter
+//   Passes 7-9: volume_histogram, match_volume, apply_volume_and_solids
 // =============================================================================
 
 const FIXED_POINT_MASS_SCALE: f32 = 65536.0;
-const FIXED_POINT_VEL_SCALE: f32  = 4096.0;
+const FIXED_POINT_VEL_SCALE: f32 = 65536.0;
 const INV_MASS_SCALE: f32 = 1.0 / 65536.0;
-const INV_VEL_SCALE: f32  = 1.0 / 4096.0;
+const INV_VEL_SCALE: f32 = 1.0 / 65536.0;
 
 const PI_F: f32 = 3.141592653589793;
 // Normalization constant of 3D polynomial kernel k(r) = (1 - r^2)^3:
@@ -31,12 +32,12 @@ const KERNEL_NORM_3D: f32 = 1.5666814710608448;
 // Exact 1D bulk variance of (1 - (d/r)^3) on a uniform ball of radius r: 0.15 * r^2
 const BULK_SIGMA_FRAC: f32 = 0.3872983346207417; // sqrt(0.15)
 
-const MAX_SPLAT_EXTENT_VOXELS: f32 = 2.6;
+const MAX_SPLAT_EXTENT_VOXELS: f32 = 3.0;
 const MIN_KERNEL_RADIUS_VOXELS: f32 = 0.6;
 
 const NARROW_BAND_HALF_WIDTH: f32 = 2.0;
 const NARROW_BAND_TAPER_START: f32 = 1.0;
-const CURVATURE_GAIN: f32 = 0.50;
+const CURVATURE_GAIN: f32 = 0.28;
 const MAX_CORRECTION: f32 = 0.12;
 const MIN_GRADIENT_MAG: f32 = 0.15;
 
@@ -61,6 +62,7 @@ struct GpuSurfaceParams {
   domain_min_dx: vec4<f32>,   // min_x, min_y, min_z, dx
   kernel: vec4<f32>,          // particle_radius_vox, iso_level, aniso_kr, smooth_weight
   caps: vec4<u32>,            // max_vertices, max_triangles, use_anisotropic (0/1), rest_density_x100
+  band: vec4<u32>, // bricks X,Y,total,capacity (0 for base grid)
 };
 
 @group(0) @binding(0) var<uniform> params: GpuSurfaceParams;
@@ -69,25 +71,81 @@ struct GpuSurfaceParams {
 @group(0) @binding(3) var<storage, read_write> sdf_a: array<f32>;
 @group(0) @binding(4) var<storage, read_write> sdf_b: array<f32>;
 @group(0) @binding(5) var<storage, read_write> surf_vel: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> volume: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read> solids: array<vec4<f32>>;
 
+// Sparse high-resolution surface pages. Header in the splat scratch:
+// [live count | virtual -> physical | physical -> virtual]. Page zero
+// is a permanently empty halo for neighbours outside the support band.
+fn header() -> u32 {
+  return select(0u, 1u + params.band.z + params.band.w, params.band.z != 0u);
+}
+fn page_id(c: vec3<u32>) -> u32 {
+  return c.x + params.band.x * (c.y + params.band.y * c.z);
+}
 fn cell_index(x: u32, y: u32, z: u32, nx: u32, ny: u32) -> u32 {
-  return x + y * nx + z * nx * ny;
+  if (params.band.z == 0u) { return x + y * nx + z * nx * ny; }
+  let brick = page_id(vec3<u32>(x, y, z) / 8u);
+  let page = u32(atomicLoad(&sdf_fixed[1u + brick]));
+  return 512u * page + (x & 7u) + 8u * (y & 7u) + 64u * (z & 7u);
 }
 
 fn cell_coord(idx: u32, nx: u32, ny: u32) -> vec3<u32> {
-  let plane = nx * ny;
-  let z = idx / plane;
-  let rem = idx - z * plane;
-  let y = rem / nx;
-  let x = rem - y * nx;
-  return vec3<u32>(x, y, z);
+  if (params.band.z == 0u) { return vec3<u32>(idx % nx, (idx / nx) % ny, idx / (nx * ny)); }
+  if (idx < 512u) { return params.grid_dims.xyz; }
+  let id = u32(atomicLoad(&sdf_fixed[params.band.z + idx / 512u]));
+  let p = vec3<u32>(id % params.band.x, (id / params.band.x) % params.band.y, id / (params.band.x * params.band.y));
+  return 8u * p + vec3<u32>(idx & 7u, (idx >> 3u) & 7u, (idx >> 6u) & 7u);
 }
 
 fn surface_cell_count(nx: u32, ny: u32, nz: u32) -> u32 {
-  let grid_cells = nx * ny * nz;
-  let m0 = min(grid_cells, arrayLength(&sdf_a));
-  let m1 = min(arrayLength(&sdf_b), arrayLength(&surf_vel));
-  return min(min(m0, m1), arrayLength(&sdf_fixed) / 4u);
+  if (params.band.z == 0u) { return nx * ny * nz; }
+  return (1u + min(params.band.w, u32(atomicLoad(&sdf_fixed[0])))) * 512u;
+}
+
+@compute @workgroup_size(128)
+fn mark_surface_band(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let i = gid.x + gid.y * nwg.x * 128u;
+  if (i >= params.grid_dims.w) { return; }
+  let p = particles[i];
+  if ((bitcast<u32>(p.c2_flags.w) & 1u) == 0u) { return; }
+  let cell = (p.pos_mass.xyz - params.domain_min_dx.xyz) / params.domain_min_dx.w - vec3<f32>(0.5);
+  // Includes the largest ellipsoid, relocation and one full MC apron.
+  let lo = vec3<u32>(max(cell - vec3<f32>(4.5), vec3<f32>(0.0))) / 8u;
+  let hi = min(vec3<u32>(cell + vec3<f32>(4.5)), params.grid_dims.xyz - vec3<u32>(1u)) / 8u;
+  for (var z = lo.z; z <= hi.z; z++) {
+    for (var y = lo.y; y <= hi.y; y++) {
+      for (var x = lo.x; x <= hi.x; x++) {
+        atomicStore(&sdf_fixed[1u + page_id(vec3<u32>(x, y, z))], 1);
+      }
+    }
+  }
+}
+
+@compute @workgroup_size(128)
+fn compact_surface_band(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let id = gid.x + gid.y * nwg.x * 128u;
+  if (id >= params.band.z || atomicLoad(&sdf_fixed[id + 1u]) == 0) { return; }
+  let page = 1u + u32(atomicAdd(&sdf_fixed[0], 1));
+  if (page > params.band.w) {
+    atomicStore(&sdf_fixed[id + 1u], 0);
+    return;
+  }
+  atomicStore(&sdf_fixed[id + 1u], i32(page));
+  atomicStore(&sdf_fixed[params.band.z + page], i32(id));
+}
+
+// Lift a coarse analytic SDF to a subvoxel sample by its local supporting
+// plane. Final vertices are constrained to the exact rigid primitive.
+fn obstacle(c: vec3<u32>) -> vec4<f32> {
+  let scale = select(1u, 2u, params.band.z != 0u);
+  let g = c / scale;
+  let n = params.grid_dims.xyz / scale;
+  let i = g.x + n.x * (g.y + n.y * g.z);
+  if (i >= arrayLength(&solids)) { return vec4<f32>(0.0, 0.0, 0.0, 1e6); }
+  let a = solids[i];
+  let offset = vec3<f32>(c % scale) - vec3<f32>(0.5 * f32(scale - 1u));
+  return vec4<f32>(a.xyz, a.w / params.domain_min_dx.w + dot(a.xyz, offset));
 }
 
 fn sanitize_vel(v: vec3<f32>) -> vec3<f32> {
@@ -123,7 +181,7 @@ fn particle_vol_ratio(p: GpuParticle, dx: f32) -> f32 {
   let rest_rho = max(rest_density_from_params(), 1.0);
   // Prefer physical m / (rho * dx^3), clamped safely for synthetic unit-mass test particles.
   let v_from_mass = p.pos_mass.w / (rest_rho * cell_vol);
-  return clamp(v_from_mass, 0.01, 1.0);
+  return clamp(v_from_mass, 0.0001, select(1.0, 8.0, params.band.z != 0u));
 }
 
 // -----------------------------------------------------------------------------
@@ -218,7 +276,7 @@ fn clear_surface(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
   let idx = gid.x + gid.y * (nwg.x * 128u);
   if (idx >= surface_cell_count(nx, ny, nz)) { return; }
 
-  let base = idx * 4u;
+  let base = header() + idx * 4u;
   atomicStore(&sdf_fixed[base + 0u], 0);
   atomicStore(&sdf_fixed[base + 1u], 0);
   atomicStore(&sdf_fixed[base + 2u], 0);
@@ -258,7 +316,7 @@ fn accumulate_moments(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
   let off = clamp(pf - vec3<f32>(f32(ci.x), f32(ci.y), f32(ci.z)), vec3<f32>(-0.5), vec3<f32>(0.5));
   let vr = particle_vol_ratio(p, dx);
   let cell = cell_index(u32(ci.x), u32(ci.y), u32(ci.z), nx, ny);
-  let base = cell * 4u;
+  let base = header() + cell * 4u;
 
   atomicAdd(&sdf_fixed[base + 0u], i32(clamp(round(vr * FIXED_POINT_MASS_SCALE), 1.0, 20000000.0)));
   atomicAdd(&sdf_fixed[base + 1u], i32(clamp(round(vr * off.x * FIXED_POINT_VEL_SCALE), -20000000.0, 20000000.0)));
@@ -281,7 +339,7 @@ fn finalize_moments(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
   let idx = gid.x + gid.y * (nwg.x * 128u);
   if (idx >= surface_cell_count(nx, ny, nz)) { return; }
 
-  let base = idx * 4u;
+  let base = header() + idx * 4u;
   let w = f32(atomicLoad(&sdf_fixed[base + 0u])) * INV_MASS_SCALE;
   if (w > 1e-6) {
     let ox = (f32(atomicLoad(&sdf_fixed[base + 1u])) * INV_VEL_SCALE) / w;
@@ -326,6 +384,11 @@ fn splat_particles_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
   let kr = clamp(params.kernel.z, 1.0, 8.0);
   let pvel = sanitize_vel(p.vel_vol.xyz);
   let vr = particle_vol_ratio(p, dx);
+  // Only active primary parcels own bulk volume. A carry extends this
+  // fixed-point sum without requiring atomic<u64> on any backend.
+  let inc = u32(round(vr * VOLUME_SCALE));
+  let old = atomicAdd(&volume[MASS_LO], inc);
+  if (old + inc < old) { atomicAdd(&volume[MASS_HI], 1u); }
 
   let pf = (ppos - origin) * inv_dx - vec3<f32>(0.5);
   if (!all(abs(pf) <= vec3<f32>(FINITE_LIMIT))) { return; }
@@ -385,7 +448,7 @@ fn splat_particles_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
     if (w_sum > 0.25 && occ_cells >= 4.0) {
       let inv_w = 1.0 / w_sum;
       let dm = mean_pos * inv_w;
-      let reloc_alpha = clamp((occ_cells - 3.0) / 10.0, 0.0, 1.0) * 0.45;
+      let reloc_alpha = clamp((occ_cells - 3.0) / 10.0, 0.0, 1.0) * 0.25;
       x_hat = pf + dm * reloc_alpha;
 
       let c00 = max(m00 * inv_w - dm.x * dm.x, 0.0);
@@ -487,7 +550,14 @@ fn splat_particles_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
         if (!(w > 1e-6)) { continue; }
 
         let cell = cell_index(u32(cx), u32(cy), u32(cz), nx, ny);
-        let base = cell * 4u;
+        // No splat through a thin gate: compare the parcel with the
+        // tangent plane on the sample's side of the closest solid.
+        if (arrayLength(&solids) > 1u) {
+          let sd = obstacle(vec3<u32>(u32(cx), u32(cy), u32(cz)));
+          let signed = sd.w;
+          if (signed <= 0.0 || (signed < MAX_SPLAT_EXTENT_VOXELS && signed + dot(sd.xyz, pf - vec3<f32>(f32(cx), f32(cy), f32(cz))) < 0.0)) { continue; }
+        }
+        let base = header() + cell * 4u;
         let wi = i32(clamp(round(w * FIXED_POINT_MASS_SCALE), 1.0, 20000000.0));
 
         atomicAdd(&sdf_fixed[base + 0u], wi);
@@ -515,7 +585,7 @@ fn finalize_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
   let idx = gid.x + gid.y * (nwg.x * 128u);
   if (idx >= surface_cell_count(nx, ny, nz)) { return; }
 
-  let base = idx * 4u;
+  let base = header() + idx * 4u;
   let weight = f32(atomicLoad(&sdf_fixed[base + 0u])) * INV_MASS_SCALE;
   let momentum = vec3<f32>(
     f32(atomicLoad(&sdf_fixed[base + 1u])),
@@ -529,7 +599,7 @@ fn finalize_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
   // Enforce positive SDF on the outermost 1-voxel shell so no liquid body can
   // slice open across the Marching Cubes boundary!
   let co = cell_coord(idx, nx, ny);
-  if (co.x == 0u || co.y == 0u || co.z == 0u || co.x + 1u == nx || co.y + 1u == ny || co.z + 1u == nz) {
+  if (any(co == vec3<u32>(0u)) || any(co + vec3<u32>(1u) >= params.grid_dims.xyz)) {
     sdf_value = max(sdf_value, max(params.kernel.y * 0.25, 0.05));
   }
 
@@ -577,7 +647,7 @@ fn smooth_sdf_narrow_band(@builtin(global_invocation_id) gid: vec3<u32>, @builti
 
   let co = cell_coord(idx, nx, ny);
   // Keep outermost border ring strictly positive & untouched
-  if (co.x == 0u || co.y == 0u || co.z == 0u || co.x + 1u == nx || co.y + 1u == ny || co.z + 1u == nz) {
+  if (any(co == vec3<u32>(0u)) || any(co + vec3<u32>(1u) >= params.grid_dims.xyz)) {
     sdf_b[idx] = max(c, 0.05);
     return;
   }
@@ -637,4 +707,101 @@ fn smooth_sdf_narrow_band(@builtin(global_invocation_id) gid: vec3<u32>, @builti
   var result = c + correction * smooth_weight * taper;
   if (!(abs(result) <= FINITE_LIMIT)) { result = c; }
   sdf_b[idx] = result;
+}
+
+// Volume matching is done on the smoothed density, before triangulation.
+// Histogram 2x2x2 trilinear samples per cube. The integral of density
+// itself is NOT the volume of the 0.48 level set. Even a normalized splat
+// loses a whole sheet when the two free surfaces start to overlap.
+const BINS: u32 = 512u;
+const BIN_SCALE: f32 = 512.0;
+const MASS_LO: u32 = 512u;
+const MASS_HI: u32 = 513u;
+const THRESHOLD: u32 = 514u;
+const VOLUME_SCALE: f32 = 6144.0; // exact for 1,2,3,4,6,8,... samples/cell
+
+fn clearance(idx: u32) -> f32 {
+  if (params.band.z == 0u) {
+    if (idx >= arrayLength(&solids)) { return 1e6; }
+    return solids[idx].w / params.domain_min_dx.w;
+  }
+  if (idx < 512u) { return 1e6; }
+  return obstacle(cell_coord(idx, params.grid_dims.x, params.grid_dims.y)).w;
+}
+
+fn density(idx: u32) -> f32 {
+  if (clearance(idx) <= 0.0) { return 0.0; }
+  return max(params.kernel.y - sdf_a[idx], 0.0);
+}
+
+@compute @workgroup_size(128)
+fn volume_histogram(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let idx = gid.x + gid.y * (nwg.x * 128u);
+  let n = params.grid_dims.xyz;
+  if (idx >= surface_cell_count(n.x, n.y, n.z)) { return; }
+  let c = cell_coord(idx, n.x, n.y);
+  if (any(c + vec3<u32>(1u) >= n)) { return; }
+  let x = c.x;
+  let y = c.y;
+  let z = c.z;
+  let a = vec4<f32>(density(idx), density(cell_index(x, y + 1u, z, n.x, n.y)), density(cell_index(x, y, z + 1u, n.x, n.y)), density(cell_index(x, y + 1u, z + 1u, n.x, n.y)));
+  let b = vec4<f32>(density(cell_index(x + 1u, y, z, n.x, n.y)), density(cell_index(x + 1u, y + 1u, z, n.x, n.y)), density(cell_index(x + 1u, y, z + 1u, n.x, n.y)), density(cell_index(x + 1u, y + 1u, z + 1u, n.x, n.y)));
+  if (all(max(a, b) < vec4<f32>(0.05))) { return; }
+  for (var i = 0; i < 2; i++) {
+    let yz = mix(a, b, 0.25 + 0.5 * f32(i));
+    for (var j = 0; j < 2; j++) {
+      let zz = mix(yz.xz, yz.yw, 0.25 + 0.5 * f32(j));
+      for (var k = 0; k < 2; k++) {
+        let v = mix(zz.x, zz.y, 0.25 + 0.5 * f32(k));
+        let bin = min(u32(v * BIN_SCALE), BINS - 1u);
+        atomicAdd(&volume[bin], 1u);
+      }
+    }
+  }
+}
+
+@compute @workgroup_size(1)
+fn match_volume() {
+  let cells = (f32(atomicLoad(&volume[MASS_HI])) * 4294967296.0 + f32(atomicLoad(&volume[MASS_LO]))) / VOLUME_SCALE;
+  let iso = params.kernel.y;
+  var cut = iso;
+  // Bound the correction: never grow unsupported halos to compensate for
+  // sub-grid drops, or make a near-empty frame flicker from a few samples.
+  if (cells >= 8.0) {
+    var left = cells * 8.0;
+    cut = 0.0;
+    for (var i = i32(BINS) - 1; i >= 0; i--) {
+      let count = f32(atomicLoad(&volume[u32(i)]));
+      if (count >= left) {
+        cut = (f32(i) + 1.0 - left / max(count, 1.0)) / BIN_SCALE;
+        break;
+      }
+      left -= count;
+    }
+    cut = clamp(cut, iso * 0.35, iso * 1.35);
+  }
+  atomicStore(&volume[THRESHOLD], bitcast<u32>(cut));
+}
+
+@compute @workgroup_size(128)
+fn apply_volume_and_solids(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let idx = gid.x + gid.y * (nwg.x * 128u);
+  let n = params.grid_dims.xyz;
+  if (idx >= surface_cell_count(n.x, n.y, n.z)) { return; }
+  let cut = bitcast<f32>(atomicLoad(&volume[THRESHOLD]));
+  let c = cell_coord(idx, n.x, n.y);
+  if (any(c >= n)) { return; }
+  let border = any(c == vec3<u32>(0u)) || any(c + vec3<u32>(1u) == n);
+  let phi = sdf_a[idx] + (cut - params.kernel.y);
+  // Convert density to an approximate signed distance in voxel units
+  // (average slope of the compact kernel across a planar interface).
+  // Carve AFTER filtering: smoothing must not fill a door or the outer ring.
+  let d = clearance(idx);
+  // Keep the full interior density even if the first sample is very
+  // close to the wall. Truncating |phi| there also shrinks *the other*
+  // side of a one-node sheet. Only impose the sign inside the solid;
+  // the exact contact on the solid-facing edge follows in the mesher.
+  let capped = select(phi, max(phi, (0.035 - d) * 0.70), d <= 0.035);
+  sdf_a[idx] = select(capped, max(capped, 0.05), border);
+  if (clearance(idx) < 3.0) { surf_vel[idx].w = -max(surf_vel[idx].w, 1e-8); }
 }

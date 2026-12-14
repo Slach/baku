@@ -26,7 +26,9 @@ struct GpuSimParams {
   whitewater_cfg: vec4<f32>,     // emit_vel_thresh, emit_crest_thresh, air_drag, max_whitewater_f32
   force_field: vec4<f32>,        // wind_x, wind_y, wind_z, vortex_strength
   bounds_flags: vec4<u32>,       // boundary_mask, substep_index, frame_index, max_particles
-  extra: vec4<f32>,              // time_s, sor_omega, adhesion_yield_stress, fixed_point_scale
+  extra: vec4<f32>,              // time_s, sor_omega, adhesion_yield_stress, secondary_lifetime_s
+  witness_min: vec4<f32>,
+  witness_max: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: GpuSimParams;
@@ -38,10 +40,10 @@ struct GpuSimParams {
 @group(0) @binding(6) var<storage, read_write> counters: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> grid_vel_rhs: array<vec4<f32>>;
 
-const P2G_MASS_SCALE: f32 = 65536.0;
-const P2G_VEL_SCALE: f32  = 16384.0;
+const P2G_MASS_SCALE: f32 = 262144.0;
+const P2G_VEL_SCALE: f32 = 262144.0;
 const COUNTER_VEL_SCALE: f32 = 4096.0;
-const MASS_EPS: f32 = 1e-6;
+const MASS_EPS: f32 = 1e-5;
 
 fn cell_idx(x: u32, y: u32, z: u32, nx: u32, ny: u32) -> u32 {
   return x + y * nx + z * nx * ny;
@@ -448,9 +450,6 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   // FROZEN post-force, pre-viscosity RHS for backward-Euler Red-Black viscosity!
   grid_vel_rhs[fidx] = out_v;
 
-  let spd = sqrt(u * u + v * v + w * w);
-  let speed_fixed = u32(clamp(spd * COUNTER_VEL_SCALE, 0.0, 4294967040.0));
-  atomicMax(&counters[6], speed_fixed);
 }
 
 // ---------------------------------------------------------------------------

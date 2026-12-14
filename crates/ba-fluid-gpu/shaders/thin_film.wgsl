@@ -1,5 +1,5 @@
 // =============================================================================
-// thin_film.wgsl (V2 — 2D GPU Conservative Lubrication / Thin-Film Rivulet Solver)
+// thin_film.wgsl (V3 — 2D GPU Conservative Lubrication / Thin-Film Rivulet Solver)
 //
 // Standalone WGSL 1.0 compute shader (Vulkan / Metal / DX12 portable).
 // Solves conservative vertical/sloped wall thin-film flow coupled to 3D liquid
@@ -20,8 +20,9 @@
 // Entry points (@workgroup_size(128)):
 //   1) film_clear_deposit
 //   2) film_deposit_particles
-//   3) film_apply_deposit_and_pressure
-//   4) film_step_conservative
+//   3) film_apply_deposit
+//   4) film_pressure
+//   5) film_step_conservative
 // =============================================================================
 
 const FILM_DEPOSIT_SCALE: f32 = 1048576.0; // 2^20 fixed point for sub-mm thickness (m)
@@ -150,7 +151,7 @@ fn film_deposit_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builti
 
   let rel = p.pos_mass.xyz - origin;
   let dn = dot(rel, nw);
-  if (dn < -band || dn > band) { return; }
+  if (dn < 0.0 || dn > band) { return; }
 
   let u_m = dot(rel, tu);
   let v_m = dot(rel, tv);
@@ -161,7 +162,7 @@ fn film_deposit_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builti
   let vel = p.vel_vol.xyz;
   let vn = dot(vel, nw);
   // Capture particles approaching or clinging to the wall (not fast escaping rebound)
-  if (vn > 1.5) { return; }
+  if (abs(vn) > 1.5) { return; }
 
   let rho = max(params.phys_a.x, 1.0);
   let pmass = max(p.pos_mass.w, 0.0);
@@ -169,7 +170,13 @@ fn film_deposit_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builti
 
   let vol_d = pmass / rho;
   let cell_area = du * dv;
-  let dh_total = vol_d / cell_area;
+  // Capture a bounded fraction from the wet side. A coarse parcel
+  // can be hundreds of times a film texel's capacity.
+  let frame_dt = params.tangent_v_dt.w * f32(params.dims.w >> 8u);
+  let coverage = 1.0 - smoothstep(0.0, band, dn);
+  let fraction = min(0.25, 1.0 - exp(-3.0 * frame_dt));
+  let dh_total = coverage * min(vol_d * fraction / cell_area, 0.0016);
+  var deposited = 0;
   let vt_u = dot(vel, tu);
   let vt_v = dot(vel, tv);
 
@@ -200,27 +207,38 @@ fn film_deposit_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builti
       let uu = uc + ou;
       if (uu < 0 || uu >= inu) { continue; }
       let w = select(select(0.0625, 0.125, ou == 0 || ov == 0), 0.25, ou == 0 && ov == 0) * inv_wsum;
-      let dh = dh_total * w;
-      let b = idx2(u32(uu), u32(vv), nu) * 4u;
-      atomicAdd(&deposit_fixed[b + 0u], i32(clamp(round(dh * FILM_DEPOSIT_SCALE), 0.0, 100000000.0)));
+      let cell = idx2(u32(uu), u32(vv), nu);
+      let b = cell * 4u;
+      let requested = i32(floor(dh_total * w * FILM_DEPOSIT_SCALE));
+      let room = i32(floor(max(0.0, 0.0025 - state_a[cell].x) * FILM_DEPOSIT_SCALE));
+      let prior = atomicAdd(&deposit_fixed[b], requested);
+      let accepted = min(requested, max(0, room - prior));
+      if (accepted == 0) { continue; }
+      deposited += accepted;
+      let dh = f32(accepted) / FILM_DEPOSIT_SCALE;
       atomicAdd(&deposit_fixed[b + 1u], i32(clamp(round(dh * vt_u * FILM_FLUX_SCALE), -100000000.0, 100000000.0)));
       atomicAdd(&deposit_fixed[b + 2u], i32(clamp(round(dh * vt_v * FILM_FLUX_SCALE), -100000000.0, 100000000.0)));
     }
   }
 
-  // Strictly debit the 3D owner (deactivate particle so mass is NEVER double-counted!)
-  p.c2_flags.w = bitcast<f32>(flags & ~1u);
+  // Debit precisely the accepted fixed-point volume, never a whole
+  // primary merely because it traversed the capture band.
+  if (deposited == 0) { return; }
+  let debit = f32(deposited) * cell_area / FILM_DEPOSIT_SCALE;
+  let retained = 1.0 - debit / vol_d;
+  p.pos_mass.w *= retained;
+  p.vel_vol.w *= retained;
   particles[pid] = p;
   atomicAdd(&counters[0], 1u);
 }
 
 // -----------------------------------------------------------------------------
-// 3) film_apply_deposit_and_pressure
+// 3) film_apply_deposit
 // Applies deposited volume into state_a and evaluates capillary + hydrostatic
 // pressure p = -sigma * div(grad h / sqrt(1 + |grad h|^2)) - rho * g_n * h.
 // -----------------------------------------------------------------------------
 @compute @workgroup_size(128)
-fn film_apply_deposit_and_pressure(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+fn film_apply_deposit(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let nu = params.dims.x;
   let nv = params.dims.y;
   let total = nu * nv;
@@ -228,7 +246,8 @@ fn film_apply_deposit_and_pressure(@builtin(global_invocation_id) gid: vec3<u32>
   if (id >= total) { return; }
 
   let b = id * 4u;
-  let dh = f32(atomicLoad(&deposit_fixed[b + 0u])) / FILM_DEPOSIT_SCALE;
+  let room = i32(floor(max(0.0, 0.0025 - state_a[id].x) * FILM_DEPOSIT_SCALE));
+  let dh = f32(min(room, atomicLoad(&deposit_fixed[b]))) / FILM_DEPOSIT_SCALE;
   let dqu = f32(atomicLoad(&deposit_fixed[b + 1u])) / FILM_FLUX_SCALE;
   let dqv = f32(atomicLoad(&deposit_fixed[b + 2u])) / FILM_FLUX_SCALE;
 
@@ -240,7 +259,17 @@ fn film_apply_deposit_and_pressure(@builtin(global_invocation_id) gid: vec3<u32>
     st.w = clamp(st.w + clamp(dh * 1500.0, 0.0, 1.0), 0.0, 1.0);
     state_a[id] = st;
   }
+}
 
+// A dispatch boundary, not a workgroup barrier, freezes all neighbouring
+// heights before evaluating capillary curvature.
+@compute @workgroup_size(128)
+fn film_pressure(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let nu = params.dims.x;
+  let nv = params.dims.y;
+  let id = gid.x + gid.y * nwg.x * 128u;
+  if (id >= nu * nv) { return; }
+  let st = state_a[id];
   let u = i32(id % nu);
   let v = i32(id / nu);
   let inu = i32(nu);
@@ -327,7 +356,8 @@ fn shared_face_flux(
   // concentrated where the receiving cell is dry).
   let h_dn = select(ha, hb, f_drive >= 0.0);
   let front_factor = exp(-h_dn * 8000.0);
-  let tau_eff = (yield_tau + hyst_pa * front_factor) * pin_avg;
+  let adhesion = 0.5 * (1.0 + clamp(params.wet_cfg.x, -1.0, 1.0));
+  let tau_eff = (yield_tau + hyst_pa * front_factor * adhesion) * pin_avg;
 
   if (tau_wall <= tau_eff) {
     return 0.0;
@@ -401,9 +431,8 @@ fn film_step_conservative(@builtin(global_invocation_id) gid: vec3<u32>, @builti
   if (abs_rate > 0.0 && h_new > 0.0) {
     let imbibe = h_new * (1.0 - exp(-abs_rate * dt));
     h_new = max(h_new - imbibe, 0.0);
-    var a = aux[id];
-    a.y = a.y + imbibe;
-    aux[id] = a;
+    // Never write aux while neighbouring face fluxes read it.
+    atomicAdd(&counters[2], u32(round(imbibe * FILM_DEPOSIT_SCALE)));
   }
 
   // Cell-centered depth flux for motion blur & diagnostics

@@ -77,6 +77,7 @@ pub fn blood_wall_splat_and_crown_splash(
         boundaries: BoundaryMask::all_closed(),
         liquid,
         meshing: MeshingConfig {
+            surface_scale: 1,
             enabled: true,
             anisotropic: true,
             anisotropic_kr: 4.0,
@@ -154,6 +155,8 @@ pub fn blood_wall_splat_and_crown_splash(
             },
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
+            keyframes: Vec::new(),
+            pivot: None,
             sticky: true,
             friction_override: None,
             adhesion_override: None,
@@ -199,6 +202,7 @@ pub fn vertical_wall_adhesion_probe(
         boundaries: BoundaryMask::all_closed(),
         liquid,
         meshing: MeshingConfig {
+            surface_scale: 1,
             enabled: true,
             anisotropic: true,
             sdf_smoothing_iters: 1,
@@ -233,6 +237,8 @@ pub fn vertical_wall_adhesion_probe(
         },
         linear_velocity: [0.0; 3],
         angular_velocity: [0.0; 3],
+        keyframes: Vec::new(),
+        pivot: None,
         sticky: adhesion_enabled,
         friction_override: None,
         adhesion_override: None,
@@ -276,6 +282,7 @@ pub fn fireball_explosion_smoke(
         boundaries: BoundaryMask::open_sides_and_top(),
         gas,
         meshing: MeshingConfig {
+            surface_scale: 1,
             enabled: false,
             ..MeshingConfig::default()
         },
@@ -306,6 +313,8 @@ pub fn fireball_explosion_smoke(
         },
         linear_velocity: [0.0; 3],
         angular_velocity: [0.0; 3],
+        keyframes: Vec::new(),
+        pivot: None,
         sticky: false,
         friction_override: None,
         adhesion_override: None,
@@ -592,6 +601,7 @@ pub fn build_scenario(
                 boundaries: BoundaryMask::all_closed(),
                 liquid,
                 meshing: MeshingConfig {
+                    surface_scale: 1,
                     enabled: true,
                     anisotropic: true,
                     anisotropic_kr: 4.0,
@@ -630,6 +640,8 @@ pub fn build_scenario(
                 },
                 linear_velocity: [0.0; 3],
                 angular_velocity: [0.0; 3],
+                keyframes: Vec::new(),
+                pivot: None,
                 sticky: true,
                 friction_override: None,
                 adhesion_override: None,
@@ -667,6 +679,7 @@ pub fn build_scenario(
                 boundaries: BoundaryMask::open_top(),
                 liquid,
                 meshing: MeshingConfig {
+                    surface_scale: 1,
                     enabled: true,
                     anisotropic: true,
                     anisotropic_kr: 4.0,
@@ -733,6 +746,7 @@ pub fn build_scenario(
                 boundaries: BoundaryMask::open_top(),
                 liquid,
                 meshing: MeshingConfig {
+                    surface_scale: 1,
                     enabled: true,
                     anisotropic: true,
                     anisotropic_kr: 4.0,
@@ -795,6 +809,7 @@ pub fn build_scenario(
                 boundaries: BoundaryMask::open_sides_and_top(),
                 liquid,
                 meshing: MeshingConfig {
+                    surface_scale: 1,
                     enabled: true,
                     anisotropic: true,
                     anisotropic_kr: 4.5,
@@ -865,6 +880,7 @@ pub fn build_scenario(
                 boundaries: BoundaryMask::open_sides_and_top(),
                 gas,
                 meshing: MeshingConfig {
+                    surface_scale: 1,
                     enabled: false,
                     ..MeshingConfig::default()
                 },

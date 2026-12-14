@@ -1,9 +1,11 @@
 //! Layered fluid sequences, shared by the standalone CLI and Blender.
 //!
 //! `sequence.json` is a sealed index, published last. Liquid frames keep the
-//! original `.bfluid` v1 layout (including whitewater); volumes are OpenVDB.
+//! original `.bfluid` v1 layout. V3 indexes a separate point-only `.bfluid`
+//! spray stream (one 48-byte record per live droplet); V1 embedded records
+//! are still seekable. Volumes are OpenVDB.
 //! The regular grids use implicit topology rather than repeating every triangle,
-//! UV position and normal. `.ba_mseq` = `TF01` or `SW01`, frame, width and height
+//! UV position and normal. `.ba_mseq` = `TF01`, `WT01` or `SW01`, frame, width and height
 //! (u32 LE), then four zlib-compressed, row-major f32 LE planes in one stream:
 //! thickness, U/V flux, wet mask; or depth, X/Y momentum, bed elevation. The
 //! index carries the world transform and physical settings. Playback uses the
@@ -14,6 +16,7 @@ use crate::mesher::FluidMesh;
 use crate::session::FluidSession;
 use crate::shallow_water::ShallowWaterConfig;
 use crate::thin_film::ThinFilmConfig;
+use crate::wetting::{self, Chart};
 use crate::{FluidError, FluidResult, SolverMode, vdb_writer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,7 +28,7 @@ use tempfile::NamedTempFile;
 use zlib_rs::{Inflate, InflateFlush, Status};
 
 pub const MANIFEST: &str = "sequence.json";
-const VERSION: u32 = 1;
+const VERSION: u32 = 3;
 
 /// A playable surface, with the layer's scalar POINT attributes in vertex order.
 #[derive(Debug, Default)]
@@ -34,10 +37,45 @@ pub struct Surface {
     pub scalars: Vec<(&'static str, Vec<f32>)>,
 }
 
+impl Surface {
+    /// Loose vertices become instanced droplets at publication. Keep all
+    /// secondary kinds and attributes in cache order, even on dry frames.
+    fn droplets(points: &[crate::GpuWhitewater]) -> FluidResult<Self> {
+        let mut mesh = FluidMesh::default();
+        let mut scalars = vec![
+            ("radius", vec![]),
+            ("age", vec![]),
+            ("lifetime", vec![]),
+            ("kind", vec![]),
+            ("slot", vec![]),
+        ];
+        for w in points {
+            if w.meta[0] <= 0.0 || w.pos_life[3] <= 0.0 || w.pos_life[3] > w.meta[1] + 1e-5 {
+                return Err(invalid("invalid spray radius or lifetime"));
+            }
+            let [x, y, z, life] = w.pos_life;
+            let [vx, vy, vz, kind] = w.vel_kind;
+            mesh.positions.push([x, y, z]);
+            mesh.velocities.push([vx, vy, vz]);
+            mesh.normals.push([0.0, 0.0, 1.0]);
+            for ((_, column), v) in
+                scalars
+                    .iter_mut()
+                    .zip([w.meta[0], w.meta[1] - life, w.meta[1], kind, w.meta[3]])
+            {
+                column.push(v);
+            }
+        }
+        Ok(Self { mesh, scalars })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Layer {
     Liquid,
+    Spray,
+    Wetting,
     ThinFilm,
     ShallowWater,
     Vdb,
@@ -47,6 +85,8 @@ impl Layer {
     pub fn name(self) -> &'static str {
         match self {
             Self::Liquid => "liquid",
+            Self::Spray => "spray",
+            Self::Wetting => "wetting",
             Self::ThinFilm => "thin_film",
             Self::ShallowWater => "shallow_water",
             Self::Vdb => "vdb",
@@ -56,7 +96,10 @@ impl Layer {
     pub fn file(self, frame: u32) -> String {
         match self {
             Self::Liquid => format!("frame_{frame:04}.bfluid"),
-            Self::ThinFilm | Self::ShallowWater => format!("{}_{frame:04}.ba_mseq", self.name()),
+            Self::Spray => format!("spray_{frame:04}.bfluid"),
+            Self::Wetting | Self::ThinFilm | Self::ShallowWater => {
+                format!("{}_{frame:04}.ba_mseq", self.name())
+            }
             Self::Vdb => format!("frame_{frame:04}.vdb"),
         }
     }
@@ -64,6 +107,14 @@ impl Layer {
     pub fn attributes(self) -> &'static [&'static str] {
         match self {
             Self::Liquid => &["custom_normal", "velocity"],
+            Self::Spray => &["velocity", "radius", "age", "lifetime", "kind", "slot"],
+            Self::Wetting => &[
+                "custom_normal",
+                "velocity",
+                "thickness",
+                "wet_mask",
+                "receiver",
+            ],
             Self::ThinFilm => &["custom_normal", "velocity", "thickness", "wet_mask"],
             Self::ShallowWater => &["custom_normal", "velocity", "height", "foam"],
             Self::Vdb => &[],
@@ -138,6 +189,13 @@ pub struct Sequence {
     shallow_water: Option<ShallowWaterConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding: Option<Binding>,
+    /// Optical archetype, independent of a caller's material datablock names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_material: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    receivers: Vec<Chart>,
     pub layers: BTreeMap<Layer, Vec<Sample>>,
 }
 
@@ -194,6 +252,16 @@ impl Sequence {
         let mut layers = BTreeMap::new();
         for (layer, enabled) in [
             (Layer::Liquid, domain.mode != SolverMode::Gas),
+            (
+                Layer::Spray,
+                domain.mode != SolverMode::Gas
+                    && domain.liquid.whitewater.enabled
+                    && !output.no_mesh,
+            ),
+            (
+                Layer::Wetting,
+                !session.charts.is_empty() && !output.no_mesh,
+            ),
             (Layer::ThinFilm, film.is_some() && !output.no_mesh),
             (Layer::ShallowWater, water.is_some() && !output.no_mesh),
             (Layer::Vdb, domain.mode != SolverMode::Liquid),
@@ -234,6 +302,7 @@ impl Sequence {
                 session.liquid_emitters(),
                 session.gas_emitters(),
                 session.obstacles(),
+                &session.charts,
                 film,
                 water,
                 start,
@@ -255,6 +324,15 @@ impl Sequence {
             thin_film: film.cloned(),
             shallow_water: water.cloned(),
             binding: None,
+            look: (domain.mode != SolverMode::Gas).then(|| {
+                if domain.liquid.preset == crate::LiquidPreset::Ooze && water.is_some() {
+                    "swamp_plunge".into()
+                } else {
+                    crate::materials::liquid_material_preset(domain.liquid.preset).name
+                }
+            }),
+            auto_material: Some(true),
+            receivers: session.charts.clone(),
             layers,
         };
         seq.steps()?;
@@ -303,10 +381,15 @@ impl Sequence {
                 } else {
                     session.extract_mesh()?
                 };
+                if mesh.vertex_overflow || mesh.triangle_overflow {
+                    return Err(FluidError::InvalidConfig(format!(
+                        "MC_OUTPUT_TRUNCATED F{frame}: increase meshing.max_vertices and meshing.max_triangles before publishing"
+                    )));
+                }
                 let cache = BfluidFrame {
                     frame,
                     mesh,
-                    whitewater: if dir.is_some() {
+                    whitewater: if dir.is_some() && self.output.no_mesh {
                         session.read_whitewater()?
                     } else {
                         vec![]
@@ -325,13 +408,29 @@ impl Sequence {
                     bytes,
                 )
             }
-            Layer::ThinFilm | Layer::ShallowWater => {
-                let cells = if layer == Layer::ThinFilm {
+            Layer::Spray => {
+                let points = session.read_whitewater()?;
+                let surface = Surface::droplets(&points)?;
+                let bytes = if dir.is_some() {
+                    export::write_bfluid_bytes(&BfluidFrame {
+                        frame,
+                        whitewater: points,
+                        ..Default::default()
+                    })?
+                } else {
+                    vec![]
+                };
+                (Some(surface), bytes)
+            }
+            Layer::ThinFilm | Layer::ShallowWater | Layer::Wetting => {
+                let cells = if layer == Layer::Wetting {
+                    session.wetting_state()?
+                } else if layer == Layer::ThinFilm {
                     session.thin_film_state()?
                 } else {
                     session.shallow_water_state()?
                 };
-                let surface = self.grid_surface(layer, &cells)?;
+                let surface = self.grid_surface(layer, frame, &cells)?;
                 let bytes = if dir.is_some() {
                     encode_grid(self.header(layer, frame)?, &cells)?
                 } else {
@@ -398,6 +497,7 @@ impl Sequence {
 
     fn header(&self, layer: Layer, frame: u32) -> FluidResult<[u32; 4]> {
         let (magic, [x, y]) = match layer {
+            Layer::Wetting => (*b"WT01", [wetting::validate(&self.receivers)? as u32, 1]),
             Layer::ThinFilm => (
                 *b"TF01",
                 self.thin_film
@@ -417,12 +517,18 @@ impl Sequence {
         Ok([u32::from_le_bytes(magic), frame, x, y])
     }
 
-    fn grid_surface(&self, layer: Layer, cells: &[[f32; 4]]) -> FluidResult<Surface> {
+    fn grid_surface(&self, layer: Layer, frame: u32, cells: &[[f32; 4]]) -> FluidResult<Surface> {
         let [_, _, x, y] = self.header(layer, 0)?;
         if cells.len() != x as usize * y as usize || !export::all_finite(cells.as_flattened()) {
             return Err(invalid("bad grid cell count or non-finite fluid state"));
         }
         let surface = match layer {
+            Layer::Wetting => wetting::surface(
+                &self.receivers,
+                cells,
+                frame - self.frame_start + self.output.preroll + 1,
+                1.0 / self.fps,
+            )?,
             Layer::ThinFilm => self.thin_film.as_ref().unwrap().surface(cells, 1e-6, 1.0),
             Layer::ShallowWater => self.shallow_water.as_ref().unwrap().surface(cells),
             _ => unreachable!(),
@@ -432,10 +538,17 @@ impl Sequence {
     }
 
     fn validate(&self) -> FluidResult<()> {
-        if self.version != VERSION || self.layers.is_empty() {
+        if !matches!(self.version, 1 | VERSION) || self.layers.is_empty() {
             return Err(invalid("unknown or empty fluid sequence"));
         }
         self.steps()?;
+        if self.layers.contains_key(&Layer::Wetting)
+            && (wetting::validate(&self.receivers)? == 0
+                || !self.fps.is_finite()
+                || self.fps <= 0.0)
+        {
+            return Err(invalid("missing receiver atlas or invalid fps"));
+        }
         if let Some(cfg) = &self.thin_film {
             cfg.validate()?;
         }
@@ -512,6 +625,14 @@ impl Sequence {
         Ok(())
     }
 
+    /// `v1` stored spray at the end of each liquid frame; expose it to
+    /// native playback without rewriting an old signed manifest.
+    pub fn embedded_spray(&self) -> bool {
+        (self.version == 1 || self.output.no_mesh)
+            && self.layers.contains_key(&Layer::Liquid)
+            && !self.layers.contains_key(&Layer::Spray)
+    }
+
     /// Seek without stepping the solver. An explicitly empty sample is a real
     /// frame; a missing or damaged one must never fall back to another surface.
     pub fn load(&self, dir: &Path, layer: Layer, frame: u32) -> FluidResult<Surface> {
@@ -522,27 +643,34 @@ impl Sequence {
             )));
         }
         let idx = ((frame - self.frame_start) / self.output.stride) as usize;
+        let embedded = layer == Layer::Spray && self.embedded_spray();
+        let source = if embedded { Layer::Liquid } else { layer };
         let sample = self
             .layers
-            .get(&layer)
+            .get(&source)
             .and_then(|track| track.get(idx))
             .ok_or_else(|| invalid(format!("no {} frame {frame}", layer.name())))?;
-        let bytes = Self::checked_bytes(dir, layer, sample)?;
-        let surface = if layer == Layer::Liquid {
+        let bytes = Self::checked_bytes(dir, source, sample)?;
+        let surface = if matches!(layer, Layer::Liquid | Layer::Spray) {
             let cache = export::read_bfluid_bytes(&bytes)?;
             if cache.frame != sample.frame {
                 return Err(invalid(format!("wrong liquid frame {}", cache.frame)));
             }
-            Surface {
-                mesh: cache.mesh,
-                scalars: vec![],
+            if layer == Layer::Spray {
+                Surface::droplets(&cache.whitewater)?
+            } else {
+                Surface {
+                    mesh: cache.mesh,
+                    scalars: vec![],
+                }
             }
         } else {
             let cells = decode_grid(self.header(layer, sample.frame)?, &bytes)?;
-            self.grid_surface(layer, &cells)?
+            self.grid_surface(layer, sample.frame, &cells)?
         };
-        if (surface.mesh.vertex_count(), surface.mesh.triangle_count())
-            != (sample.vertices, sample.triangles)
+        if !embedded
+            && (surface.mesh.vertex_count(), surface.mesh.triangle_count())
+                != (sample.vertices, sample.triangles)
         {
             return Err(invalid(format!(
                 "wrong topology in {} frame {frame}",
@@ -574,7 +702,7 @@ impl Sequence {
             layers[layer.name()] = json!({
                 "frames": samples.len(), "bytes": bytes, "first": samples.first().map(|s| layer.file(s.frame)),
                 "attributes": layer.attributes(),
-                "nonempty": samples.iter().filter(|s| s.triangles > 0 || layer == Layer::Vdb).count(),
+                "nonempty": samples.iter().filter(|s| s.vertices > 0 || layer == Layer::Vdb).count(),
             });
         }
         layers
@@ -730,7 +858,7 @@ mod tests {
                 assert!(decode_grid(header, &bytes[..bytes.len() - 1]).is_err());
                 assert!(decode_grid(seq.header(layer, frame + 1).unwrap(), &bytes).is_err());
                 assert_eq!(decode_grid(header, &bytes).unwrap(), cells);
-                let surface = seq.grid_surface(layer, &cells).unwrap();
+                let surface = seq.grid_surface(layer, frame, &cells).unwrap();
                 seq.record(root, layer, frame, Some(&surface), &bytes)
                     .unwrap();
             }
@@ -778,8 +906,10 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-            seq.record(root, Layer::Liquid, frame, Some(&Surface::default()), &data)
-                .unwrap();
+            for layer in [Layer::Liquid, Layer::Spray] {
+                seq.record(root, layer, frame, Some(&Surface::default()), &data)
+                    .unwrap();
+            }
         }
         seq.seal(root).unwrap();
         let old = Sequence::open(root).unwrap();
