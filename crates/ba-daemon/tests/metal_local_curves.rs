@@ -116,6 +116,7 @@ fn ok(stream: &mut ba_protocol::transport::Stream, cmd: &str, params: Value) -> 
         cmd: cmd.to_string(),
         params: params.clone(),
         token: None,
+        extensions: None,
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     write_frame(stream, &request).expect("write request");
