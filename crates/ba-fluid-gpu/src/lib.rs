@@ -107,10 +107,14 @@ pub mod shaders {
     pub const LIQUID_GRID_UPDATE: &str = include_str!("../shaders/liquid_grid_update.wgsl");
     /// Shared liquid/gas pressure projection: `compute_divergence`, `pressure_sor_red`,
     /// `pressure_sor_black`, `subtract_pressure_gradient`.
-    pub const PRESSURE_SOLVE: &str = include_str!("../shaders/pressure_solve.wgsl");
+    pub const PRESSURE_SOLVE: &str = concat!(
+        include_str!("../shaders/aperture.wgsl"),
+        include_str!("../shaders/pressure_solve.wgsl")
+    );
     /// Liquid centred APIC/FLIP gather and spray emission requests:
     /// `g2p_advect`.
     pub const LIQUID_G2P: &str = concat!(
+        include_str!("../shaders/aperture.wgsl"),
         include_str!("../shaders/domain_boundary.wgsl"),
         include_str!("../shaders/liquid_g2p.wgsl")
     );

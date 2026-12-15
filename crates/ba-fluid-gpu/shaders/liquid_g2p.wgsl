@@ -753,6 +753,12 @@ fn exchange_pairs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wo
   let na = populations(pa.c1_age.w);
   let nb = populations(pb.c1_age.w);
   if (all(na==nb)) {return;}
+  if ((params.bounds_flags.x&256u)==0u) {
+    let left=grid_obs_sdf[i];
+    let right=grid_obs_sdf[i+select(select(d.x,d.x*d.y,axis==2u),1u,axis==0u)];
+    if (min(left.w,right.w)<=1.25*params.domain_min_dx.w &&
+        aperture(left,right,axis,params.domain_max_inv_dx.w)==0.0){return;}
+  }
   let va = pa.vel_vol.w;
   let vb = pb.vel_vol.w;
   // Reduce the volume ratio to integer lots (common PPC and split ratios).

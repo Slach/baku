@@ -3226,3 +3226,103 @@ mod tests {
         assert_eq!(sanitize_speed(0), 0.0);
     }
 }
+#[cfg(test)]
+mod sealed_links {
+    use super::*;
+
+    #[test]
+    fn sealed_face() {
+        let ctx = GpuContext::acquire().unwrap();
+        let mut d = DomainConfig {
+            resolution: [12; 3],
+            domain_min: [0.; 3],
+            domain_max: [0.12; 3],
+            fps: 100.,
+            ..Default::default()
+        };
+        d.liquid.whitewater.enabled = false;
+        d.liquid.max_particles = 16;
+        let s = GpuLiquidSolver::new(ctx.clone(), d).unwrap();
+        let cell = 12 * 12 * 12;
+        let face = 13 * 13 * 13;
+        let sdf: Vec<[f32; 4]> = (0..cell)
+            .map(|i| {
+                let x = i % 12;
+                let dist = (x as f32 + 0.5) - 5.;
+                [dist.signum(), 0., 0., (dist.abs() - 0.1) * 0.01]
+            })
+            .collect();
+        let pressure: Vec<f32> = (0..cell)
+            .map(|i| if i % 12 < 5 { 0. } else { 1000. })
+            .collect();
+        let state = vec![[0_f32, 0., 0., 1.]; face];
+        for (buf, bytes) in [
+            (&s.grid.vel, cast_slice(&state)),
+            (&s.grid.vel_rhs, cast_slice(&state)),
+            (&s.grid.obs_sdf, cast_slice(&sdf)),
+            (&s.grid.pressure, cast_slice(&pressure)),
+        ] {
+            ctx.queue.write_buffer(buf, 0, bytes);
+        }
+        s.write_pressure_uniforms(0.001);
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            dispatch(
+                &mut pass,
+                "gradient",
+                &s.pipelines.subtract_gradient,
+                &s.binds.pressure[0],
+                (s.face_groups.0, s.face_groups.1, 1),
+            );
+        }
+        ctx.queue.submit([encoder.finish()]);
+        let vel = ctx
+            .read_buffer_typed::<[f32; 4]>(&s.grid.vel, face)
+            .unwrap();
+        let u = vel[5 + 13 * (6 + 13 * 6)][0];
+        eprintln!("BUG03 sealed face u={u}");
+        assert_eq!(u, 0.);
+    }
+
+    #[test]
+    fn sealed_exchange() {
+        use crate::session::FluidSession;
+        use serde_json::json;
+        let mut d = DomainConfig {
+            resolution: [12; 3],
+            domain_min: [0.; 3],
+            domain_max: [0.12; 3],
+            gravity: [0.; 3],
+            fps: 100.,
+            ..Default::default()
+        };
+        d.liquid.whitewater.enabled = false;
+        d.liquid.max_particles = 64;
+        d.liquid.enable_morton_sort = false;
+        d.liquid.mixing_rate = 10.;
+        d.liquid.viscosity_iters = 0;
+        d.liquid.pressure_iters = 0;
+        d.liquid.surface_tension = 0.;
+        let mut s = FluidSession::new();
+        s.init_domain(d).unwrap();
+        for (i, x) in [0.04, 0.05].into_iter().enumerate() {
+            let phase = if i == 0 {
+                json!(null)
+            } else {
+                json!({"color":[1,1,0]})
+            };
+            s.add_emitter(serde_json::from_value(json!({"id":format!("{i}"),"shape":{"Box":{"min":[x,0.06,0.06],"max":[x+0.01,0.07,0.07]}},"initial_velocity":[0,0,0],"continuous":false,"particles_per_cell":1,"jitter":0,"start_frame":0,"enabled":true,"phase":phase})).unwrap()).unwrap();
+        }
+        s.add_obstacle(serde_json::from_value(json!({"id":"pane","shape":{"Box":{"center":[0.05,0.06,0.06],"half_extents":[0.001,0.06,0.06]}},"linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"sticky":false,"enabled":true})).unwrap()).unwrap();
+        s.step_frame().unwrap();
+        let p = s.read_particles().unwrap();
+        assert_eq!(p.len(), 2);
+        let dye: Vec<_> = p
+            .iter()
+            .map(|v| (v.phase_fractions()[1] * 1023.).round() as u32)
+            .collect();
+        eprintln!("BUG04 per-chamber dye={dye:?}");
+        assert_eq!(dye, [0, 1023]);
+    }
+}
