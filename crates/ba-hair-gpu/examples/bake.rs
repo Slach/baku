@@ -281,8 +281,13 @@ fn run(
     let mut pre_gap = 0f32;
     let mut history = vec![];
     let mut preroll = 0;
+    // Keep small bounded slabs, including in pre-roll. Reuse avoids
+    // faulting hundreds of fresh pages per frame on discrete GPUs.
+    let batch = ((24usize << 20) / (a.points.len() * 32)).clamp(1, 16);
+    let mut ring: Vec<_> = (0..batch).map(|_| None).collect();
     for i in 0..a.pre {
-        let frame = solver.measure(&before, map(0))?;
+        let slot = i as usize % batch;
+        let frame = solver.measure_reusing(&before, map(0), ring[slot].take())?;
         let d = frame.diagnostics;
         pre_peak = pre_peak.max(d.peak_strain);
         pre_gap = pre_gap.max(d.penetration);
@@ -297,6 +302,7 @@ fn run(
             }
             prev[j] = p;
         }
+        ring[slot] = Some(frame);
         history.push([max_v, (rms / guides.len() as f32).sqrt()]);
         preroll = i + 1;
         if a.settle && i >= 24 && history.iter().rev().take(12).all(|p| p[0] < 0.001) {
@@ -333,22 +339,21 @@ fn run(
     let lengths: Vec<_> = rest.iter().map(Rod::lengths).collect();
     // Measure contiguous synchronous calls first. A bounded CPU batch
     // separates per-vertex geometry checks and export from the solve clock.
-    let batch = ((256usize << 20) / (a.points.len() * 32)).clamp(1, 256);
     for (batch_index, bucket) in frames.chunks(batch).enumerate() {
-        let mut samples = Vec::with_capacity(bucket.len());
         for (k, f) in bucket.iter().enumerate() {
             let i = batch_index * batch + k;
             let start = Instant::now();
             let frame = solver
-                .measure(f, map(i))
+                .measure_reusing(f, map(i), ring[k].take())
                 .with_context(|| format!("pose {}", i + 1))?;
             wall.push(start.elapsed().as_secs_f64() * 1000.);
             if let Some(t) = frame.gpu_ms {
                 gpu.push(t);
             }
-            samples.push(frame);
+            ring[k] = Some(frame);
         }
-        for (k, (f, frame)) in bucket.iter().zip(samples).enumerate() {
+        for (k, (f, sample)) in bucket.iter().zip(&ring).enumerate() {
+            let frame = sample.as_ref().context("missing captured frame")?;
             let i = batch_index * batch + k;
             let start = Instant::now();
             if let Some((_, w)) = &mut xyz {

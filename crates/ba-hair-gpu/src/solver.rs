@@ -541,6 +541,18 @@ impl Solver {
     /// Diagnostic path: also returns samples that fail the residual threshold.
     /// An exporter must call Frame::qualify before publication.
     pub fn measure(&mut self, p: &Pose, surface: Option<&Surface>) -> Result<Frame, Error> {
+        self.measure_reusing(p, surface, None)
+    }
+
+    /// Synchronous capture with optional caller-owned storage. A returned
+    /// sample can go back into the ring once its geometry has been consumed.
+    /// No previous position, velocity or frame content is used as input.
+    pub fn measure_reusing(
+        &mut self,
+        p: &Pose,
+        surface: Option<&Surface>,
+        recycle: Option<Frame>,
+    ) -> Result<Frame, Error> {
         let entered = Instant::now();
         if self.failed {
             return Err(Error::Invalid(
@@ -726,9 +738,18 @@ impl Solver {
         // Only positions and two reduced records per rod cross the bus.
         // Read a mapped word once. Reject any invalid coordinate before
         // committing either host history or the material carrier.
-        let mut vertices = Vec::with_capacity(self.phase.len());
-        let mut relative = Vec::with_capacity(self.phase.len());
-        let mut reactions = Vec::with_capacity(self.anchors.len());
+        let (mut vertices, mut relative, mut reactions) = if let Some(mut old) = recycle {
+            old.vertices.clear();
+            old.relative.clear();
+            old.reactions.clear();
+            (old.vertices, old.relative, old.reactions)
+        } else {
+            (
+                Vec::with_capacity(self.phase.len()),
+                Vec::with_capacity(self.phase.len()),
+                Vec::with_capacity(self.anchors.len()),
+            )
+        };
         let mut finite = true;
         for row in samples.chunks_exact(self.n + 3) {
             for &[x, y, z, _] in &row[..=self.n] {
