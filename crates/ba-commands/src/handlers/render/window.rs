@@ -1,5 +1,5 @@
 //! OpenEXR boxes are inclusive, in file coordinates. Blender saves a cropped
-//! border as a *local* image. The separate gate rect uses BM's top-left xywh.
+//! border as a *local* image. The separate gate rect uses top-left [x, y, width, height].
 use super::{BlenderEngine, rna_bool, rna_f64};
 use anyhow::{Context, Result, ensure};
 use exr::prelude::{IntegerBounds, MetaData};
