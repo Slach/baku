@@ -258,9 +258,17 @@ pub(crate) fn upload(
                 } else {
                     1.
                 };
-                let width = r / stretch.sqrt();
-                let cap = limits.map_or(f32::MAX, |v| v.1[axes.len()]);
-                axes.push([width, width, (r * stretch).min(cap)]);
+                let cap = limits.map_or(f32::MAX, |v| v.1[axes.len()]).max(0.);
+                let radius = r.min(cap);
+                // Clamp the aspect ratio before deriving BOTH axes. For
+                // legal filtered input r <= cap the product remains r³.
+                let actual = if radius > 0. {
+                    stretch.min(cap / radius)
+                } else {
+                    1.
+                };
+                let width = radius / actual.sqrt();
+                axes.push([width, width, (radius * actual).min(cap)]);
             }
             field(data, "drop_axes", "FLOAT_VECTOR", axes.as_flattened_mut())?;
         }
