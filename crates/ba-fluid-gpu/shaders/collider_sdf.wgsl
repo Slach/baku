@@ -557,8 +557,8 @@ fn witness(p: vec3<f32>, lane: u32) {
 }
 
 @compute @workgroup_size(128)
-fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let i = gid.x;
+fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+  let i = gid.x + gid.y * ng.x * 128u;
   let last = (sim.bounds_flags.y & 65536u) != 0u;
   if (i < sim.grid_dims.w) {
     let p = particles[i];

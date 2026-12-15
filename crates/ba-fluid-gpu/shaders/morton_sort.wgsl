@@ -113,8 +113,8 @@ fn key_greater(a: vec2<u32>, b: vec2<u32>) -> bool {
 // ----------------------------------------------------------------------------
 
 @compute @workgroup_size(64)
-fn compute_morton_keys(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let idx: u32 = gid.x;
+fn compute_morton_keys(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+  let idx: u32 = gid.x + gid.y * ng.x * 64u;
   let particle_count: u32 = params.counts.x;
   let padded: u32 = params.counts.y;
 
@@ -148,8 +148,8 @@ fn compute_morton_keys(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ----------------------------------------------------------------------------
 
 @compute @workgroup_size(64)
-fn bitonic_sort_step(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let idx: u32 = gid.x;
+fn bitonic_sort_step(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+  let idx: u32 = gid.x + gid.y * ng.x * 64u;
   let padded: u32 = params.counts.y;
   let k_stage: u32 = params.counts.z;
   let j_step: u32 = params.counts.w;
@@ -198,8 +198,8 @@ fn bitonic_sort_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ----------------------------------------------------------------------------
 
 @compute @workgroup_size(64)
-fn reorder_particles(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let idx: u32 = gid.x;
+fn reorder_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+  let idx: u32 = gid.x + gid.y * ng.x * 64u;
   let particle_count: u32 = params.counts.x;
 
   if (idx >= particle_count) {

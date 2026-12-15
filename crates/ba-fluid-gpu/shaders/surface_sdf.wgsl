@@ -37,9 +37,7 @@ const MIN_KERNEL_RADIUS_VOXELS: f32 = 0.6;
 
 const NARROW_BAND_HALF_WIDTH: f32 = 2.0;
 const NARROW_BAND_TAPER_START: f32 = 1.0;
-const CURVATURE_GAIN: f32 = 0.28;
-const MAX_CORRECTION: f32 = 0.12;
-const MIN_GRADIENT_MAG: f32 = 0.15;
+const MAX_CORRECTION: f32 = 0.17;
 
 const SIGMA_RANGE: f32 = 0.55;
 // Galilean-invariant velocity difference scale (m/s) — never depends on |v_center|!
@@ -73,6 +71,7 @@ struct GpuSurfaceParams {
 @group(0) @binding(5) var<storage, read_write> surf_vel: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> volume: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read> solids: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> interior: array<vec4<u32>>;
 
 // Sparse high-resolution surface pages. Header in the splat scratch:
 // [live count | virtual -> physical | physical -> virtual]. Page zero
@@ -603,6 +602,13 @@ fn finalize_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
     sdf_value = max(sdf_value, max(params.kernel.y * 0.25, 0.05));
   }
 
+  if (arrayLength(&interior)>1u && all(co<params.grid_dims.xyz) && !any(co==vec3<u32>(0u)) && all(co+vec3<u32>(1u)<params.grid_dims.xyz)) {
+    let scale=select(1u,2u,params.band.z>0u);
+    let dims=params.grid_dims.xyz/scale;
+    let g=co/scale;
+    let bulk=interior[g.x+dims.x*(g.y+dims.y*g.z)];
+    if (bulk.z>4u && bulk.x>0u) { sdf_value=min(sdf_value,-0.36); }
+  }
   sdf_a[idx] = sdf_value;
   surf_vel[idx] = vec4<f32>(momentum * inv_weight, weight);
 }
@@ -610,6 +616,67 @@ fn finalize_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
 // -----------------------------------------------------------------------------
 // Galilean-invariant bilateral neighbour weight (uses |v_nb - v_c| only, NEVER |v_c|!)
 // -----------------------------------------------------------------------------
+// The MAC interior owns actual volume. Mark its support before page
+// compaction, and add its volume to the same two-word histogram target.
+fn bulk_coord(i: u32, scale: u32) -> vec3<u32> {
+  let d = params.grid_dims.xyz / scale;
+  return vec3<u32>(i % d.x, (i / d.x) % d.y, i / (d.x * d.y));
+}
+@compute @workgroup_size(128)
+fn mark_interior(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgroups) ng:vec3<u32>) {
+  let i=gid.x+gid.y*ng.x*128u;
+  if(i>=arrayLength(&interior)) {return;}
+  let q=interior[i].x;
+  if(q==0u) {return;}
+  let scale=select(1u,2u,params.band.z!=0u);
+  let inc=q*scale*scale*scale;
+  let old=atomicAdd(&volume[MASS_LO],inc);
+  if(old+inc<old){atomicAdd(&volume[MASS_HI],1u);}
+  if(scale==1u){return;}
+  let c=bulk_coord(i,scale)*2u;
+  let lo=(max(c,vec3<u32>(2u))-vec3<u32>(2u))/8u;
+  let hi=min(c+vec3<u32>(3u),params.grid_dims.xyz-vec3<u32>(1u))/8u;
+  for(var z=lo.z;z<=hi.z;z++){
+    for(var y=lo.y;y<=hi.y;y++){
+      for(var x=lo.x;x<=hi.x;x++){
+        atomicStore(&sdf_fixed[1u+page_id(vec3<u32>(x,y,z))],1);
+      }
+    }
+  }
+}
+
+// Conservative trilinear prolongation from centre samples to the fine
+// lattice. The four 1D weights sum to two, exactly the pitch ratio.
+@compute @workgroup_size(128)
+fn splat_interior(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgroups) ng:vec3<u32>) {
+  let i=gid.x+gid.y*ng.x*128u;
+  if(i>=arrayLength(&interior)) {return;}
+  let value=f32(interior[i].x)/196608.;
+  if(value<=0.){return;}
+  if(params.band.z==0u){
+    atomicAdd(&sdf_fixed[4u*i],i32(round(value*FIXED_POINT_MASS_SCALE)));
+    return;
+  }
+  let d=params.grid_dims.xyz;
+  let base=2u*bulk_coord(i,2u)-vec3<u32>(1u);
+  let weights=vec4<f32>(0.25,0.75,0.75,0.25);
+  for(var k=0u;k<64u;k++){
+    let o=vec3<u32>(k&3u,(k>>2u)&3u,k>>4u);
+    let c=base+o;
+    if(any(c>=d)){continue;}
+    let idx=cell_index(c.x,c.y,c.z,d.x,d.y);
+    let w=value*weights[o.x]*weights[o.y]*weights[o.z];
+    atomicAdd(&sdf_fixed[header()+4u*idx],i32(round(w*FIXED_POINT_MASS_SCALE)));
+  }
+}
+fn phi(c:vec3<u32>)->f32 {
+  let n=params.grid_dims.xyz;
+  return sdf_a[cell_index(c.x,c.y,c.z,n.x,n.y)];
+}
+fn mixed(c:vec3<u32>, u:vec3<u32>, v:vec3<u32>)->f32 {
+  return 0.25*(phi(c+u+v)-phi(c+u-v)-phi(c-u+v)+phi(c-u-v));
+}
+
 fn neighbor_weight(centre: f32, sample_value: f32, centre_v4: vec4<f32>, sample_v4: vec4<f32>) -> f32 {
   let dr = sample_value - centre;
   let range_w = exp(-(dr * dr) / (2.0 * SIGMA_RANGE * SIGMA_RANGE));
@@ -693,13 +760,27 @@ fn smooth_sdf_narrow_band(@builtin(global_invocation_id) gid: vec3<u32>, @builti
             + w_zm * (v_zm - c) + w_zp * (v_zp - c);
   let mean_dev = acc_d / acc_w;
 
-  let grad = vec3<f32>(0.5 * (v_xp - v_xm), 0.5 * (v_yp - v_ym), 0.5 * (v_zp - v_zm));
-  let grad_mag = max(length(grad), MIN_GRADIENT_MAG);
-
-  var correction = clamp(mean_dev * CURVATURE_GAIN / grad_mag, -MAX_CORRECTION, MAX_CORRECTION);
-  // Thin-sheet volume protection: never shrink a thin wall sheet through zero!
-  let mag_lim = 0.35 * abs(c);
-  correction = clamp(correction, -mag_lim, mag_lim);
+  // Mean curvature flow on an implicit field is the trace of its
+  // Hessian in the tangent plane. Subtracting n^T H n leaves the
+  // normal density profile alone instead of diffusively fattening it.
+  let grad = 0.5 * vec3<f32>(v_xp - v_xm, v_yp - v_ym, v_zp - v_zm);
+  let g2 = dot(grad,grad);
+  let n = grad * inverseSqrt(max(g2, 1e-9));
+  let diag = vec3<f32>(v_xm + v_xp, v_ym + v_yp, v_zm + v_zp) - vec3<f32>(2.0*c);
+  let ex=vec3<u32>(1u,0u,0u);
+  let ey=vec3<u32>(0u,1u,0u);
+  let ez=vec3<u32>(0u,0u,1u);
+  let off=vec3<f32>(mixed(co,ey,ez), mixed(co,ez,ex), mixed(co,ex,ey));
+  let curvature = dot(vec3<f32>(1.0)-n*n,diag) - 2.0*dot(n.yzx*n.zxy,off);
+  let confidence = smoothstep(0.001,0.025,g2);
+  let tangential = mix(0.65*mean_dev, 0.18*curvature, confidence);
+  // Strongly differing velocities and opposite free surfaces across one
+  // sample indicate detached jets or a sheet. Preserve their local extrema.
+  let positive = vec3<bool>(v_xm>0.0 && v_xp>0.0, v_ym>0.0 && v_yp>0.0, v_zm>0.0 && v_zp>0.0);
+  let ridge = c < 0.0 && any(positive);
+  let trust = smoothstep(0.30,0.86,acc_w/6.0);
+  let gain = mix(0.4,1.0,trust)*select(1.0,0.16,ridge && tangential>0.);
+  let correction = clamp(gain*mix(0.74*mean_dev,tangential,0.80),-MAX_CORRECTION,MAX_CORRECTION);
   let band = abs(c);
   let ramp = clamp((NARROW_BAND_HALF_WIDTH - band) / (NARROW_BAND_HALF_WIDTH - NARROW_BAND_TAPER_START), 0.0, 1.0);
   let taper = ramp * ramp * (3.0 - 2.0 * ramp);
@@ -718,7 +799,7 @@ const BIN_SCALE: f32 = 512.0;
 const MASS_LO: u32 = 512u;
 const MASS_HI: u32 = 513u;
 const THRESHOLD: u32 = 514u;
-const VOLUME_SCALE: f32 = 6144.0; // exact for 1,2,3,4,6,8,... samples/cell
+const VOLUME_SCALE: f32 = 196608.0; // exact for 1,2,3,4,6,8,... samples/cell
 
 fn clearance(idx: u32) -> f32 {
   if (params.band.z == 0u) {
@@ -792,7 +873,7 @@ fn apply_volume_and_solids(@builtin(global_invocation_id) gid: vec3<u32>, @built
   let c = cell_coord(idx, n.x, n.y);
   if (any(c >= n)) { return; }
   let border = any(c == vec3<u32>(0u)) || any(c + vec3<u32>(1u) == n);
-  let phi = sdf_a[idx] + (cut - params.kernel.y);
+  let field_value = sdf_a[idx] + (cut - params.kernel.y);
   // Convert density to an approximate signed distance in voxel units
   // (average slope of the compact kernel across a planar interface).
   // Carve AFTER filtering: smoothing must not fill a door or the outer ring.
@@ -801,7 +882,7 @@ fn apply_volume_and_solids(@builtin(global_invocation_id) gid: vec3<u32>, @built
   // close to the wall. Truncating |phi| there also shrinks *the other*
   // side of a one-node sheet. Only impose the sign inside the solid;
   // the exact contact on the solid-facing edge follows in the mesher.
-  let capped = select(phi, max(phi, (0.035 - d) * 0.70), d <= 0.035);
+  let capped = select(field_value, max(field_value, (0.035 - d) * 0.70), d <= 0.035);
   sdf_a[idx] = select(capped, max(capped, 0.05), border);
   if (clearance(idx) < 3.0) { surf_vel[idx].w = -max(surf_vel[idx].w, 1e-8); }
 }

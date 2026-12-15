@@ -36,6 +36,7 @@
 //! that cannot link the solver directly.
 
 pub mod bench_scene;
+pub mod capillary;
 pub mod collider;
 pub mod config;
 pub mod emitter;
@@ -49,6 +50,8 @@ pub mod materials;
 pub mod mc_tables;
 pub mod mesher;
 mod overlap;
+mod recipe;
+pub use recipe::LiquidRecipe;
 pub mod sequence;
 pub mod session;
 pub mod shallow_water;
@@ -91,8 +94,10 @@ pub mod shaders {
     pub type ShaderEntryPoints = (&'static str, &'static [&'static str]);
 
     /// Number of standalone WGSL shaders shipped with the crate.
-    pub const SHADER_COUNT: usize = 17;
+    pub const SHADER_COUNT: usize = 19;
 
+    /// Conservative grid interior and surface marker resampling.
+    pub const NARROW_BAND: &str = include_str!("../shaders/narrow_band.wgsl");
     /// Liquid MLS-MPM particle-to-grid: `clear_grid`, `p2g_scatter`.
     pub const LIQUID_P2G: &str = include_str!("../shaders/liquid_p2g.wgsl");
     /// Liquid fixed-point grid normalisation/forces plus red-black viscous diffusion:
@@ -134,6 +139,9 @@ pub mod shaders {
     /// `sw_step_flux`, `sw_apply_impact`.
     pub const SHALLOW_WATER: &str = include_str!("../shaders/shallow_water.wgsl");
 
+    /// Independent gravity-capillary wave equation and sheet drivers.
+    pub const CAPILLARY: &str = include_str!("../shaders/capillary.wgsl");
+
     /// Indirect sizing for indexed meshing and Taubin passes.
     pub const MC_DISPATCH: &str = include_str!("../shaders/mc_dispatch.wgsl");
     /// Indexed surface smoothing on the compact MC vertex and triangle lists.
@@ -145,6 +153,7 @@ pub mod shaders {
 
     /// Every standalone shader as `(name, WGSL source)`, in pipeline order.
     pub static ALL_SHADERS: [ShaderSource; SHADER_COUNT] = [
+        ("narrow_band", NARROW_BAND),
         ("liquid_p2g", LIQUID_P2G),
         ("liquid_grid_update", LIQUID_GRID_UPDATE),
         ("pressure_solve", PRESSURE_SOLVE),
@@ -162,11 +171,28 @@ pub mod shaders {
         ("gas_frame_statistics", GAS_FRAME_STATISTICS),
         ("thin_film", THIN_FILM),
         ("shallow_water", SHALLOW_WATER),
+        ("capillary", CAPILLARY),
     ];
 
     /// Compute entry point names of every standalone shader, in the same order
     /// as [`ALL_SHADERS`].
     pub static SHADER_ENTRY_POINTS: [ShaderEntryPoints; SHADER_COUNT] = [
+        (
+            "narrow_band",
+            &[
+                "couple_grid",
+                "transport_grid",
+                "finish_transport",
+                "depth_even",
+                "depth_odd",
+                "merge_candidates",
+                "classify_markers",
+                "scan_counts",
+                "rank_markers",
+                "pack_markers",
+                "seed_band",
+            ],
+        ),
         ("liquid_p2g", &["clear_grid", "p2g_scatter"]),
         (
             "liquid_grid_update",
@@ -221,6 +247,8 @@ pub mod shaders {
             "surface_sdf",
             &[
                 "mark_surface_band",
+                "mark_interior",
+                "splat_interior",
                 "compact_surface_band",
                 "clear_surface",
                 "accumulate_moments",
@@ -259,7 +287,19 @@ pub mod shaders {
                 "film_step_conservative",
             ],
         ),
-        ("shallow_water", &["sw_step_flux", "sw_apply_impact"]),
+        (
+            "shallow_water",
+            &[
+                "sw_step_flux",
+                "sw_apply_impact",
+                "sw_predict_film",
+                "sw_integrate_film",
+            ],
+        ),
+        (
+            "capillary",
+            &["drive_sheet", "sheet_laplacian", "step_sheet"],
+        ),
     ];
 
     /// All standalone shaders as `(name, WGSL source)` pairs, in pipeline
@@ -319,14 +359,6 @@ pub mod shaders {
 pub fn list_presets_json() -> serde_json::Value {
     use serde_json::{Value, json};
 
-    const LIQUID_PRESETS: [(LiquidPreset, &str); 6] = [
-        (LiquidPreset::Water, "water"),
-        (LiquidPreset::ArterialBlood, "arterial_blood"),
-        (LiquidPreset::ThickBlood, "thick_blood"),
-        (LiquidPreset::Ooze, "ooze"),
-        (LiquidPreset::Honey, "honey"),
-        (LiquidPreset::Custom, "custom"),
-    ];
     const GAS_PRESETS: [(GasPreset, &str); 5] = [
         (GasPreset::Smoke, "smoke"),
         (GasPreset::Fire, "fire"),
@@ -335,12 +367,14 @@ pub fn list_presets_json() -> serde_json::Value {
         (GasPreset::Custom, "custom"),
     ];
 
-    let liquid_presets: Vec<Value> = LIQUID_PRESETS
-        .iter()
-        .map(|&(preset, name)| {
-            let mut config = LiquidConfig::from_preset(preset);
-            config.preset = preset;
-            preset_entry(name, &config)
+    let liquid_presets: Vec<Value> = LiquidPreset::ALL
+        .into_iter()
+        .map(|preset| {
+            let recipe = LiquidRecipe::from_preset(preset);
+            json!({
+                "preset": preset, "aliases": preset.aliases(),
+                "config": recipe.physics, "meshing": recipe.meshing, "optics": recipe.optics,
+            })
         })
         .collect();
 
@@ -385,6 +419,7 @@ pub fn list_presets_json() -> serde_json::Value {
         "playable_layers": ["liquid","spray","thin_film","shallow_water","wetting"],
         "auto_material":true,
         "usage_rules": [
+            "Start from a liquid preset, then override individual physics, meshing or optics fields. Use custom for raw settings.",
             "Use <=25 mm voxels, meshing.surface_scale:2 for sparse half-pitch sheets. Set sticky:true on wettable colliders. receivers:\"auto\" (default) catches wet trails on every face; [] disables.",
             "Collider keyframes: source frame, translation in metres from rest and optional rotation [x,y,z,w]. Inspect the hold, opening, impact and retreat; use dry_witness and scene.overlaps exact:true.",
             "Prefer a high-level scenario preset (wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray, fireball, smoke_plume) with 1 clean emitter instead of stacking many overlapping spheres.",
@@ -426,7 +461,7 @@ mod tests {
 
     #[test]
     fn shader_table_is_complete() {
-        assert_eq!(shaders::SHADER_COUNT, 17);
+        assert_eq!(shaders::SHADER_COUNT, 19);
         assert_eq!(shaders::all_shaders().len(), shaders::SHADER_COUNT);
         assert_eq!(shaders::SHADER_ENTRY_POINTS.len(), shaders::SHADER_COUNT);
         for &(name, source) in shaders::all_shaders() {
@@ -449,7 +484,7 @@ mod tests {
     fn presets_json_is_complete() {
         let presets = list_presets_json();
         assert_eq!(presets["schema_version"].as_u64(), Some(1));
-        assert_eq!(presets["liquid_presets"].as_array().map(Vec::len), Some(6));
+        assert_eq!(presets["liquid_presets"].as_array().map(Vec::len), Some(9));
         assert_eq!(presets["gas_presets"].as_array().map(Vec::len), Some(5));
         assert_eq!(
             presets["adhesion_presets"].as_array().map(Vec::len),

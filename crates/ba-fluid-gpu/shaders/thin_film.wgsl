@@ -55,6 +55,14 @@ struct ThinFilmParams {
 @group(0) @binding(5) var<storage, read_write> particles: array<GpuParticle>;
 @group(0) @binding(6) var<storage, read_write> counters: array<atomic<u32>>;
 
+@group(0) @binding(7) var<storage,read> terrain:array<f32>;
+@group(0) @binding(8) var<storage,read> forcing:array<vec4<f32>>;
+
+fn bed(i:u32)->f32{
+  if ((params.dims.w&16u)==0u){return 0.;}
+  return terrain[i];
+}
+
 fn idx2(u: u32, v: u32, nu: u32) -> u32 {
   return u + v * nu;
 }
@@ -94,7 +102,8 @@ fn wall_pin_pattern(u: u32, v: u32, nu: u32, nv: u32) -> f32 {
 fn sample_h(u: i32, v: i32, nu: i32, nv: i32) -> f32 {
   let cu = u32(clamp(u, 0, nu - 1));
   let cv = u32(clamp(v, 0, nv - 1));
-  return max(state_a[idx2(cu, cv, u32(nu))].x, 0.0);
+  let i=idx2(cu,cv,u32(nu));
+  return max(state_a[i].x,0.)+bed(i);
 }
 
 // -----------------------------------------------------------------------------
@@ -119,7 +128,7 @@ fn film_clear_deposit(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
     let v = id / nu;
     let het = clamp(params.wet_cfg.z, 0.0, 0.95);
     let pat = wall_pin_pattern(u, v, nu, nv);
-    let pin_factor = 1.0 + het * (2.0 * pat - 1.0);
+    let pin_factor = (1.0 + het * (2.0 * pat - 1.0)) * mix(1.,0.09,smoothstep(0.0001,0.0015,-bed(id)));
     aux[id] = vec4<f32>(0.0, 0.0, max(pin_factor, 0.1), 0.0);
   }
 }
@@ -282,7 +291,7 @@ fn film_pressure(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
   let gn = params.phys_b.z;
 
   // Graph mean curvature kappa = div(grad h / sqrt(1 + |grad h|^2))
-  let hc = max(st.x, 0.0);
+  let hc = max(st.x, 0.0)+bed(id);
   let hL = sample_h(u - 1, v, inu, inv);
   let hR = sample_h(u + 1, v, inu, inv);
   let hD = sample_h(u, v - 1, inu, inv);
@@ -299,7 +308,8 @@ fn film_pressure(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
   let ny_m = gy_m * inverseSqrt(1.0 + gy_m * gy_m);
 
   let kappa = (nx_p - nx_m) / du + (ny_p - ny_m) / dv;
-  let p_cap = -sigma * kappa - rho * gn * hc;
+  var p_cap = -sigma * kappa - rho * gn * hc;
+  if ((params.dims.w&16u)!=0u){p_cap+=rho*9.81*forcing[id].z;}
 
   var a = aux[id];
   a.x = p_cap;
@@ -367,7 +377,18 @@ fn shared_face_flux(
   // Exact Newtonian lubrication mobility M(h) = (h^3 / 3 + b * h^2) / mu
   // Doubling h -> 8x flux, 4x mean speed!
   let mob = (h_up * h_up * h_up / 3.0 + slip_b * h_up * h_up) / mu;
-  let q_raw = mob * f_eff;
+  var mobility = mob;
+  if ((params.dims.w & 16u)!=0u) {
+    // At sub-mm spacing, positivity alone permits a Nyquist checkerboard.
+    // Bound the explicit lubrication response by the largest eigenvalue
+    // of M*(sigma Lap^2 - rho*|g_n| Lap), identically on both face reads.
+    let du=params.origin_du.w;
+    let dv=params.tangent_u_dv.w;
+    let k=4.*(1./(du*du)+1./(dv*dv));
+    let rate=k*(params.phys_a.z*k+rho*abs(params.phys_b.z));
+    mobility=min(mob,1.5/max(dt*rate,1e-12));
+  }
+  let q_raw=mobility*f_eff;
 
   // Positivity-preserving donor limit (<= 0.24 * h_up * d_axis / dt):
   // Guarantees h_new >= 0 unconditionally even if all 4 faces drain simultaneously!

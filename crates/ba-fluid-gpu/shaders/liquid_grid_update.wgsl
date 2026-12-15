@@ -26,7 +26,7 @@ struct GpuSimParams {
   whitewater_cfg: vec4<f32>,     // emit_vel_thresh, emit_crest_thresh, air_drag, max_whitewater_f32
   force_field: vec4<f32>,        // wind_x, wind_y, wind_z, vortex_strength
   bounds_flags: vec4<u32>,       // boundary_mask, substep_index, frame_index, max_particles
-  extra: vec4<f32>,              // time_s, sor_omega, adhesion_yield_stress, secondary_lifetime_s
+  extra: vec4<f32>,              // time_s, spray_radius_min_m, adhesion_yield_stress, secondary_lifetime_s
   witness_min: vec4<f32>,
   witness_max: vec4<f32>,
 };

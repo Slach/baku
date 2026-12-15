@@ -171,6 +171,9 @@ fn feather(x: f32) -> f32 {
 
 impl ThinFilmConfig {
     pub(crate) fn surface(&self, state: &[[f32; 4]], cutoff: f32, scale: f32) -> Surface {
+        if self.capillary.is_some() {
+            return crate::capillary::surface(self, state, cutoff, scale, None);
+        }
         let started = Instant::now();
         let [w, h] = self.resolution.map(|v| v as usize);
         let stride = w + 2;

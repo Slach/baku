@@ -46,6 +46,86 @@ fn volume(tree: R, kind: &str, color: [f32; 3], density: f32, y: f32) -> Result<
     Ok(n)
 }
 
+/// Cross-fade two short, staggered backtraces instead of stretching the
+/// texture by velocity * time forever. The two noise octaves are in metres,
+/// independent of the domain and of each frame's changing bounding box.
+fn surface_detail(
+    tree: R,
+    bsdf: R,
+    look: &BeerLambertLiquidShader,
+    scale: f32,
+) -> Result<(), String> {
+    let attribute = |name: &str, y: f32| -> Result<R, String> {
+        let n = node(tree, "ShaderNodeAttribute", -1980., y)?;
+        n.set_str("attribute_name", name)?;
+        Ok(n)
+    };
+    let math = |op: &str, x: f32, y: f32| -> Result<R, String> {
+        let n = node(tree, "ShaderNodeMath", x, y)?;
+        n.set_str("operation", op)?;
+        Ok(n)
+    };
+    let constant = |n: R, i, v: f32| {
+        n.ptr("inputs")?
+            .at(i)?
+            .write("default_value", Arg::Num(v.into()))
+    };
+    let connect =
+        |from: R, slot, to: R, index| link(tree, from, slot, to.ptr("inputs")?.at(index)?);
+    if look.micro_ripple_strength > 0. {
+        let octave = |coord: &str, y: f32| -> Result<R, String> {
+            let flow = attribute(coord, y)?;
+            let noise = |frequency: f32, y: f32| -> Result<R, String> {
+                let n = node(tree, "ShaderNodeTexNoise", -1720., y)?;
+                input(n, "Scale")?.write(
+                    "default_value",
+                    Arg::Num((scale * frequency / look.micro_ripple_scale).into()),
+                )?;
+                input(n, "Detail")?.write("default_value", Arg::Num(0.))?;
+                link(tree, flow, 1, input(n, "Vector")?)?;
+                Ok(n)
+            };
+            let a = noise(1., y)?;
+            let b = noise(2.17, y - 480.)?;
+            let sum = math("MULTIPLY_ADD", -1490., y)?;
+            connect(b, 0, sum, 0)?;
+            constant(sum, 1, 0.32)?;
+            connect(a, 0, sum, 2)?;
+            Ok(sum)
+        };
+        let a = octave("flow_a", 1800.)?;
+        let b = octave("flow_b", 770.)?;
+        let cross = node(tree, "ShaderNodeMixRGB", -1210., 1200.)?;
+        connect(attribute("flow_mix", -240.)?, 2, cross, 0)?;
+        connect(a, 0, cross, 1)?;
+        connect(b, 0, cross, 2)?;
+        let gain = math("MULTIPLY", -1120., 810.)?;
+        connect(attribute("ripple", -430.)?, 2, gain, 0)?;
+        constant(gain, 1, look.micro_ripple_strength)?;
+        let bump = node(tree, "ShaderNodeBump", -800., 1140.)?;
+        link(tree, cross, 0, input(bump, "Height")?)?;
+        link(tree, gain, 0, input(bump, "Strength")?)?;
+        input(bump, "Distance")?.write(
+            "default_value",
+            Arg::Num((0.23 * look.micro_ripple_scale / scale).into()),
+        )?;
+        link(tree, bump, 0, input(bsdf, "Normal")?)?;
+        link(tree, bump, 0, input(bsdf, "Coat Normal")?)?;
+    }
+    if look.foam_strength > 0. {
+        let foam = math("MULTIPLY", -1120., 345.)?;
+        connect(attribute("foam", -620.)?, 2, foam, 0)?;
+        constant(foam, 1, look.foam_strength)?;
+        link(tree, foam, 0, input(bsdf, "Sheen Weight")?)?;
+        let rough = math("MULTIPLY_ADD", -800., 345.)?;
+        connect(foam, 0, rough, 0)?;
+        constant(rough, 1, 0.4)?;
+        constant(rough, 2, look.roughness)?;
+        link(tree, rough, 0, input(bsdf, "Roughness")?)?;
+    }
+    Ok(())
+}
+
 /// Name collisions do not grant ownership of a user's shader. Share one
 /// managed graph across the take, even for thousands of keyed samples.
 fn dielectric(look: &BeerLambertLiquidShader) -> Result<R, String> {
@@ -54,7 +134,9 @@ fn dielectric(look: &BeerLambertLiquidShader) -> Result<R, String> {
         .ptr("scene")?
         .ptr("unit_settings")?
         .num("scale_length")?;
-    let name = format!("BA Fluid v3 · {} · {:08x}", look.name, scale.to_bits());
+    let digest =
+        blake3::hash(&serde_json::to_vec(&(look, scale)).map_err(|e| e.to_string())?).to_hex();
+    let name = format!("BA Fluid v4 · {:.22} · {}", look.name, &digest[..16]);
     if let Some(mat) = materials.named(&name)?
         && tagged(mat, &name)
     {
@@ -72,11 +154,14 @@ fn dielectric(look: &BeerLambertLiquidShader) -> Result<R, String> {
         ("Transmission Weight", look.transmission_weight),
         ("IOR", look.ior),
         ("Roughness", look.roughness),
+        ("Specular IOR Level", look.specular),
+        ("Subsurface Weight", look.subsurface),
         ("Coat Weight", look.coat_weight),
         ("Coat Roughness", look.coat_roughness),
     ] {
         input(bsdf, key)?.write("default_value", Arg::Num(value.into()))?;
     }
+    surface_detail(tree, bsdf, look, scale)?;
     link(tree, bsdf, 0, input(output, "Surface")?)?;
     // Cycles uses sigma_a = (1 - color) * density. The BSDF stays
     // neutral at *both* interfaces; it is optical path length that tints.
@@ -109,6 +194,18 @@ fn dielectric(look: &BeerLambertLiquidShader) -> Result<R, String> {
     Ok(mat)
 }
 
+pub(super) fn resolved_look(seq: &Sequence) -> Result<BeerLambertLiquidShader, String> {
+    if let Some(optics) = &seq.optics {
+        return Ok(optics.clone());
+    }
+    let preset = seq.look.as_deref().unwrap_or("water");
+    material_preset_by_name(preset)
+        .ok_or_else(|| format!("unknown liquid look '{preset}'"))?
+        .as_liquid()
+        .cloned()
+        .ok_or_else(|| "a gas shader cannot shade a liquid".to_string())
+}
+
 pub(super) struct Materials {
     custom: BTreeMap<Layer, R>,
     default: Option<R>,
@@ -131,12 +228,7 @@ impl Materials {
                 .keys()
                 .any(|l| *l != Layer::Vdb && !custom.contains_key(l))
         {
-            let preset = seq.look.as_deref().unwrap_or("water");
-            let profile = material_preset_by_name(preset)
-                .ok_or_else(|| format!("unknown liquid look '{preset}'"))?;
-            Some(dielectric(profile.as_liquid().ok_or_else(|| {
-                "a gas shader cannot shade a liquid".to_string()
-            })?)?)
+            Some(dielectric(&resolved_look(seq)?)?)
         } else {
             None
         };
@@ -199,7 +291,7 @@ impl Materials {
 fn droplet_instances(mat: Option<R>) -> Result<R, String> {
     let groups = R::data()?.ptr("node_groups")?;
     let name = format!(
-        "{DROPLETS} v3 · {}",
+        "{DROPLETS} · {}",
         mat.map(|m| m.string("name"))
             .transpose()?
             .unwrap_or_default()

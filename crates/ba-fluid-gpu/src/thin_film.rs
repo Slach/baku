@@ -45,6 +45,9 @@ const _: () = assert!(size_of::<GpuThinFilmParams>() == 128);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThinFilmConfig {
+    /// Optional bed, capillary displacement and drop/wake drivers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capillary: Option<crate::capillary::CapillaryConfig>,
     /// Grid resolution `[nu, nv]` along `(tangent_u, tangent_v)`.
     pub resolution: [u32; 2],
     /// World-space bottom-left corner `(u = 0, v = 0)` of the patch (m).
@@ -96,7 +99,8 @@ impl ThinFilmConfig {
     /// vertical glass wall at `x = 0.55` (matching `blood_wall_splat_and_crown_splash`).
     pub fn arterial_blood_wall() -> Self {
         Self {
-            resolution: [256, 256],
+            capillary: None,
+            resolution: [512, 512],
             origin: [0.55, 0.95, 0.0],
             tangent_u: [0.0, -1.0, 0.0],
             tangent_v: [0.0, 0.0, 1.0],
@@ -141,6 +145,20 @@ impl ThinFilmConfig {
     }
 
     pub fn validate(&self) -> FluidResult<()> {
+        if let Some(cfg) = &self.capillary {
+            cfg.validate(self.resolution)?;
+            let u = glam::Vec3::from(self.tangent_u).normalize();
+            let v = glam::Vec3::from(self.tangent_v).normalize();
+            if !u.is_finite()
+                || !v.is_finite()
+                || u.dot(v).abs() > 1e-4
+                || !glam::Vec3::from(self.origin).is_finite()
+            {
+                return Err(FluidError::InvalidConfig(
+                    "capillary film needs a finite origin and orthogonal chart axes".into(),
+                ));
+            }
+        }
         for (i, &r) in self.resolution.iter().enumerate() {
             if !(8..=4096).contains(&r) {
                 return Err(FluidError::InvalidConfig(format!(
@@ -200,6 +218,7 @@ pub struct ThinFilmStats {
 
 /// GPU 2D conservative thin-film lubrication & rivulet solver.
 pub struct ThinFilmSolver {
+    sheet: crate::capillary::Sheet,
     ctx: Arc<GpuContext>,
     config: ThinFilmConfig,
     nu: u32,
@@ -247,6 +266,34 @@ impl ThinFilmSolver {
 
         let state_a = make("thin-film-state-a", vec4_bytes, storage);
         let state_b = make("thin-film-state-b", vec4_bytes, storage);
+        let grid = crate::capillary::Grid {
+            dims: config.resolution,
+            origin: [0.; 2],
+            pitch: config.cell_size(),
+            film: true,
+            gravity: glam::Vec3::from(config.gravity).length(),
+            plane_origin: config.origin,
+            u: config.tangent_u,
+            v: config.tangent_v,
+        };
+        let sheet = crate::capillary::Sheet::new(
+            &ctx,
+            config.capillary.as_ref(),
+            grid,
+            [&state_a, &state_b],
+        )?;
+        if let Some(cap) = &config.capillary
+            && cap.pool.is_some()
+        {
+            let fields: Vec<[f32; 4]> = (0..total_cells as usize)
+                .map(|i| {
+                    let p = grid.position(i);
+                    let h = cap.fill(p, cap.depth_m, cap.bed_z(p, i));
+                    [h, 0., 0., (h * 2500.).clamp(0., 1.)]
+                })
+                .collect();
+            ctx.queue.write_buffer(&state_a, 0, cast_slice(&fields));
+        }
         let aux = make("thin-film-aux", vec4_bytes, storage);
         let deposit_fixed = make("thin-film-deposit", vec4_bytes, storage);
         let dummy_particles = make("thin-film-dummy-particles", 80, storage);
@@ -285,6 +332,8 @@ impl ThinFilmSolver {
                 entry(4, rw),
                 entry(5, rw),
                 entry(6, rw),
+                crate::capillary::storage(7, true),
+                crate::capillary::storage(8, true),
             ],
         });
 
@@ -318,6 +367,7 @@ impl ThinFilmSolver {
         let step_pipe = make_pipe("film_step_conservative");
 
         Ok(Self {
+            sheet,
             ctx,
             config,
             nu,
@@ -434,7 +484,22 @@ impl ThinFilmSolver {
         frame_dt: f32,
         particles: Option<(&wgpu::Buffer, u32)>,
     ) -> FluidResult<ThinFilmStats> {
+        self.step_with_colliders(frame_dt, particles, &[])
+    }
+
+    pub(crate) fn step_with_colliders(
+        &mut self,
+        frame_dt: f32,
+        particles: Option<(&wgpu::Buffer, u32)>,
+        colliders: &[crate::collider::Collider],
+    ) -> FluidResult<ThinFilmStats> {
         let started = Instant::now();
+        self.sheet.prepare(
+            &self.ctx,
+            self.config.capillary.as_ref(),
+            frame_dt,
+            colliders,
+        )?;
         if !frame_dt.is_finite() || frame_dt <= 0.0 {
             return Err(FluidError::InvalidConfig(
                 "thin-film frame_dt must be finite and positive".into(),
@@ -474,6 +539,7 @@ impl ThinFilmSolver {
                 timestamp_writes: None,
             });
 
+            self.sheet.drive(&mut pass, self.front_is_a, cell_wg);
             // Clear deposit & initialize wall-fixed pin heterogeneity once
             let init_bg = if self.front_is_a { &bg_ab } else { &bg_ba };
             pass.set_pipeline(&self.clear_pipe);
@@ -484,7 +550,8 @@ impl ThinFilmSolver {
             if part_count > 0 {
                 pass.set_pipeline(&self.deposit_pipe);
                 pass.set_bind_group(0, init_bg, &[]);
-                pass.dispatch_workgroups(part_wg, 1, 1);
+                let rows = part_wg.div_ceil(65535);
+                pass.dispatch_workgroups(part_wg.div_ceil(rows), rows, 1);
                 pass.set_pipeline(&self.apply_pipe);
                 pass.dispatch_workgroups(cell_wg, 1, 1);
             }
@@ -501,6 +568,7 @@ impl ThinFilmSolver {
 
                 self.front_is_a = !self.front_is_a;
             }
+            self.sheet.advance(&mut pass, self.front_is_a, cell_wg);
         }
         self.ctx.queue.submit(Some(encoder.finish()));
         self.pin_initialized = true;
@@ -544,6 +612,16 @@ impl ThinFilmSolver {
         })
     }
 
+    /// Independent displacement, vertical velocity, crest foam and bed.
+    pub fn wave_state(&self) -> FluidResult<Vec<[f32; 4]>> {
+        self.sheet.read(&self.ctx)
+    }
+    pub(crate) fn render_state(&self) -> FluidResult<Vec<[f32; 4]>> {
+        let mut fields = self.read_state()?;
+        fields.extend(self.wave_state()?);
+        Ok(fields)
+    }
+
     /// Extract a clean, smooth, watertight displaced film surface mesh with
     /// analytical normals `N = normalize(n_w - dh/du * t_u - dh/dv * t_v)`.
     ///
@@ -556,7 +634,7 @@ impl ThinFilmSolver {
         min_thickness_m: f32,
         visual_thickness_scale: f32,
     ) -> FluidResult<FluidMesh> {
-        let state = self.read_state()?;
+        let state = self.render_state()?;
         Ok(self
             .config
             .surface(&state, min_thickness_m, visual_thickness_scale)
@@ -577,6 +655,9 @@ impl ThinFilmSolver {
         let mut flags = 3u32 | (self.config.substeps_per_frame << 8); // closed u & v plus frame/substep ratio
         if self.config.open_bottom {
             flags |= 4u32;
+        }
+        if self.config.capillary.is_some() {
+            flags |= 16;
         }
         if init_pin {
             flags |= 8u32;
@@ -648,6 +729,8 @@ impl ThinFilmSolver {
                         binding: 6,
                         resource: self.counters.as_entire_binding(),
                     },
+                    crate::capillary::entry(7, &self.sheet.bed),
+                    crate::capillary::entry(8, &self.sheet.force),
                 ],
             })
     }

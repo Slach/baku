@@ -25,7 +25,7 @@ struct GpuSimParams {
   whitewater_cfg:    vec4<f32>,   // emit_vel_thresh, emit_crest_thresh, air_drag, max_whitewater_f32
   force_field:       vec4<f32>,   // wind_x, wind_y, wind_z, vortex_strength
   bounds_flags:      vec4<u32>,   // boundary_mask, substep_index | (is_last<<16), frame_index, max_particles
-  extra:             vec4<f32>,   // time_s, sor_omega, adhesion_yield_stress, secondary_lifetime_s
+  extra:             vec4<f32>,   // time_s, spray_radius_min_m, adhesion_yield_stress, secondary_lifetime_s
   witness_min: vec4<f32>,
   witness_max: vec4<f32>,
 };
@@ -269,8 +269,8 @@ fn gather_face(axis: u32, base: vec3<i32>, frac: vec3<f32>, old: f32, inv_dx: f3
 }
 
 @compute @workgroup_size(128)
-fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let pid = gid.x;
+fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+  let pid = gid.x + gid.y * ng.x * 128u;
   let nx = i32(params.grid_dims.x);
   let ny = i32(params.grid_dims.y);
   let nz = i32(params.grid_dims.z);

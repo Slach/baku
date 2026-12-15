@@ -20,12 +20,12 @@ use crate::CommandContext;
 use ba_fluid_gpu::bench_scene;
 use ba_fluid_gpu::collider::Collider;
 use ba_fluid_gpu::config::{
-    BoundaryMask, DomainConfig, GasConfig, GasPreset, LiquidConfig, LiquidPreset, SolverMode,
+    BoundaryMask, DomainConfig, GasConfig, GasPreset, LiquidPreset, SolverMode,
 };
 use ba_fluid_gpu::emitter::{GasEmitter, LiquidEmitter};
 use ba_fluid_gpu::sequence::{Binding, Layer, MANIFEST, Output, Sequence, Sidecar};
 use ba_fluid_gpu::session::FluidSession;
-use ba_fluid_gpu::{FluidError, MAX_GRID_RES, MIN_GRID_RES};
+use ba_fluid_gpu::{FluidError, LiquidRecipe, MAX_GRID_RES, MIN_GRID_RES};
 use ba_protocol::{CommandError, ErrorCode};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
@@ -38,7 +38,7 @@ const DEFAULT_RESOLUTION: [u32; 3] = [80; 3];
 /// Grid the canonical shorthand scenes build when `resolution` is absent.
 const SCENE_RESOLUTION: [u32; 3] = [128, 128, 128];
 /// Liquid particle budget the canonical shorthand scenes build with.
-const SCENE_PARTICLES: u32 = 200_000;
+const SCENE_PARTICLES: u32 = ba_fluid_gpu::DEFAULT_PARTICLES;
 /// Object the liquid surface is published to when `output_object` is absent.
 ///
 /// The bake never writes over an object the request merely filtered on: `objects:
@@ -68,8 +68,7 @@ const COLLIDER_SHAPES: [&str; 6] = [
 ];
 
 /// Hint for an unknown liquid preset.
-const LIQUID_PRESET_HINT: &str =
-    "Liquid presets: arterial_blood, thick_blood, water, ooze, honey (gpu_fluid.preset).";
+const LIQUID_PRESET_HINT: &str = "Liquid presets: water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk, custom (gpu_fluid.preset).";
 /// Hint for an unknown gas preset.
 const GAS_PRESET_HINT: &str = "Gas presets: fire, smoke, explosion, steam (gpu_fluid.preset).";
 
@@ -92,7 +91,7 @@ pub fn shader_preset_json(name: &str) -> Result<Value, CommandError> {
     let preset = ba_fluid_gpu::materials::material_preset_by_name(name).ok_or_else(|| {
         validation(
             format!("Unknown fluid material preset '{name}'"),
-            "Use arterial_blood, thick_blood, water, ooze, honey, fire, smoke, explosion or steam.",
+            "Use water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk, custom, fire, smoke, explosion or steam.",
         )
     })?;
     serde_json::to_value(&preset).map_err(|error| {
@@ -315,7 +314,7 @@ pub fn run_gpu_fluid_bake(
     } = plan;
     let mode = domain.mode;
     let voxel_mm = domain.voxel_size() * 1000.0;
-    let surface_mm = voxel_mm / domain.meshing.surface_scale as f32;
+    let requested_scale = domain.meshing.surface_scale;
     let warning = domain.resolution_warning();
     if let Some(issue) = &warning
         && !allow_coarse
@@ -569,6 +568,12 @@ pub fn run_gpu_fluid_bake(
             }
             rejected += u64::from(liquid.whitewater_rejected);
         }
+        if let Some(sw) = &telemetry.shallow_water {
+            step_ms += sw.step_ms;
+        }
+        if let Some(film) = &telemetry.thin_film {
+            step_ms += film.step_ms;
+        }
         if let Some(gas) = &telemetry.gas {
             step_ms += gas.step_ms;
             peak_bricks = peak_bricks.max(gas.active_bricks);
@@ -623,6 +628,11 @@ pub fn run_gpu_fluid_bake(
     }
 
     let adapter = session.adapter_summary();
+    let surface_scale = session.surface_scale();
+    let surface_mm = voxel_mm / surface_scale as f32;
+    let buffer_bytes = session.liquid_buffer_bytes();
+    let live_bytes = session.liquid_live_bytes();
+    let band = session.band_summary().cloned();
     drop(session);
     drop(slot);
 
@@ -682,7 +692,7 @@ pub fn run_gpu_fluid_bake(
             "device_type": summary.device_type,
         })
     });
-    let details = json!({
+    let mut details = json!({
         "mode": mode,
         "preset": preset,
         "resolution": resolution,
@@ -734,16 +744,6 @@ pub fn run_gpu_fluid_bake(
             "bytes": layers["liquid"]["bytes"],
         })),
         "adapter": adapter,
-        "liquid": {
-            "particles_peak": peak_particles,
-            "whitewater_peak": peak_whitewater,
-            "max_speed_m_s": speed_peak,
-            "primary_speed_clamps": speed_clamps,
-            "cfl_limited_frames": cfl_limited,
-            "rejected_births": rejected,
-            "spray_samples": spray_samples,
-            "oldest_spray_s": oldest_drop,
-        },
         "gas": {
             "active_bricks_peak": peak_bricks,
             "max_temp_k": max_temp_k,
@@ -751,6 +751,20 @@ pub fn run_gpu_fluid_bake(
         "avg_step_ms": step_ms / frames,
         "avg_frame_ms": elapsed_ms / frames,
     });
+    details["liquid"] = json!({
+        "particles_peak": peak_particles,
+        "narrow_band":band,"reserved_bytes":buffer_bytes,"live_buffer_bytes":live_bytes,
+        "whitewater_peak": peak_whitewater,
+        "max_speed_m_s": speed_peak,
+        "primary_speed_clamps": speed_clamps,
+        "cfl_limited_frames": cfl_limited,
+        "rejected_births": rejected,
+        "spray_samples": spray_samples,
+        "oldest_spray_s": oldest_drop,
+    });
+    details["optics"] = json!(sequence.optics);
+    details["surface_scale"] = json!(surface_scale);
+    details["requested_surface_scale"] = json!(requested_scale);
 
     Ok(json!({
         "count": 1,
@@ -891,17 +905,10 @@ fn gpu_fluid_plan(
         "domain_max",
         "gravity",
         "fps",
-        "max_particles",
         "max_substeps",
-        "pressure_iters",
-        "flip_ratio",
-        "viscosity",
-        "surface_tension",
         "dry_witness",
         "memory_budget",
         "boundaries",
-        "whitewater",
-        "meshing",
         "emitters",
         "gas_emitters",
         "colliders",
@@ -924,12 +931,21 @@ fn gpu_fluid_plan(
         "receivers",
         "overwrite",
     ];
-    if let Some(field) = map.keys().find(|key| !KEYS.contains(&key.as_str())) {
+    if let Some(field) = map
+        .keys()
+        .find(|key| !KEYS.contains(&key.as_str()) && !LiquidRecipe::is_field(key))
+    {
         return Err(validation(
             format!("Unknown gpu_fluid.{field}"),
             format!(
                 "Use one of: {}. Set the frame range outside gpu_fluid.",
-                KEYS.join(", ")
+                [
+                    KEYS,
+                    LiquidRecipe::PHYSICAL_FIELDS,
+                    LiquidRecipe::OPTICAL_FIELDS
+                ]
+                .concat()
+                .join(", ")
             ),
         ));
     }
@@ -1033,46 +1049,39 @@ fn gpu_fluid_plan(
         domain.meshing.enabled = true;
     }
 
+    let mut fields: Map<_, _> = map
+        .iter()
+        .filter(|(k, v)| LiquidRecipe::is_field(k) && !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     if let Some(value) = get(map, "preset") {
-        let Some(raw) = value.as_str() else {
-            return Err(validation(
-                format!("'preset' must be a string, got {value}"),
-                "Liquid presets: arterial_blood, thick_blood, water, ooze, honey. Gas presets: fire, smoke, explosion, steam.",
-            ));
-        };
-        match mode {
-            SolverMode::Gas => {
-                let Some(preset) = gas_preset(raw) else {
-                    return Err(validation(
-                        format!("Unknown gas preset '{raw}'"),
-                        GAS_PRESET_HINT,
-                    ));
-                };
-                domain.gas = GasConfig::from_preset(preset);
+        let name = value
+            .as_str()
+            .ok_or_else(|| validation("'preset' must be a string", LIQUID_PRESET_HINT))?;
+        if mode == SolverMode::Gas
+            || (mode == SolverMode::Coupled && LiquidPreset::parse(name).is_none())
+        {
+            domain.gas = GasConfig::from_preset(gas_preset(name).ok_or_else(|| {
+                validation(format!("Unknown gas preset '{name}'"), GAS_PRESET_HINT)
+            })?);
+        } else {
+            if LiquidPreset::parse(name).is_none() {
+                return Err(validation(
+                    format!("Unknown liquid preset '{name}'"),
+                    LIQUID_PRESET_HINT,
+                ));
             }
-            SolverMode::Liquid => {
-                let Some(preset) = liquid_preset(raw) else {
-                    return Err(validation(
-                        format!("Unknown liquid preset '{raw}'"),
-                        LIQUID_PRESET_HINT,
-                    ));
-                };
-                domain.liquid = LiquidConfig::from_preset(preset);
-            }
-            SolverMode::Coupled => {
-                if let Some(preset) = liquid_preset(raw) {
-                    domain.liquid = LiquidConfig::from_preset(preset);
-                } else if let Some(preset) = gas_preset(raw) {
-                    domain.gas = GasConfig::from_preset(preset);
-                } else {
-                    return Err(validation(
-                        format!("Unknown fluid preset '{raw}'"),
-                        "Liquid presets: arterial_blood, thick_blood, water, ooze, honey. Gas presets: fire, smoke, explosion, steam.",
-                    ));
-                }
-            }
+            fields.insert("preset".into(), value.clone());
         }
     }
+    // An authored scenario supplies its own base. A bare set of raw
+    // controls is exactly {preset: "custom", ...}; the empty legacy
+    // shorthand retains its historical default.
+    let base = (scene.is_some() || fields.is_empty() || mode == SolverMode::Gas)
+        .then(|| LiquidRecipe::from_domain(&domain));
+    LiquidRecipe::resolve(base, Value::Object(fields))
+        .map_err(fluid_error)?
+        .apply(&mut domain);
 
     if let Some(value) = get(map, "resolution") {
         domain.resolution = resolution(value)?;
@@ -1089,24 +1098,8 @@ fn gpu_fluid_plan(
     if let Some(value) = get(map, "fps") {
         domain.fps = number(value, "fps")?;
     }
-    if let Some(value) = get(map, "max_particles") {
-        domain.liquid.max_particles = count(value, "max_particles")?;
-    }
-
     if let Some(value) = get(map, "max_substeps") {
         domain.max_substeps = count(value, "max_substeps")?;
-    }
-    if let Some(value) = get(map, "pressure_iters") {
-        domain.liquid.pressure_iters = count(value, "pressure_iters")?;
-    }
-    if let Some(value) = get(map, "flip_ratio") {
-        domain.liquid.flip_ratio = number(value, "flip_ratio")?;
-    }
-    if let Some(value) = get(map, "viscosity") {
-        domain.liquid.viscosity = number(value, "viscosity")?;
-    }
-    if let Some(value) = get(map, "surface_tension") {
-        domain.liquid.surface_tension = number(value, "surface_tension")?;
     }
     domain.dry_witness = option(map, "dry_witness")?;
     if let Some(value) = option(map, "memory_budget")? {
@@ -1114,19 +1107,6 @@ fn gpu_fluid_plan(
     }
     if let Some(value) = option(map, "boundaries")? {
         domain.boundaries = value;
-    }
-    if let Some(mut config) = configure_patch(map, "whitewater", Some(domain.liquid.whitewater))? {
-        if get(map, "whitewater").and_then(Value::as_bool) == Some(true) {
-            config.enabled = true;
-        }
-        domain.liquid.whitewater = config;
-    } else {
-        domain.liquid.whitewater.enabled = false;
-    }
-    if let Some(config) = configure_patch(map, "meshing", Some(domain.meshing))? {
-        domain.meshing = config;
-    } else {
-        domain.meshing.enabled = false;
     }
     if let Some(value) = get(map, "emitters") {
         liquid = liquid_emitters(value)?;
@@ -1136,6 +1116,34 @@ fn gpu_fluid_plan(
     }
     if let Some(value) = get(map, "colliders") {
         colliders = colliders_from(value)?;
+    }
+    // Physical sheet coefficients inherit the same raw recipe. Its
+    // own local overrides take precedence, down to individual leaves.
+    let physics = &domain.liquid;
+    let cap = ba_fluid_gpu::capillary::CapillaryConfig {
+        density_kg_m3: physics.rest_density,
+        viscosity: physics.viscosity,
+        sigma_n_m: physics.surface_tension,
+        yield_pa: physics.adhesion.yield_stress.max(physics.yield_stress),
+        ..Default::default()
+    };
+    if get(map, "thin_film")
+        .and_then(|v| v.get("capillary"))
+        .is_some_and(Value::is_object)
+    {
+        let cfg = thin_film.get_or_insert_default();
+        cfg.capillary = Some(cap.clone());
+        cfg.density = physics.rest_density;
+        cfg.viscosity = physics.viscosity;
+        cfg.surface_tension = physics.surface_tension;
+        cfg.yield_stress = physics.yield_stress;
+        cfg.contact_angle_deg = physics.adhesion.contact_angle_deg;
+    }
+    if get(map, "shallow_water")
+        .and_then(|v| v.get("capillary"))
+        .is_some_and(Value::is_object)
+    {
+        shallow_water.get_or_insert_default().capillary = Some(cap);
     }
     thin_film = configure_patch(map, "thin_film", thin_film)?;
     shallow_water = configure_patch(map, "shallow_water", shallow_water)?;
@@ -1625,17 +1633,6 @@ fn parse_mode(raw: &str) -> Result<SolverMode, CommandError> {
     })
 }
 
-fn liquid_preset(name: &str) -> Option<LiquidPreset> {
-    Some(match normalize_key(name).as_str() {
-        "arterialblood" | "blood" => LiquidPreset::ArterialBlood,
-        "thickblood" => LiquidPreset::ThickBlood,
-        "water" => LiquidPreset::Water,
-        "ooze" => LiquidPreset::Ooze,
-        "honey" => LiquidPreset::Honey,
-        _ => return None,
-    })
-}
-
 fn gas_preset(name: &str) -> Option<GasPreset> {
     Some(match normalize_key(name).as_str() {
         "fire" => GasPreset::Fire,
@@ -1881,7 +1878,7 @@ mod tests {
         assert!(!ba_fluid_gpu::gpu_context::is_gpu_initialized());
         let presets = presets_json();
         assert_eq!(presets["crate"], "ba-fluid-gpu");
-        assert_eq!(presets["liquid_presets"].as_array().map(Vec::len), Some(6));
+        assert_eq!(presets["liquid_presets"].as_array().map(Vec::len), Some(9));
         assert_eq!(presets["gas_presets"].as_array().map(Vec::len), Some(5));
         assert_eq!(
             presets["adhesion_presets"].as_array().map(Vec::len),
@@ -1942,6 +1939,23 @@ mod tests {
         assert_eq!(plan.domain.liquid.preset, LiquidPreset::ThickBlood);
         assert_eq!(plan.domain.liquid.max_particles, 9_000);
         assert!(plan.domain.liquid.viscosity > 0.3);
+    }
+
+    #[test]
+    fn named_and_raw_recipes_match_the_solver_and_authenticate_optics() {
+        let data = json!({"preset":"blood","viscosity":0.012,"surface_tension":0.045,
+            "optics":{"roughness":0.031},"adhesion":{"strength":8.0}});
+        let parsed = plan(data).unwrap();
+        let mut expected = LiquidRecipe::from_preset(LiquidPreset::ArterialBlood);
+        expected.physics.viscosity = 0.012;
+        expected.physics.surface_tension = 0.045;
+        expected.physics.adhesion.strength = 8.;
+        expected.optics.roughness = 0.031;
+        assert_eq!(LiquidRecipe::from_domain(&parsed.domain), expected);
+        let raw = plan(json!({"viscosity":0.7,"ior":1.44})).unwrap();
+        let explicit = plan(json!({"preset":"custom","viscosity":0.7,"ior":1.44})).unwrap();
+        assert_eq!(raw.domain, explicit.domain);
+        assert_eq!(raw.domain.liquid.preset, LiquidPreset::Custom);
     }
 
     #[test]

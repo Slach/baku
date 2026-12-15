@@ -184,7 +184,7 @@ fn flood(scale: u32) {
 
 #[test]
 fn sealed_twin_leaves_release_without_solid_intrusion() {
-    twin_leaves(false);
+    twin_leaves(false, false);
 }
 
 // The automatic-receivers example in the README: full spray pool and
@@ -192,10 +192,15 @@ fn sealed_twin_leaves_release_without_solid_intrusion() {
 // sliding under the sill previously reached the dry witness at frame 7.
 #[test]
 fn sticky_moving_leaves_cannot_push_droplets_through_the_floor() {
-    twin_leaves(true);
+    twin_leaves(true, false);
 }
 
-fn twin_leaves(sticky: bool) {
+#[test]
+fn narrow_band_gate_with_automatic_receivers() {
+    twin_leaves(true, true);
+}
+
+fn twin_leaves(sticky: bool, band: bool) {
     let mut s = FluidSession::new();
     let mut domain = DomainConfig {
         resolution: [48, 80, 48],
@@ -208,7 +213,8 @@ fn twin_leaves(sticky: bool) {
         domain_max: [0.6, 1.0, 1.2],
         fps: 60.0,
         liquid: LiquidConfig {
-            max_particles: 100_000,
+            max_particles: if band { 550_000 } else { 100_000 },
+            narrow_band: Some(band),
             ..LiquidConfig::from_preset(LiquidPreset::ArterialBlood)
         },
         ..Default::default()
@@ -309,6 +315,12 @@ fn twin_leaves(sticky: bool) {
     eprintln!(
         "F40 downstream particles={through} vertices={vertices} multi={survivors} worst_drift={worst:.5}"
     );
+    if band {
+        let stats = s.band_summary().unwrap();
+        eprintln!("gate {stats:?}");
+        assert!(stats.retired > 0 && stats.reseeded > 0);
+        assert!(worst < 0.005);
+    }
     assert!(through > 1000 && vertices > 200);
     assert!(worst < 0.05);
     assert!(survivors > 0);

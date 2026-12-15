@@ -50,7 +50,7 @@ struct GpuSimParams {
   whitewater_cfg:     vec4<f32>,  // emit_vel_thresh, emit_crest_thresh, air_drag, max_whitewater_f32
   force_field:        vec4<f32>,  // wind_x, wind_y, wind_z, vortex_strength
   bounds_flags:       vec4<u32>,  // boundary_mask, substep_index, frame_index, max_particles
-  extra:              vec4<f32>,  // time_s, sor_omega, adhesion_yield_stress, secondary_lifetime_s
+  extra:              vec4<f32>,  // time_s, spray_radius_min_m, adhesion_yield_stress, secondary_lifetime_s
   witness_min: vec4<f32>,
   witness_max: vec4<f32>,
 };
@@ -178,8 +178,8 @@ fn clear_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
 // pressure projection.
 // -----------------------------------------------------------------------------
 @compute @workgroup_size(128)
-fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let pid = gid.x;
+fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+  let pid = gid.x + gid.y * ng.x * 128u;
   let count = min(params.grid_dims.w, arrayLength(&particles));
   if (pid >= count) {
     return;

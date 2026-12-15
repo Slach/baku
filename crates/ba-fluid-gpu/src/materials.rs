@@ -40,8 +40,8 @@ pub const MAX_ATTRIBUTE_NAME_LEN: usize = 64;
 /// The surface node and the volume nodes must stay in sync: `volume_absorption_color`
 /// is the *complement* of the normalized
 /// per-channel extinction coefficient.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct BeerLambertLiquidShader {
     /// Stable lowercase identifier of the preset (matches the `LiquidPreset` name).
     pub name: String,
@@ -67,6 +67,13 @@ pub struct BeerLambertLiquidShader {
     pub volume_scatter_density: f32,
     /// Volume Scatter `Anisotropy` (Henyey-Greenstein `g`, -1..1; blood scatters forward).
     pub volume_anisotropy: f32,
+    /// Principled Specular IOR Level and subsurface weight.
+    pub specular: f32,
+    pub subsurface: f32,
+    /// World-space wavelength (m), bump strength and crest sheen.
+    pub micro_ripple_scale: f32,
+    pub micro_ripple_strength: f32,
+    pub foam_strength: f32,
 }
 
 impl Default for BeerLambertLiquidShader {
@@ -117,6 +124,21 @@ impl BeerLambertLiquidShader {
     /// Reject NaN/Inf, out-of-range colors, non-physical IOR and impossible volumes.
     pub fn validate(&self) -> FluidResult<()> {
         validate_preset_name(&self.name)?;
+        check_finite_range("optics.specular", self.specular, 0., 1.)?;
+        check_finite_range("optics.subsurface", self.subsurface, 0., 1.)?;
+        check_finite_range(
+            "optics.micro_ripple_scale",
+            self.micro_ripple_scale,
+            0.00001,
+            10.,
+        )?;
+        check_finite_range(
+            "optics.micro_ripple_strength",
+            self.micro_ripple_strength,
+            0.,
+            1.,
+        )?;
+        check_finite_range("optics.foam_strength", self.foam_strength, 0., 1.)?;
         check_finite_range("liquid.base_color[0]", self.base_color[0], 0.0, 1.0)?;
         check_finite_range("liquid.base_color[1]", self.base_color[1], 0.0, 1.0)?;
         check_finite_range("liquid.base_color[2]", self.base_color[2], 0.0, 1.0)?;
@@ -348,6 +370,11 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
             volume_scatter_color: [0.70, 0.86, 1.0],
             volume_scatter_density: 0.02,
             volume_anisotropy: 0.30,
+            specular: 0.50,
+            subsurface: 0.,
+            micro_ripple_scale: 0.009,
+            micro_ripple_strength: 0.10,
+            foam_strength: 0.25,
         },
         // Calibrated in metres, not the millimetres of a screen-space
         // overlay. White interfaces let path length colour the liquid.
@@ -360,8 +387,8 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
             };
             // Split the desired direct-beam wedge between absorption and
             // scatter. Cycles adds these coefficients in the volume closure.
-            let albedo = [0.96, 0.015, 0.025];
-            let scatter = 24.0;
+            let albedo = [0.94, 0.014, 0.03];
+            let scatter = 21.0;
             let absorption: [f32; 3] = std::array::from_fn(|i| extinction[i] - scatter * albedo[i]);
             let density = absorption[2];
             BeerLambertLiquidShader {
@@ -373,10 +400,10 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
                 .into(),
                 base_color: [1.0; 4],
                 ior: 1.37,
-                roughness: if thick { 0.025 } else { 0.018 },
+                roughness: if thick { 0.028 } else { 0.023 },
                 transmission_weight: 1.0,
-                coat_weight: 1.0,
-                coat_roughness: 0.01,
+                coat_weight: 0.72,
+                coat_roughness: 0.015,
                 volume_absorption_color: absorption.map(|v| 1.0 - v / density),
                 volume_absorption_density: density,
                 // The 1–2 mm fringe remains transmissive. At longer
@@ -385,6 +412,11 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
                 volume_scatter_color: albedo,
                 volume_scatter_density: scatter,
                 volume_anisotropy: 0.22,
+                specular: 0.5,
+                subsurface: 0.,
+                micro_ripple_scale: if thick { 0.009 } else { 0.0065 },
+                micro_ripple_strength: if thick { 0.04 } else { 0.075 },
+                foam_strength: if thick { 0.04 } else { 0.12 },
             }
         }
         // Toxic ooze: n = 1.42, green-absorbing dye, heavy dense scatter, wet gel coat.
@@ -401,6 +433,11 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
             volume_scatter_color: [0.42, 0.92, 0.18],
             volume_scatter_density: 2.60,
             volume_anisotropy: 0.55,
+            specular: 0.58,
+            subsurface: 0.08,
+            micro_ripple_scale: 0.014,
+            micro_ripple_strength: 0.018,
+            foam_strength: 0.04,
         },
         // Honey: n = 1.49, amber Beer-Lambert tail, low scatter, thin sugar coat.
         LiquidPreset::Honey => BeerLambertLiquidShader {
@@ -416,8 +453,59 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
             volume_scatter_color: [1.0, 0.72, 0.22],
             volume_scatter_density: 0.30,
             volume_anisotropy: 0.22,
+            specular: 0.54,
+            subsurface: 0.,
+            micro_ripple_scale: 0.012,
+            micro_ripple_strength: 0.015,
+            foam_strength: 0.,
         },
-        LiquidPreset::Custom => liquid_material_preset(LiquidPreset::Water),
+        LiquidPreset::Slime => BeerLambertLiquidShader {
+            name: "slime".into(),
+            ior: 1.395,
+            roughness: 0.045,
+            base_color: [1.; 4],
+            transmission_weight: 1.,
+            volume_absorption_color: [0.34, 0.93, 0.19],
+            volume_absorption_density: 28.,
+            volume_scatter_density: 1.9,
+            coat_roughness: 0.022,
+            micro_ripple_strength: 0.034,
+            subsurface: 0.025,
+            ..liquid_material_preset(LiquidPreset::Ooze)
+        },
+        LiquidPreset::Oil => BeerLambertLiquidShader {
+            name: "oil".into(),
+            ior: 1.465,
+            roughness: 0.016,
+            coat_weight: 0.36,
+            coat_roughness: 0.014,
+            volume_absorption_color: [0.97, 0.71, 0.14],
+            volume_absorption_density: 8.6,
+            volume_scatter_density: 0.01,
+            micro_ripple_strength: 0.042,
+            foam_strength: 0.015,
+            ..liquid_material_preset(LiquidPreset::Water)
+        },
+        LiquidPreset::Milk => BeerLambertLiquidShader {
+            name: "milk".into(),
+            ior: 1.345,
+            roughness: 0.085,
+            base_color: [1., 0.97, 0.9, 1.],
+            transmission_weight: 0.71,
+            volume_absorption_color: [0.99, 0.94, 0.72],
+            volume_absorption_density: 20.,
+            volume_scatter_color: [0.96, 0.98, 1.],
+            volume_scatter_density: 340.,
+            volume_anisotropy: 0.52,
+            subsurface: 0.25,
+            micro_ripple_strength: 0.055,
+            foam_strength: 0.32,
+            ..liquid_material_preset(LiquidPreset::Water)
+        },
+        LiquidPreset::Custom => BeerLambertLiquidShader {
+            name: "custom".into(),
+            ..liquid_material_preset(LiquidPreset::Water)
+        },
     }
 }
 
@@ -494,6 +582,9 @@ pub fn list_material_presets() -> Vec<MaterialPreset> {
         LiquidPreset::Water,
         LiquidPreset::Ooze,
         LiquidPreset::Honey,
+        LiquidPreset::Slime,
+        LiquidPreset::Oil,
+        LiquidPreset::Milk,
     ];
     let gases = [
         GasPreset::Fire,
@@ -514,8 +605,7 @@ pub fn list_material_presets() -> Vec<MaterialPreset> {
 /// Look a preset up by identifier, display name or common alias (case/space/`-`/`_` insensitive).
 ///
 /// Accepts `"Arterial Blood"`, `"arterial-blood"`, `"arterialBlood"`, `"blood"`,
-/// `"liquid_arterial_blood"`, `"fire_shader"`, ... Returns `None` for unknown names
-/// (including the uncalibrated `"custom"` sentinel).
+/// `"liquid_arterial_blood"`, `"fire_shader"`, ... Returns `None` for unknown names.
 pub fn material_preset_by_name(name: &str) -> Option<MaterialPreset> {
     let key = normalize_preset_key(name);
     if let Some(preset) = resolve_preset_key(&key) {
@@ -591,7 +681,11 @@ fn resolve_preset_key(key: &str) -> Option<MaterialPreset> {
         | "wall_splat_rivulets"
         | "blood_spray" => liquid(LiquidPreset::ArterialBlood),
         "thick_blood" | "coagulated_blood" | "viscous_blood" => liquid(LiquidPreset::ThickBlood),
-        "ooze" | "slime" | "goo" | "mud" => liquid(LiquidPreset::Ooze),
+        "slime" => liquid(LiquidPreset::Slime),
+        "milk" => liquid(LiquidPreset::Milk),
+        "oil" => liquid(LiquidPreset::Oil),
+        "custom" => liquid(LiquidPreset::Custom),
+        "ooze" | "goo" | "mud" => liquid(LiquidPreset::Ooze),
         "honey" | "syrup" => liquid(LiquidPreset::Honey),
         "fire" | "flame" | "combustion" => gas(GasPreset::Fire),
         "smoke" | "soot" => gas(GasPreset::Smoke),
@@ -673,12 +767,15 @@ fn validate_color(field: &str, color: [f32; 3]) -> FluidResult<()> {
 mod tests {
     use super::*;
 
-    const LIQUIDS: [LiquidPreset; 5] = [
+    const LIQUIDS: [LiquidPreset; 8] = [
         LiquidPreset::ArterialBlood,
         LiquidPreset::ThickBlood,
         LiquidPreset::Water,
         LiquidPreset::Ooze,
         LiquidPreset::Honey,
+        LiquidPreset::Slime,
+        LiquidPreset::Oil,
+        LiquidPreset::Milk,
     ];
     const GASES: [GasPreset; 4] = [
         GasPreset::Fire,
@@ -906,7 +1003,9 @@ mod tests {
             ("blood", "arterial_blood"),
             ("flame", "fire"),
             ("vapour", "steam"),
-            ("slime", "ooze"),
+            ("slime", "slime"),
+            ("goo", "ooze"),
+            ("custom", "custom"),
             ("liquid_water", "water"),
             ("honey_shader", "honey"),
             ("volume explosion", "explosion"),
@@ -923,16 +1022,8 @@ mod tests {
     }
 
     #[test]
-    fn preset_lookup_rejects_unknown_and_custom() {
-        for name in [
-            "",
-            "   ",
-            "custom",
-            "plasma",
-            "lava",
-            "unobtainium",
-            "waterx",
-        ] {
+    fn preset_lookup_rejects_unknown() {
+        for name in ["", "   ", "plasma", "lava", "unobtainium", "waterx"] {
             assert!(
                 material_preset_by_name(name).is_none(),
                 "{name:?} must not resolve"
@@ -943,8 +1034,8 @@ mod tests {
     #[test]
     fn preset_catalog_is_unique_and_complete() {
         let presets = list_material_presets();
-        assert_eq!(presets.len(), 9);
-        assert_eq!(presets.iter().filter(|p| p.is_liquid()).count(), 5);
+        assert_eq!(presets.len(), 12);
+        assert_eq!(presets.iter().filter(|p| p.is_liquid()).count(), 8);
         assert_eq!(presets.iter().filter(|p| p.is_volume()).count(), 4);
 
         let mut names: Vec<&str> = presets.iter().map(|p| p.name()).collect();
@@ -1034,7 +1125,7 @@ mod tests {
     fn custom_presets_fall_back_to_calibrated_ones() {
         let water = liquid_material_preset(LiquidPreset::Water);
         let custom_liquid = liquid_material_preset(LiquidPreset::Custom);
-        assert_eq!(custom_liquid.name, water.name);
+        assert_eq!(custom_liquid.name, "custom");
         assert_eq!(custom_liquid.ior, water.ior);
 
         let fire = gas_material_preset(GasPreset::Fire);

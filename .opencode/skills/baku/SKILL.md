@@ -77,6 +77,43 @@ return {result, result_file, truncated, warnings, problems};
 - **Animated fluids:** use `ba fluid solve` or `ba.fluid.solve({scenario:"wall_splat_rivulets",frames:24,sequence_dir:"splat"})` instead of a Rust/JSON harness. The JS call keys a collection for `render.sequence`. Native caches include liquid and persistent instanced spray (`.bfluid`), wetting, thin film and shallow water (`.ba_mseq`); use `vdb_dir` for gas volume export (`.vdb`). Play a binary mesh cache from `ba fluid solve --out-dir` with `ba.fluid.import_sequence({sequence_dir})`, or seek with `ba.fluid.load_sequence_frame({sequence_dir,layer:"liquid",frame:8,object:"Splash"})`. See `ba_describe {topic:"physics"}`.
 - **Flood release:** Build the visible set first and drive rigid analytic colliders and render objects from one track. Include both leaves, lintel, jambs, floor and moving props. Example `colliders:[{id:"L",sticky:true,shape:{Box:{center:[-.5,0,1],half_extents:[.5,.08,1]}},keyframes:[{frame:12,translation:[0,0,0]},{frame:35,translation:[-1.1,0,0]}]}]`. Source frames, metres from rest, optional `rotation:[x,y,z,w]` about a shared `pivot`. Mark each collider that should catch wet blood/water trails `sticky:true` — include inner returns, the back wall and moving props. `receivers:"auto"` is the liquid default and binds every face. Explicit box-face lists replace it; `receivers:[]` disables it. Use a single non-overlapping reservoir, vertical gravity and ≤25 mm voxels (tighten bounds or raise resolution); `meshing:{surface_scale:2}` refines sheets. Cycles Beer–Lambert optics attach automatically unless you name a layer material or set `auto_material:false`. Check every opening frame, the downstream dry hold and the retreat with `scene.overlaps` (`exact:true`, visible meshes only). Re-light the cache; don't move or smooth the liquid after solving.
 
+### Fluid V4 recipes
+
+Pick a **scenario** for the staging or supply your own emitters. A **preset** supplies editable physics, surface and Cycles defaults. `ba fluid presets` / `ba.fluid.presets()` returns every value.
+
+| Preset | Density kg/m³ | Viscosity Pa·s | Tension N/m | IOR | Starting look |
+|---|---:|---:|---:|---:|---|
+| `water` | 1000 | .001 | .072 | 1.333 | mobile, clear |
+| `blood` (`arterial_blood`) | 1060 | .0045 | .058 | 1.370 | deep garnet, ruby thin sheets |
+| `thick_blood` | 1080 | .35 | .064 | 1.370 | slow, clinging crimson |
+| `slime` | 1080 | .68 | .052 | 1.395 | translucent green gel |
+| `goo` (`ooze`) | 1250 | 2.5 | .080 | 1.420 | dense green paste |
+| `honey` | 1420 | 6 | .068 | 1.490 | amber ropes |
+| `oil` | 895 | .077 | .031 | 1.465 | glossy gold |
+| `milk` | 1030 | .002 | .048 | 1.345 | scattering ivory |
+| `custom` | — | — | — | — | raw controls, also available without a preset |
+
+```js
+ba.fluid.solve({scenario:"blood_spray", frames:48, preset:"blood",
+  viscosity:0.012, surface_tension:0.045, adhesion:{contact_angle_deg:29},
+  optics:{roughness:0.031, micro_ripple_scale:0.0065}, sequence_dir:"take-01"})
+```
+
+Only supplied fields change, including inside `adhesion`, `whitewater`, `meshing` and `optics`. For raw inputs, omit both scenario and preset or use `preset:"custom"`. Physics can be flat or under `physics`: `rest_density`, `viscosity`, `shear_thinning_index`, `yield_stress`, `surface_tension`, `flip_ratio`. `optics.absorption` is RGB extinction from absorption in m⁻¹; alternatively give `volume_absorption_color` and `volume_absorption_density`. `ior`, `roughness`, `specular`, `subsurface`, `micro_ripple_scale` (m), `micro_ripple_strength` and `foam_strength` are editable. Resolved optics travel with the cache; pass an optics patch to import_sequence or load_sequence_frame to re-light a take. CLI: `ba fluid solve --scene blood_spray --preset blood --recipe '{"viscosity":0.012,"optics":{"roughness":0.031}}'`.
+
+- Default `max_particles:4000000` uses Narrow-Band FLIP: 12 markers/cell in a 3–4-cell liquid/solid collar, conservative Eulerian interior. `narrow_band:true|false` overrides automatic selection at 1M slots. Raise the cap to 10M for very large sheets. Check `liquid.particles_peak`, `liquid.narrow_band` (including deferred requests) and `liquid.reserved_bytes`.
+- `meshing.surface_scale:2` is the default, with three curvature/bilateral SDF passes and two Taubin pairs. Check the **effective** `surface_scale` and `surface_mm`: tight VRAM or binding limits may fall back to 1. The pressure pitch stays unchanged.
+- For a plate, use `layers:["shallow_water"]` with no 3D emitter. `thin_film` also supports `capillary`. Give a 512²–1024² grid, optional signed row-major `bed` offsets (m) or recessed `grout`, and `yield_pa` for contact pinning. Waves displace the mesh and normals without adding to the liquid budget. `driver` names an upright keyed Box intersecting the pool; key the visible blade from the same track. Drops use one-based solver steps (including preroll) and add mass only through `volume_ml`. Use XY metres for water and local UV metres for film.
+
+```js
+ba.fluid.solve({preset:"blood", fps:96, frames:48, layers:["shallow_water"],
+  sequence_dir:"plate", shallow_water:{resolution:[512,512], origin_xy:[-.256,-.256],
+  size_xy:[.512,.512], base_depth_m:.003, surface_z:.003, drag_rate:12,
+  capillary:{pool:{center:[0,0],radii:[.13,.09]}, yield_pa:3.5,
+    grout:{spacing:[.12,.09],width_m:.007,depth_m:.002},
+    drops:[{frame:6,center:[.02,-.01],radius_m:.004,impulse_m_s:-.06,volume_ml:.05}]}}})
+```
+
 ## Renders
 
 - Engines are `C.scene.render.engine = 'BLENDER_EEVEE'` (samples: `C.scene.eevee.taa_render_samples`) or `'CYCLES'` (`C.scene.cycles.samples`).

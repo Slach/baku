@@ -451,6 +451,18 @@ impl LiquidEmitter {
             LiquidEmitterShape::Box { min, max } => {
                 let extents = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
                 let [n_x, n_y, n_z] = strata3(target);
+                if domain.liquid.uses_narrow_band() {
+                    box_strata(
+                        &mut out,
+                        &geometry,
+                        &ctx,
+                        *min,
+                        extents,
+                        n_x * n_y * n_z,
+                        self.initial_velocity,
+                    );
+                    return Ok(out);
+                }
                 for x in 0..n_x {
                     for y in 0..n_y {
                         for z in 0..n_z {
@@ -1338,6 +1350,54 @@ impl DomainGeometry {
     }
 }
 
+/// Equal-volume Cartesian strata: a wide shallow bath needs many more
+/// samples across than through its depth. Distribute the integer remainder
+/// across rows and slabs instead of clipping the last side. The source
+/// volume, count, velocity and random stream are unchanged.
+fn box_strata(
+    out: &mut Vec<GpuParticle>,
+    geometry: &DomainGeometry,
+    ctx: &SeedCtx,
+    min: [f32; 3],
+    size: [f32; 3],
+    count: usize,
+    vel: [f32; 3],
+) {
+    let spacing = (size.iter().product::<f32>() / count as f32).cbrt();
+    let nz = ((size[2] / spacing).round() as usize).clamp(1, count);
+    for z in 0..nz {
+        let first = count * z / nz;
+        let slab = count * (z + 1) / nz - first;
+        let nx = ((size[0] / spacing).round() as usize).clamp(1, slab);
+        for x in 0..nx {
+            let start = slab * x / nx;
+            let ny = slab * (x + 1) / nx - start;
+            for y in 0..ny {
+                let i = first + start + y;
+                let f = |axis: usize, row: usize, n: usize| {
+                    // Quiet start at a prescribed planar interface. Jitter
+                    // tangentially there, but keep the first normal moment
+                    // close to the authored liquid/air crossing.
+                    let a = ctx.frac(0, 1, i, axis) - 0.5;
+                    let taper = if row == 0 || row + 1 == n { 0.12 } else { 1.0 };
+                    0.5 + a * taper
+                };
+                let local = [
+                    (start as f32 + f(0, x, nx) * ny as f32) / slab as f32,
+                    (y as f32 + f(1, y, ny)) / ny as f32,
+                    (first as f32 + f(2, z, nz) * slab as f32) / count as f32,
+                ];
+                push_particle(
+                    out,
+                    geometry,
+                    ctx.mass,
+                    std::array::from_fn(|k| min[k] + local[k] * size[k]),
+                    vel,
+                );
+            }
+        }
+    }
+}
 fn push_particle(
     out: &mut Vec<GpuParticle>,
     geometry: &DomainGeometry,

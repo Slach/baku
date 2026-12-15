@@ -28,7 +28,7 @@ struct Ring {
 // Work in local offsets, not world coordinates. The accumulation is
 // independent of triangle execution order. Each edge belongs to at most
 // four cubes of five triangles each: a signed 32-bit sum has room for
-// >400 cell widths per incident triangle even at that upper bound.
+// >25 cell widths per incident triangle even at that upper bound.
 const UNITS = 262144.0;
 
 fn first(gid: vec3<u32>) -> u32 {
@@ -56,11 +56,17 @@ fn clear_rings(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 fn edge(a: u32, b: u32) {
   let delta = vertices[b].pos.xyz - vertices[a].pos.xyz;
-  let d = vec3<i32>(round(delta * (UNITS / params.domain_min_dx.w)));
+  // Bilateral ring weights: a long or fast-shearing edge contributes
+  // less to the stencil than the neighbours on the same liquid sheet.
+  let dv=vertices[b].velocity.xyz-vertices[a].velocity.xyz;
+  let r2=dot(delta,delta)/(params.domain_min_dx.w * params.domain_min_dx.w);
+  let w=i32(round(16.0/(1.0+0.25*r2+0.16*dot(dv,dv))));
+  let weight=max(1,w);
+  let d = vec3<i32>(round(delta * (UNITS * f32(weight) / params.domain_min_dx.w)));
   atomicAdd(&rings[a].x, d.x);
   atomicAdd(&rings[a].y, d.y);
   atomicAdd(&rings[a].z, d.z);
-  atomicAdd(&rings[a].degree, 1);
+  atomicAdd(&rings[a].degree, weight);
 }
 
 @compute @workgroup_size(128)
@@ -99,5 +105,5 @@ fn shrink_rings(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(128)
 fn expand_rings(@builtin(global_invocation_id) gid: vec3<u32>) {
-  apply(first(gid), -0.53);
+  apply(first(gid), -0.47);
 }

@@ -186,3 +186,28 @@ fn wall_lake_swamp_and_smoke_export_their_own_frames() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+#[test]
+#[ignore = "live GPU + native CLI recipe and manifest"]
+fn named_recipe_overrides_are_frozen_for_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = solve(
+        dir.path(),
+        "blood_spray",
+        &[
+            "--frames",
+            "1",
+            "--preset",
+            "blood",
+            "--recipe",
+            r#"{"viscosity":0.012,"surface_tension":0.045,"whitewater":false,"optics":{"roughness":0.031},"meshing":{"surface_scale":1}}"#,
+        ],
+    );
+    assert_eq!(report["preset"], "blood");
+    assert_eq!(report["surface_scale"], 1);
+    let seq = Sequence::open(dir.path()).unwrap();
+    let mut expected =
+        ba_fluid_gpu::LiquidRecipe::from_preset(ba_fluid_gpu::LiquidPreset::ArterialBlood);
+    expected.optics.roughness = 0.031;
+    assert_eq!(seq.optics, Some(expected.optics));
+    assert!(!seq.layers.contains_key(&Layer::Spray));
+}

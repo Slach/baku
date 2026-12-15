@@ -194,6 +194,10 @@ pub struct Sequence {
     /// Optical archetype, independent of a caller's material datablock names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<String>,
+    /// Freeze optical overrides so a seek or import cannot silently revert
+    /// to whichever version of the preset is installed on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optics: Option<crate::materials::BeerLambertLiquidShader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_material: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -251,13 +255,21 @@ impl Sequence {
             .ok_or_else(|| FluidError::InvalidState("missing fluid domain".into()))?;
         let film = session.film_config();
         let water = session.water_config();
-        let receivers = session.receiver_charts()?;
+        let receivers = if session.sheet_only() {
+            &[][..]
+        } else {
+            session.receiver_charts()?
+        };
         let mut layers = BTreeMap::new();
         for (layer, enabled) in [
-            (Layer::Liquid, domain.mode != SolverMode::Gas),
+            (
+                Layer::Liquid,
+                domain.mode != SolverMode::Gas && !session.sheet_only(),
+            ),
             (
                 Layer::Spray,
                 domain.mode != SolverMode::Gas
+                    && !session.sheet_only()
                     && domain.liquid.whitewater.enabled
                     && !output.no_mesh,
             ),
@@ -311,6 +323,8 @@ impl Sequence {
             ),
         )
         .map_err(|e| invalid(e.to_string()))?;
+        let optics = (domain.mode != SolverMode::Gas)
+            .then(|| crate::LiquidRecipe::from_domain(domain).optics);
         let seq = Self {
             version: VERSION,
             recipe: recipe.finalize().to_hex().to_string(),
@@ -324,19 +338,44 @@ impl Sequence {
             thin_film: film.cloned(),
             shallow_water: water.cloned(),
             binding: None,
-            look: (domain.mode != SolverMode::Gas).then(|| {
-                if domain.liquid.preset == crate::LiquidPreset::Ooze && water.is_some() {
-                    "swamp_plunge".into()
-                } else {
-                    crate::materials::liquid_material_preset(domain.liquid.preset).name
-                }
-            }),
+            look: optics.as_ref().map(|o| o.name.clone()),
+            optics,
             auto_material: Some(true),
             receivers: receivers.to_vec(),
             layers,
         };
         seq.steps()?;
         Ok(seq)
+    }
+
+    /// Strided sequences hold the last authored sample between keys.
+    pub fn sample_time(&self, frame: u32) -> f32 {
+        let offset = frame.saturating_sub(self.frame_start);
+        (offset - offset % self.output.stride) as f32 / self.fps.max(1e-5)
+    }
+
+    pub fn attributes(&self, layer: Layer) -> Vec<&'static str> {
+        let mut attrs = layer.attributes().to_vec();
+        if !matches!(layer, Layer::Vdb | Layer::Spray) {
+            attrs.extend(["flow_a", "flow_b", "flow_mix", "ripple"]);
+            if !attrs.contains(&"foam") {
+                attrs.push("foam");
+            }
+        }
+        if (layer == Layer::ThinFilm
+            && self
+                .thin_film
+                .as_ref()
+                .is_some_and(|c| c.capillary.is_some()))
+            || (layer == Layer::ShallowWater
+                && self
+                    .shallow_water
+                    .as_ref()
+                    .is_some_and(|c| c.capillary.is_some()))
+        {
+            attrs.extend(["capillary", "bed"]);
+        }
+        attrs
     }
 
     pub fn steps(&self) -> FluidResult<u32> {
@@ -425,10 +464,8 @@ impl Sequence {
             Layer::ThinFilm | Layer::ShallowWater | Layer::Wetting => {
                 let cells = if layer == Layer::Wetting {
                     session.wetting_state()?
-                } else if layer == Layer::ThinFilm {
-                    session.thin_film_state()?
                 } else {
-                    session.shallow_water_state()?
+                    session.render_fields(layer == Layer::ThinFilm)?
                 };
                 let surface = self.grid_surface(layer, frame, &cells)?;
                 let bytes = if dir.is_some() {
@@ -514,7 +551,28 @@ impl Sequence {
             ),
             _ => return Err(invalid("not a grid layer")),
         };
-        Ok([u32::from_le_bytes(magic), frame, x, y])
+        // A capillary sample has two sets of four float planes: mobile
+        // state, then wave displacement/rate, foam and the physical bed.
+        let second = match layer {
+            Layer::ThinFilm => self.thin_film.as_ref().unwrap().capillary.is_some(),
+            Layer::ShallowWater => self.shallow_water.as_ref().unwrap().capillary.is_some(),
+            _ => false,
+        };
+        let tag = if second {
+            if layer == Layer::ThinFilm {
+                *b"TC01"
+            } else {
+                *b"SC01"
+            }
+        } else {
+            magic
+        };
+        Ok([
+            u32::from_le_bytes(tag),
+            frame,
+            x,
+            if second { 2 * y } else { y },
+        ])
     }
 
     fn grid_surface(&self, layer: Layer, frame: u32, cells: &[[f32; 4]]) -> FluidResult<Surface> {
@@ -542,6 +600,9 @@ impl Sequence {
             return Err(invalid("unknown or empty fluid sequence"));
         }
         self.steps()?;
+        if let Some(look) = &self.optics {
+            look.validate()?;
+        }
         if self.layers.contains_key(&Layer::Wetting)
             && (wetting::validate(&self.receivers)? == 0
                 || !self.fps.is_finite()
@@ -705,7 +766,7 @@ impl Sequence {
             let bytes: usize = samples.iter().map(|s| s.bytes).sum();
             layers[layer.name()] = json!({
                 "frames": samples.len(), "bytes": bytes, "first": samples.first().map(|s| layer.file(s.frame)),
-                "attributes": layer.attributes(),
+                "attributes": self.attributes(layer),
                 "nonempty": samples.iter().filter(|s| s.vertices > 0 || layer == Layer::Vdb).count(),
             });
             if layer == Layer::Wetting {

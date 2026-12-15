@@ -1,4 +1,65 @@
-# GPU liquid: a gated release
+# GPU liquids
+
+## Start with a recipe or raw values
+
+`ba fluid presets` and `ba.fluid.presets()` return the physical configuration, surface settings and optics for each recipe. Available: `water`, `blood` (`arterial_blood`), `thick_blood`, `slime`, `goo` (`ooze`), `honey`, `oil`, `milk`, `custom`. Staging a scene and choosing a liquid are independent.
+
+```sh
+ba fluid solve --scene blood_spray --preset blood --frames 48 \
+  --recipe '{"viscosity":0.012,"surface_tension":0.045,"optics":{"roughness":0.031}}' \
+  --out-dir ./jet
+```
+
+In Rust, deserialize `LiquidRecipe` from these same fields or call `LiquidRecipe::from_preset`, edit `physics`, `meshing` and `optics`, then `apply(&mut domain)` before `init_domain`. Only explicitly supplied leaves replace inherited values, even for `adhesion`, `whitewater` and `meshing`. With no scenario or preset, raw inputs start from `custom`. No kernel selects behavior by preset name.
+
+A render-only change can reuse the cached simulation:
+
+```js
+return ba.fluid.load_sequence_frame({
+  sequence_dir: "jet", layer: "liquid", frame: 8, object: "Study",
+  optics: {roughness: 0.024, micro_ripple_scale: 0.006, specular: 0.54}
+})
+```
+
+`optics.absorption` is an RGB coefficient in m⁻¹. Alternatively use Cycles' `volume_absorption_density` and `volume_absorption_color` pair (`σₐ = density × (1 − color)`). Velocity and local bending modulate two noise octaves, advected in staggered phases. `foam_strength` controls a separate crest sheen. `materials` still takes an existing material per layer; `auto_material:false` skips automatic assignment.
+
+## Choosing the spatial budget
+
+- Use the pressure pitch for motion. The default `surface_scale:2` samples at half that spacing, with three curvature/bilateral passes and two weighted Taubin pairs. A tight memory or storage-binding budget can lower the effective scale to 1. Read `surface_scale` and `surface_mm` in the receipt.
+- Narrow-Band FLIP activates at a budget of one million markers (default: four million). Override with `narrow_band:true|false`. A four-cell collar at free surfaces and solids retains APIC markers. Deeper cells take over their volume and momentum; cells within three of air or a wall seed new markers. `surface_particles_per_cell` defaults to 12. `max_particles` is capacity, not a target population.
+- Check `liquid.narrow_band` for culls, reseeds, refinement and unmet demand. A full pool leaves volume with the donor. `live_buffer_bytes` counts allocated liquid and mesher buffers, including staging; `reserved_bytes` allows for maximum readback. Neither is total process VRAM.
+- Run `cargo test --locked --release -p ba-fluid-gpu --test v4 -- --include-ignored --test-threads=1 --nocapture` to include the 120-frame splash and full 4M/10M pressure tests. The curvature check samples geometry on the same metric lattice across takes.
+
+## Coating a plate
+
+This dedicated 2D solve allocates no FLIP pool. Key a visible box with the same dimensions and translations for the render. Its lower face must touch the film. The solver moves the conserved depth over the actual bed; a separate gravity-capillary field displaces the mesh and normals. The secondary field cannot add liquid.
+
+```js
+return ba.fluid.solve({
+  preset: "blood", frames: 96, fps: 112, sequence_dir: "plate", layers: ["shallow_water"],
+  colliders: [{
+    id: "shoe", shape: {Box: {center:[0,0,.012], half_extents:[.003,.072,.012]}},
+    keyframes: [
+      {frame:1, translation:[-.14,0,.0008]}, {frame:80, translation:[.10,0,.0008]},
+      {frame:96, translation:[.11,0,.024]}
+    ]
+  }],
+  shallow_water: {
+    resolution:[512,512], origin_xy:[-.256,-.256], size_xy:[.512,.512],
+    surface_z:.0032, base_depth_m:.0032, drag_rate:15, substeps_per_frame:12,
+    capillary: {
+      pool:{center:[-.018,.006], radii:[.122,.088]}, driver:"shoe",
+      grout:{spacing:[.121,.092], offset:[.055,.006], width_m:.007, depth_m:.0021},
+      yield_pa:3.5, depth_m:.0015, damping_s:5.8, wake_gain:2.94,
+      drops:[{frame:24,center:[.022,.02],radius_m:.0038,impulse_m_s:-.14,volume_ml:.06}]
+    }
+  }
+})
+```
+
+`capillary` also works on `thin_film`. Use XY metres for water, local UV metres for film. `bed` optionally supplies one signed height per cell, X-fastest; `grout` subtracts smooth channels. `driver` names a box whose local Z follows the chart normal. `drops` take increasing one-based steps including preroll; omit `volume_ml` for a pure impulse. Up to 1024² cells per sheet. New `SC01`/`TC01` samples keep the wave state and bed alongside mobile values; `SW01`/`TF01` still decode.
+
+## A gated release
 
 Use one set of **world-space** dimensions and source-frame keys for the visible set and the solver. Add the surrounding wall, lintel, sill and props to the solve. A rendered mesh alone has no collision effect.
 

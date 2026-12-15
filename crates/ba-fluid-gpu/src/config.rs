@@ -47,10 +47,15 @@ pub enum SolverMode {
 pub enum LiquidPreset {
     Water,
     #[default]
+    #[serde(rename = "blood", alias = "arterial_blood")]
     ArterialBlood,
     ThickBlood,
+    Slime,
+    #[serde(rename = "goo", alias = "ooze")]
     Ooze,
     Honey,
+    Oil,
+    Milk,
     Custom,
 }
 
@@ -130,7 +135,7 @@ impl BoundaryMask {
 
 /// Real wall/surface adhesion & contact-angle friction parameters (solving Mantaflow's wall detachment).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AdhesionConfig {
     /// Enable wall/obstacle adhesion & wetting.
     pub enabled: bool,
@@ -266,8 +271,7 @@ impl AdhesionConfig {
 }
 
 /// Liquid rheology, surface tension, and APIC/FLIP solver settings.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct LiquidConfig {
     pub preset: LiquidPreset,
     /// Rest fluid density in kg/m^3 (water ~1000, blood ~1060, honey ~1420).
@@ -292,6 +296,11 @@ pub struct LiquidConfig {
     pub viscosity_iters: u32,
     /// Maximum particles allowed in the GPU particle buffer.
     pub max_particles: u32,
+    /// Auto selects the grid-interior solver for million-slot liquid
+    /// budgets. Set explicitly for smaller experiments or fixed-count FLIP.
+    pub narrow_band: Option<bool>,
+    /// Target marker density in the particle collar (per pressure cell).
+    pub surface_particles_per_cell: u32,
     /// Enable Morton / Z-order spatial sorting of particles for L1/L2 cache locality.
     pub enable_morton_sort: bool,
     /// Wall/obstacle adhesion & wetting model.
@@ -300,6 +309,9 @@ pub struct LiquidConfig {
     pub whitewater: WhitewaterConfig,
 }
 
+/// Default capacity, independent of the number emitted or actually resident.
+pub const DEFAULT_PARTICLES: u32 = 4_000_000;
+
 impl Default for LiquidConfig {
     fn default() -> Self {
         Self::from_preset(LiquidPreset::ArterialBlood)
@@ -307,6 +319,10 @@ impl Default for LiquidConfig {
 }
 
 impl LiquidConfig {
+    pub fn uses_narrow_band(&self) -> bool {
+        self.narrow_band.unwrap_or(self.max_particles >= 1_000_000)
+    }
+
     pub fn from_preset(preset: LiquidPreset) -> Self {
         match preset {
             LiquidPreset::Water => Self {
@@ -321,7 +337,9 @@ impl LiquidConfig {
                 pressure_iters: 24,
                 sor_omega: 1.72,
                 viscosity_iters: 2,
-                max_particles: 500_000,
+                max_particles: DEFAULT_PARTICLES,
+                narrow_band: None,
+                surface_particles_per_cell: 12,
                 enable_morton_sort: true,
                 adhesion: AdhesionConfig::water(),
                 whitewater: WhitewaterConfig::default(),
@@ -339,7 +357,9 @@ impl LiquidConfig {
                 pressure_iters: 24,
                 sor_omega: 1.72,
                 viscosity_iters: 1,
-                max_particles: 500_000,
+                max_particles: DEFAULT_PARTICLES,
+                narrow_band: None,
+                surface_particles_per_cell: 12,
                 enable_morton_sort: true,
                 adhesion: AdhesionConfig::arterial_blood(),
                 whitewater: WhitewaterConfig::blood_splatter(),
@@ -356,7 +376,9 @@ impl LiquidConfig {
                 pressure_iters: 24,
                 sor_omega: 1.7,
                 viscosity_iters: 8,
-                max_particles: 500_000,
+                max_particles: DEFAULT_PARTICLES,
+                narrow_band: None,
+                surface_particles_per_cell: 12,
                 enable_morton_sort: true,
                 adhesion: AdhesionConfig::thick_blood(),
                 whitewater: WhitewaterConfig::blood_splatter(),
@@ -373,7 +395,9 @@ impl LiquidConfig {
                 pressure_iters: 20,
                 sor_omega: 1.65,
                 viscosity_iters: 12,
-                max_particles: 500_000,
+                max_particles: DEFAULT_PARTICLES,
+                narrow_band: None,
+                surface_particles_per_cell: 12,
                 enable_morton_sort: true,
                 adhesion: AdhesionConfig::ooze(),
                 whitewater: WhitewaterConfig {
@@ -393,7 +417,9 @@ impl LiquidConfig {
                 pressure_iters: 20,
                 sor_omega: 1.65,
                 viscosity_iters: 14,
-                max_particles: 500_000,
+                max_particles: DEFAULT_PARTICLES,
+                narrow_band: None,
+                surface_particles_per_cell: 12,
                 enable_morton_sort: true,
                 adhesion: AdhesionConfig::honey(),
                 whitewater: WhitewaterConfig {
@@ -401,7 +427,67 @@ impl LiquidConfig {
                     ..WhitewaterConfig::default()
                 },
             },
-            LiquidPreset::Custom => Self::from_preset(LiquidPreset::Water),
+            LiquidPreset::Slime => Self {
+                preset,
+                rest_density: 1080.,
+                viscosity: 0.68,
+                shear_thinning_index: 0.51,
+                yield_stress: 4.8,
+                surface_tension: 0.052,
+                flip_ratio: 0.09,
+                viscosity_iters: 9,
+                adhesion: AdhesionConfig {
+                    strength: 20.,
+                    contact_angle_deg: 36.,
+                    ..AdhesionConfig::ooze()
+                },
+                ..Self::from_preset(LiquidPreset::Ooze)
+            },
+            LiquidPreset::Oil => Self {
+                preset,
+                rest_density: 895.,
+                viscosity: 0.077,
+                shear_thinning_index: 1.,
+                yield_stress: 0.,
+                surface_tension: 0.031,
+                flip_ratio: 0.21,
+                viscosity_iters: 5,
+                adhesion: AdhesionConfig {
+                    strength: 7.,
+                    contact_angle_deg: 18.,
+                    ..AdhesionConfig::water()
+                },
+                whitewater: WhitewaterConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Self::from_preset(LiquidPreset::Water)
+            },
+            LiquidPreset::Milk => Self {
+                preset,
+                rest_density: 1030.,
+                viscosity: 0.002,
+                shear_thinning_index: 0.99,
+                yield_stress: 0.,
+                surface_tension: 0.048,
+                flip_ratio: 0.28,
+                viscosity_iters: 2,
+                adhesion: AdhesionConfig {
+                    strength: 5.,
+                    contact_angle_deg: 42.,
+                    ..AdhesionConfig::water()
+                },
+                whitewater: WhitewaterConfig {
+                    velocity_threshold: 1.4,
+                    crest_threshold: 0.19,
+                    ..Default::default()
+                },
+                ..Self::from_preset(LiquidPreset::Water)
+            },
+            LiquidPreset::Custom => Self {
+                preset,
+                ..Self::from_preset(LiquidPreset::Water)
+            },
         }
     }
 
@@ -429,6 +515,11 @@ impl LiquidConfig {
                 "liquid.viscosity_iters must be <= 128".into(),
             ));
         }
+        if !(1..=32).contains(&self.surface_particles_per_cell) {
+            return Err(FluidError::InvalidConfig(
+                "surface_particles_per_cell must be in 1..=32".into(),
+            ));
+        }
         if self.max_particles == 0 || self.max_particles > 20_000_000 {
             return Err(FluidError::InvalidConfig(
                 "liquid.max_particles must be in 1..=20_000_000".into(),
@@ -450,6 +541,9 @@ pub struct WhitewaterConfig {
     pub crest_threshold: f32,
     pub air_drag: f32,
     pub lifetime_s: f32,
+    /// Radius in metres. Independent of the particle support radius.
+    pub radius_min_m: f32,
+    pub radius_max_m: f32,
 }
 
 impl Default for WhitewaterConfig {
@@ -461,6 +555,8 @@ impl Default for WhitewaterConfig {
             crest_threshold: 0.35,
             air_drag: 0.45,
             lifetime_s: 1.5,
+            radius_min_m: 0.00009,
+            radius_max_m: 0.0011,
         }
     }
 }
@@ -470,14 +566,23 @@ impl WhitewaterConfig {
         Self {
             enabled: true,
             max_particles: 80_000,
-            velocity_threshold: 3.0,
-            crest_threshold: 0.4,
+            velocity_threshold: 1.55,
+            crest_threshold: 0.145,
             air_drag: 0.25,
             lifetime_s: 2.0,
+            radius_min_m: 0.00012,
+            radius_max_m: 0.00125,
         }
     }
 
     pub fn validate(&self) -> FluidResult<()> {
+        check_finite_range("whitewater.radius_min_m", self.radius_min_m, 0.000001, 0.1)?;
+        check_finite_range(
+            "whitewater.radius_max_m",
+            self.radius_max_m,
+            self.radius_min_m,
+            0.1,
+        )?;
         if self.max_particles > 10_000_000 {
             return Err(FluidError::InvalidConfig(
                 "whitewater.max_particles must be <= 10_000_000".into(),
@@ -681,15 +786,15 @@ pub struct MeshingConfig {
     pub enabled: bool,
     /// Enable Yu & Turk anisotropic PCA kernel for razor-thin liquid sheets (zero blobby metaballs).
     pub anisotropic: bool,
-    /// Maximum eigenvalue aspect ratio `kr` for anisotropic kernels (default 4.0).
+    /// Maximum eigenvalue aspect ratio `kr` for anisotropic kernels (default 3.0).
     pub anisotropic_kr: f32,
-    /// Particle splat radius in voxels (default 1.5).
+    /// Particle splat radius in voxels (default 1.65).
     pub particle_radius_voxels: f32,
     /// Nominal isodensity (0.48); bounded volume matching follows filtering.
     pub iso_level: f32,
-    /// Narrow-band SDF smoothing passes on GPU (default 1).
+    /// Narrow-band SDF smoothing passes on GPU (default 3).
     pub sdf_smoothing_iters: u32,
-    /// Post-extraction Taubin volume-preserving mesh smoothing iterations (default 1).
+    /// Post-extraction Taubin volume-preserving mesh smoothing iterations (default 2).
     pub taubin_iters: u32,
     /// Maximum output vertices allocated on GPU (prevents OOM / device loss).
     pub max_vertices: u32,
@@ -702,16 +807,16 @@ pub struct MeshingConfig {
 impl Default for MeshingConfig {
     fn default() -> Self {
         Self {
-            surface_scale: 1,
+            surface_scale: 2,
             enabled: true,
             anisotropic: true,
-            anisotropic_kr: 4.0,
-            particle_radius_voxels: 1.5,
+            anisotropic_kr: 3.0,
+            particle_radius_voxels: 1.65,
             iso_level: 0.48,
-            sdf_smoothing_iters: 1,
-            taubin_iters: 1,
-            max_vertices: 2_000_000,
-            max_triangles: 2_000_000,
+            sdf_smoothing_iters: 3,
+            taubin_iters: 2,
+            max_vertices: 3_000_000,
+            max_triangles: 6_000_000,
             smooth_normals: true,
         }
     }
@@ -760,7 +865,7 @@ impl MeshingConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemoryBudgetConfig {
-    /// Hard VRAM budget in bytes (default 2 GiB).
+    /// Hard VRAM budget in bytes (default 4 GiB).
     pub max_vram_bytes: u64,
     /// Optional explicit cap on sparse active 8^3 bricks (0 = auto-derived from grid size & VRAM budget).
     pub max_sparse_bricks: u32,
@@ -769,7 +874,7 @@ pub struct MemoryBudgetConfig {
 impl Default for MemoryBudgetConfig {
     fn default() -> Self {
         Self {
-            max_vram_bytes: 2 * 1024 * 1024 * 1024,
+            max_vram_bytes: 4 * 1024 * 1024 * 1024,
             max_sparse_bricks: 0,
         }
     }
@@ -826,6 +931,9 @@ pub struct DomainConfig {
     pub boundaries: BoundaryMask,
     /// Liquid solver parameters.
     pub liquid: LiquidConfig,
+    /// Fully resolved render settings. A raw solver need never create a shader.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optics: Option<crate::materials::BeerLambertLiquidShader>,
     /// Gas/smoke/fire solver parameters.
     pub gas: GasConfig,
     /// Surface extraction / Marching Cubes parameters.
@@ -855,6 +963,7 @@ impl Default for DomainConfig {
             seed: 0xBA5E_F100_D00D,
             boundaries: BoundaryMask::all_closed(),
             liquid: LiquidConfig::default(),
+            optics: None,
             gas: GasConfig::default(),
             meshing: MeshingConfig::default(),
             memory_budget: MemoryBudgetConfig::default(),
@@ -938,6 +1047,42 @@ impl DomainConfig {
     /// pool, indexed MC outputs and their staging buffers. The device
     /// checks individual allocation and binding limits at initialization.
     pub fn estimate_vram_bytes(&self) -> u64 {
+        self.bytes_at(self.effective_surface_scale(u64::MAX))
+    }
+
+    /// Lower only the surface lattice when its planned sparse pages would
+    /// exceed either the scene budget or one adapter binding. Never shrink
+    /// the MAC domain or silently publish a truncated surface.
+    pub fn effective_surface_scale(&self, binding_limit: u64) -> u32 {
+        let scale = self.meshing.surface_scale;
+        if scale != 2 || !self.meshing.enabled || self.mode == SolverMode::Gas {
+            return scale;
+        }
+        let fine = self.bytes_at(2);
+        let coarse = self.bytes_at(1);
+        let largest = (self.surface_pages() + 1) * 512 * 16 + self.page_header_bytes();
+        if (fine > self.memory_budget.max_vram_bytes && coarse < fine)
+            || (largest > binding_limit
+                && self.total_cells().unwrap_or(u64::MAX).saturating_mul(16) <= binding_limit)
+        {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn page_header_bytes(&self) -> u64 {
+        let tiles = self
+            .resolution
+            .into_iter()
+            .map(|n| u64::from(n.div_ceil(4)))
+            .fold(1u64, u64::saturating_mul);
+        tiles
+            .saturating_add(self.surface_pages() + 1)
+            .saturating_mul(4)
+    }
+
+    fn bytes_at(&self, scale: u32) -> u64 {
         let cells = self.total_cells().unwrap_or(u64::MAX);
         let grid_bytes_per_cell: u64 = match self.mode {
             SolverMode::Liquid => LIQUID_GRID_BYTES_PER_CELL,
@@ -954,7 +1099,19 @@ impl DomainConfig {
             grid_bytes = grid_bytes.saturating_add(faces.saturating_sub(cells).saturating_mul(80));
         }
         let particle_bytes = if matches!(self.mode, SolverMode::Liquid | SolverMode::Coupled) {
-            let p = (self.liquid.max_particles as u64).saturating_mul(80 * 2 + 16); // ping-pong + sort keys
+            let cap = u64::from(self.liquid.max_particles);
+            let p = if self.liquid.uses_narrow_band() {
+                // In-place compact/reseed: two indices per particle replace the
+                // entire second particle array and power-of-two Morton padding.
+                (cap * 88)
+                    .saturating_add(cells.saturating_mul(16))
+                    .saturating_add(cells.max(cap).div_ceil(128).saturating_mul(16))
+                    .saturating_add(64)
+            } else if self.liquid.enable_morton_sort {
+                cap * 160 + cap.max(1).next_power_of_two() * 8
+            } else {
+                cap * 80
+            };
             let ww = if self.liquid.whitewater.enabled {
                 (self.liquid.whitewater.max_particles as u64).saturating_mul(48)
             } else {
@@ -969,14 +1126,21 @@ impl DomainConfig {
         {
             let v = u64::from(self.meshing.max_vertices) * 32;
             let t = u64::from(self.meshing.max_triangles) * 12;
-            let samples = if self.meshing.surface_scale == 2 {
+            let samples = if scale == 2 {
                 (self.surface_pages() + 1) * 512
             } else {
                 cells
             };
             // 16 B fixed weights/edge slots, 2x4 B scalar ping-pong,
             // 16 B weighted velocity and 8 B active cells.
-            samples.saturating_mul(48).saturating_add(2 * (v + t))
+            samples
+                .saturating_mul(48)
+                .saturating_add(2 * (v + t))
+                .saturating_add(if scale == 2 {
+                    self.page_header_bytes()
+                } else {
+                    0
+                })
         } else {
             0
         };
@@ -1068,6 +1232,9 @@ impl DomainConfig {
             ));
         }
         self.liquid.validate()?;
+        if let Some(look) = &self.optics {
+            look.validate()?;
+        }
         self.gas.validate()?;
         self.meshing.validate()?;
 

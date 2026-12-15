@@ -41,6 +41,10 @@ pub const MAX_COLLIDERS: usize = 64;
 /// Per-frame telemetry for the liquid solver.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LiquidTelemetry {
+    #[serde(default)]
+    pub band: Option<crate::liquid_solver::BandStats>,
+    #[serde(default)]
+    pub resident_bytes: u64,
     pub substeps: u32,
     #[serde(default)]
     pub requested_substeps: u32,
@@ -115,6 +119,7 @@ pub struct FluidSession {
     cancelled: Arc<AtomicBool>,
     ctx: Option<Arc<GpuContext>>,
     liquid: Option<GpuLiquidSolver>,
+    band_summary: Option<BandSummary>,
     gas: Option<GpuGasSolver>,
     mesher: Option<GpuMesher>,
     thin_film_cfg: Option<ThinFilmConfig>,
@@ -146,6 +151,7 @@ impl FluidSession {
             cancelled: Arc::new(AtomicBool::new(false)),
             ctx: None,
             liquid: None,
+            band_summary: None,
             gas: None,
             mesher: None,
             thin_film_cfg: None,
@@ -158,13 +164,15 @@ impl FluidSession {
 
     /// Validate and store the simulation domain without touching the GPU.
     /// Re-initializing a domain drops any previously allocated GPU solver buffers.
-    pub fn init_domain(&mut self, config: DomainConfig) -> FluidResult<()> {
+    pub fn init_domain(&mut self, mut config: DomainConfig) -> FluidResult<()> {
         config.validate()?;
+        config.meshing.surface_scale = config.effective_surface_scale(u64::MAX);
         self.domain = Some(config);
         self.frame = 0;
         self.time_s = 0.0;
         self.cancelled.store(false, Ordering::SeqCst);
         self.liquid = None;
+        self.band_summary = None;
         if !self.explicit_receivers {
             self.charts.take();
         }
@@ -251,6 +259,20 @@ impl FluidSession {
     }
 
     /// Row-major film cells: physical thickness, two tangential fluxes, persistent wet mask.
+    pub(crate) fn render_fields(&self, film: bool) -> FluidResult<Vec<[f32; 4]>> {
+        if film {
+            self.thin_film
+                .as_ref()
+                .ok_or_else(|| FluidError::InvalidState("film not stepped".into()))?
+                .render_state()
+        } else {
+            self.shallow_water
+                .as_ref()
+                .ok_or_else(|| FluidError::InvalidState("water not stepped".into()))?
+                .render_state()
+        }
+    }
+
     pub fn thin_film_state(&self) -> FluidResult<Vec<[f32; 4]>> {
         self.thin_film
             .as_ref()
@@ -488,11 +510,28 @@ impl FluidSession {
         Ok(ctx)
     }
 
+    /// A pure wave/film take has no FLIP sources. Keep the 3D marker
+    /// pool, pressure grid, surface pages and collision sweeps completely lazy.
+    pub(crate) fn sheet_only(&self) -> bool {
+        self.liquid_emitters.is_empty()
+            && self.liquid.is_none()
+            && (self
+                .thin_film_cfg
+                .as_ref()
+                .is_some_and(|cfg| cfg.capillary.is_some())
+                || self
+                    .shallow_water_cfg
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.capillary.is_some()))
+    }
+
     fn ensure_solvers(&mut self) -> FluidResult<()> {
         let domain = self.require_domain()?.clone();
         let ctx = self.ensure_gpu()?;
 
-        if matches!(domain.mode, SolverMode::Liquid | SolverMode::Coupled) && self.liquid.is_none()
+        if matches!(domain.mode, SolverMode::Liquid | SolverMode::Coupled)
+            && self.liquid.is_none()
+            && !self.sheet_only()
         {
             let solver = GpuLiquidSolver::with_receivers(
                 Arc::clone(&ctx),
@@ -543,7 +582,7 @@ impl FluidSession {
         let mut liquid_tel = None;
         let mut gas_tel = None;
 
-        if matches!(domain.mode, SolverMode::Liquid | SolverMode::Coupled) {
+        if self.liquid.is_some() {
             if self.is_cancelled() {
                 return Err(FluidError::Cancelled);
             }
@@ -597,6 +636,8 @@ impl FluidSession {
             // particle set (and desyncing a Coupled liquid/gas frame).
             let stats = solver.step_frame(frame_idx, time_s, &self.colliders)?;
             liquid_tel = Some(LiquidTelemetry {
+                band: stats.band,
+                resident_bytes: stats.resident_bytes,
                 substeps: stats.substeps,
                 requested_substeps: stats.requested_substeps,
                 primary_speed_clamps: stats.primary_speed_clamps,
@@ -629,8 +670,10 @@ impl FluidSession {
         }
 
         let mut thin_film_tel = None;
-        if let Some(cfg) = self.thin_film_cfg.clone() {
-            if self.thin_film.is_none() {
+        if self.thin_film_cfg.is_some() {
+            if self.thin_film.is_none()
+                && let Some(cfg) = self.thin_film_cfg.clone()
+            {
                 let ctx = self.ensure_gpu()?;
                 self.thin_film = Some(ThinFilmSolver::new(ctx, cfg)?);
             }
@@ -639,17 +682,27 @@ impl FluidSession {
                 .as_ref()
                 .map(|l| (l.particle_buffer(), l.particle_count()));
             if let Some(film) = self.thin_film.as_mut() {
-                thin_film_tel = Some(film.step_frame(domain.frame_dt(), part_view)?);
+                thin_film_tel = Some(film.step_with_colliders(
+                    domain.frame_dt(),
+                    part_view,
+                    &self.colliders,
+                )?);
             }
         }
 
         let mut shallow_water_tel = None;
-        if let Some(cfg) = self.shallow_water_cfg.clone() {
-            if self.shallow_water.is_none() {
+        if self.shallow_water_cfg.is_some() {
+            if self.shallow_water.is_none()
+                && let Some(cfg) = self.shallow_water_cfg.clone()
+            {
                 let ctx = self.ensure_gpu()?;
                 let mut sw = ShallowWaterSolver::new(ctx, cfg)?;
                 // Seed initial wave impulse on frame 0 from the first liquid emitter center
-                if let Some(first) = self.liquid_emitters.first()
+                if self
+                    .shallow_water_cfg
+                    .as_ref()
+                    .is_some_and(|c| c.capillary.is_none())
+                    && let Some(first) = self.liquid_emitters.first()
                     && let Some((c, r)) = emitter_bounds(&first.shape)
                 {
                     sw.apply_impact(c[0], c[1], r.max(0.25), 0.14, [0.0, 0.0], 1.6);
@@ -657,11 +710,23 @@ impl FluidSession {
                 self.shallow_water = Some(sw);
             }
             if let Some(sw) = self.shallow_water.as_mut() {
-                shallow_water_tel = Some(sw.step_frame(domain.frame_dt())?);
+                shallow_water_tel =
+                    Some(sw.step_with_colliders(domain.frame_dt(), &self.colliders)?);
             }
         }
 
         self.frame = self.frame.saturating_add(1);
+        if let Some(b) = liquid_tel.as_ref().and_then(|t| t.band) {
+            let total = self.band_summary.get_or_insert_default();
+            total.retired += u64::from(b.retired);
+            total.refined += u64::from(b.refined);
+            total.reseeded += u64::from(b.reseeded);
+            total.deferred_seeds += u64::from(b.deferred_seeds);
+            total.deferred_splits += u64::from(b.deferred_splits);
+            total.peak_grid_volume_m3 = total.peak_grid_volume_m3.max(b.grid_volume_m3);
+            total.grid_volume_m3 = b.grid_volume_m3;
+            total.particle_volume_m3 = b.particle_volume_m3;
+        }
         self.time_s += domain.frame_dt();
         let telemetry = FrameTelemetry {
             frame: self.frame,
@@ -697,6 +762,37 @@ impl FluidSession {
         }
     }
 
+    /// Aggregate only executed frames; culling and seed demand are counts,
+    /// not bytes or a proxy for the number of live surface particles.
+    pub fn band_summary(&self) -> Option<&BandSummary> {
+        self.band_summary.as_ref()
+    }
+
+    /// Actual live wgpu buffer lengths, including the staging high-water
+    /// mark. Does not include graphics driver or pipeline cache overhead.
+    pub fn liquid_live_bytes(&self) -> u64 {
+        self.liquid
+            .as_ref()
+            .map_or(0, |s| s.last_stats().resident_bytes)
+            + self.mesher.as_ref().map_or(0, |m| m.live_buffer_bytes())
+    }
+
+    /// Estimated peak of solver-resident buffers plus mesher and readback capacity.
+    pub fn liquid_buffer_bytes(&self) -> u64 {
+        self.liquid
+            .as_ref()
+            .map_or(0, |s| s.last_stats().resident_bytes)
+            + self.mesher.as_ref().map_or(0, |m| m.reserved_bytes())
+    }
+    /// Actual linear sampling scale, after budget and device checks.
+    pub fn surface_scale(&self) -> u32 {
+        self.mesher
+            .as_ref()
+            .map(|m| m.config().meshing.surface_scale)
+            .or_else(|| self.domain.as_ref().map(|d| d.meshing.surface_scale))
+            .unwrap_or(1)
+    }
+
     /// Extract a smooth liquid surface mesh via GPU anisotropic SDF + Marching Cubes.
     pub fn extract_mesh(&mut self) -> FluidResult<FluidMesh> {
         if self.is_cancelled() {
@@ -715,7 +811,7 @@ impl FluidSession {
             return Ok(FluidMesh::default());
         };
         let count = liquid.particle_count();
-        if count == 0 {
+        if count == 0 && liquid.grid_interior().is_none() {
             return Ok(FluidMesh::default());
         }
         if self.mesher.is_none() {
@@ -739,6 +835,7 @@ impl FluidSession {
             liquid.particle_buffer(),
             count,
             liquid.obstacle_sdf(),
+            liquid.grid_interior(),
             &shapes,
         )?;
         if let Some(box_) = mesher.config().dry_witness
@@ -1000,4 +1097,16 @@ mod tests {
         assert!(s.gas_emitters().is_empty());
         assert!(s.obstacles().is_empty());
     }
+}
+
+#[derive(Default, Debug, Clone, serde::Serialize)]
+pub struct BandSummary {
+    pub retired: u64,
+    pub refined: u64,
+    pub reseeded: u64,
+    pub deferred_seeds: u64,
+    pub deferred_splits: u64,
+    pub peak_grid_volume_m3: f64,
+    pub grid_volume_m3: f64,
+    pub particle_volume_m3: f64,
 }

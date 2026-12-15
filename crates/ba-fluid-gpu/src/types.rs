@@ -59,10 +59,11 @@ pub struct GpuSimParams {
     pub force_field: [f32; 4],
     /// `boundary_mask, substep_index, frame_index, max_particles`.
     pub bounds_flags: [u32; 4],
-    /// `time_s, sor_omega, adhesion_yield_stress, secondary_lifetime_s`.
+    /// `time_s, spray_radius_min_m, adhesion_yield_stress, secondary_lifetime_s`.
     pub extra: [f32; 4],
     /// Downstream dry witness; min.w enables checking this substep.
     pub witness_min: [f32; 4],
+    /// xyz: witness maximum; w: maximum spray radius in metres.
     pub witness_max: [f32; 4],
 }
 

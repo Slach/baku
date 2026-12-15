@@ -13,6 +13,7 @@
 //! - `@binding(5)` read-write `array<vec4<f32>>` (surface velocity)
 //! - `@binding(6)` read-write volume histogram and target
 //! - `@binding(7)` read current obstacle SDF
+//! - `@binding(8)` read grid-owned volume (one dummy cell for full FLIP)
 //! - entry points include band compaction, PCA, splat, filtering, iso fit and carving
 //!
 //! `shaders/marching_cubes.wgsl`
@@ -1200,6 +1201,7 @@ struct CachedSurfaceGroups {
     /// The particle buffer both groups were built against.
     particles: wgpu::Buffer,
     solids: wgpu::Buffer,
+    interior: wgpu::Buffer,
     /// `sdf_a` -> `sdf_b` direction (clear, splat, finalize, even smoothing).
     forward: wgpu::BindGroup,
     /// `sdf_b` -> `sdf_a` direction (odd smoothing iterations).
@@ -1251,6 +1253,9 @@ pub struct GpuMesher {
     mc_field_b: Option<wgpu::BindGroup>,
     band: [u32; 4],
     mark_band: wgpu::ComputePipeline,
+    mark_interior: wgpu::ComputePipeline,
+    splat_interior: wgpu::ComputePipeline,
+    reserved_bytes: u64,
     compact_band: wgpu::ComputePipeline,
     clear_pipeline: wgpu::ComputePipeline,
     accumulate_moments_pipeline: wgpu::ComputePipeline,
@@ -1276,10 +1281,12 @@ impl GpuMesher {
     /// read-back buffers would not fit `config.memory_budget.max_vram_bytes`, and
     /// [`FluidError::InvalidConfig`] when the grid cannot be covered even by a
     /// two-dimensional dispatch.
-    pub fn new(ctx: Arc<GpuContext>, config: DomainConfig) -> FluidResult<Self> {
+    pub fn new(ctx: Arc<GpuContext>, mut config: DomainConfig) -> FluidResult<Self> {
         config.validate()?;
 
-        let scale = config.meshing.surface_scale;
+        let scale =
+            config.effective_surface_scale(ctx.device.limits().max_storage_buffer_binding_size);
+        config.meshing.surface_scale = scale;
         let [nx, ny, nz] = config.resolution.map(|n| n * scale);
         if nx < 2 || ny < 2 || nz < 2 {
             return Err(FluidError::InvalidConfig(format!(
@@ -1362,6 +1369,8 @@ impl GpuMesher {
             + tri_table_bytes
             + COUNTERS_BYTES
             + DISPATCH_ARGS_BYTES
+            + 2 * size_of::<GpuSurfaceParams>() as u64
+            + SUMMARY_BYTES
             + readback_bytes;
 
         let budget_bytes = config.memory_budget.max_vram_bytes;
@@ -1494,6 +1503,7 @@ impl GpuMesher {
                 storage_entry(5, false),
                 storage_entry(6, false),
                 storage_entry(7, true),
+                storage_entry(8, true),
             ],
         });
         let mc_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1608,6 +1618,8 @@ impl GpuMesher {
         let field_pass =
             |entry| make_pipeline(entry, &surface_pipeline_layout, &surface_module, entry);
         let mark_band = field_pass("mark_surface_band");
+        let mark_interior = field_pass("mark_interior");
+        let splat_interior = field_pass("splat_interior");
         let compact_band = field_pass("compact_surface_band");
         let histogram_pipeline = field_pass("volume_histogram");
         let match_pipeline = field_pass("match_volume");
@@ -1682,6 +1694,9 @@ impl GpuMesher {
             mc_field_b: None,
             band,
             mark_band,
+            mark_interior,
+            splat_interior,
+            reserved_bytes: total_bytes,
             compact_band,
             clear_pipeline,
             accumulate_moments_pipeline,
@@ -1699,6 +1714,35 @@ impl GpuMesher {
             ring_steps,
             dispatch_pipeline,
         })
+    }
+    /// Allocator plan including the largest permitted staging readback.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+    /// Bytes of persistent wgpu buffers actually allocated, including
+    /// the current staging high-water mark, excluding driver overhead.
+    pub fn live_buffer_bytes(&self) -> u64 {
+        [
+            &self.no_solids,
+            &self.volume,
+            &self.sdf_fixed,
+            &self.sdf_a,
+            &self.sdf_b,
+            &self.surf_vel,
+            &self.tri_table,
+            &self.active_cells,
+            &self.out_vertices,
+            &self.out_indices,
+            &self.counters,
+            &self.params_buf,
+            &self.mc_params_buf,
+            &self.counters_staging,
+            &self.mc_dispatch_args,
+        ]
+        .into_iter()
+        .map(wgpu::Buffer::size)
+        .sum::<u64>()
+            + self.readback.as_ref().map_or(0, wgpu::Buffer::size)
     }
     /// The configuration this mesher was built for.
     #[must_use]
@@ -1728,7 +1772,13 @@ impl GpuMesher {
         particles_buf: &wgpu::Buffer,
         particle_count: u32,
     ) -> FluidResult<FluidMesh> {
-        self.extract_with_solids(particles_buf, particle_count, &self.no_solids.clone(), &[])
+        self.extract_with_solids(
+            particles_buf,
+            particle_count,
+            &self.no_solids.clone(),
+            None,
+            &[],
+        )
     }
 
     pub(crate) fn extract_with_solids(
@@ -1736,11 +1786,12 @@ impl GpuMesher {
         particles_buf: &wgpu::Buffer,
         particle_count: u32,
         solids: &wgpu::Buffer,
+        interior: Option<&wgpu::Buffer>,
         shapes: &[(&ColliderShape, ColliderPose)],
     ) -> FluidResult<FluidMesh> {
         let started = Instant::now();
 
-        if particle_count == 0 || !self.config.meshing.enabled {
+        if (particle_count == 0 && interior.is_none()) || !self.config.meshing.enabled {
             return Ok(FluidMesh::default());
         }
 
@@ -1769,7 +1820,11 @@ impl GpuMesher {
         let classify_groups =
             self.check_workgroups_2d(self.active_capacity, "cell classification")?;
 
-        self.ensure_bind_groups(particles_buf, solids);
+        let interior_groups = interior
+            .map(|buf| self.check_workgroups_2d(buf.size() / 16, "MAC interior"))
+            .transpose()?;
+        let interior = interior.cloned().unwrap_or_else(|| self.no_solids.clone());
+        self.ensure_bind_groups(particles_buf, solids, &interior);
         let Some(surface_groups) = self.surface_groups.as_ref() else {
             return Err(FluidError::InvalidState(
                 "surface bind groups were not created".into(),
@@ -1805,6 +1860,11 @@ impl GpuMesher {
                 timestamp_writes: None,
             });
 
+            if let Some((x, y)) = interior_groups {
+                pass.set_pipeline(&self.mark_interior);
+                pass.set_bind_group(0, &surface_groups.forward, &[]);
+                pass.dispatch_workgroups(x, y, 1);
+            }
             if self.band[2] > 0 {
                 pass.set_pipeline(&self.mark_band);
                 pass.set_bind_group(0, &surface_groups.forward, &[]);
@@ -1831,6 +1891,10 @@ impl GpuMesher {
             pass.set_bind_group(0, &surface_groups.forward, &[]);
             pass.dispatch_workgroups(splat_groups.0, splat_groups.1, 1);
 
+            if let Some((x, y)) = interior_groups {
+                pass.set_pipeline(&self.splat_interior);
+                pass.dispatch_workgroups(x, y, 1);
+            }
             pass.set_pipeline(&self.finalize_pipeline);
             pass.set_bind_group(0, &surface_groups.forward, &[]);
             pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
@@ -2082,14 +2146,20 @@ impl GpuMesher {
     /// handle); the Marching Cubes groups only reference the mesher's own
     /// `sdf_a` / `sdf_b` fields and are therefore built once, on first use.
     /// A steady-state frame therefore allocates no bind group at all.
-    fn ensure_bind_groups(&mut self, particles: &wgpu::Buffer, solids: &wgpu::Buffer) {
-        let reused = matches!(&self.surface_groups, Some(cached) if &cached.particles == particles && &cached.solids == solids);
+    fn ensure_bind_groups(
+        &mut self,
+        particles: &wgpu::Buffer,
+        solids: &wgpu::Buffer,
+        interior: &wgpu::Buffer,
+    ) {
+        let reused = matches!(&self.surface_groups, Some(cached) if &cached.particles == particles && &cached.solids == solids && &cached.interior==interior);
         if !reused {
             self.surface_groups = Some(CachedSurfaceGroups {
                 particles: particles.clone(),
                 solids: solids.clone(),
-                forward: self.build_surface_bind_group(particles, solids, false),
-                reverse: self.build_surface_bind_group(particles, solids, true),
+                interior: interior.clone(),
+                forward: self.build_surface_bind_group(particles, solids, interior, false),
+                reverse: self.build_surface_bind_group(particles, solids, interior, true),
             });
         }
         if self.mc_field_a.is_none() {
@@ -2105,6 +2175,7 @@ impl GpuMesher {
         &self,
         particles: &wgpu::Buffer,
         solids: &wgpu::Buffer,
+        interior: &wgpu::Buffer,
         reverse: bool,
     ) -> wgpu::BindGroup {
         let (read_field, write_field) = if reverse {
@@ -2130,6 +2201,7 @@ impl GpuMesher {
                     buffer_entry(5, &self.surf_vel),
                     buffer_entry(6, &self.volume),
                     buffer_entry(7, solids),
+                    buffer_entry(8, interior),
                 ],
             })
     }
@@ -2166,7 +2238,7 @@ impl GpuMesher {
                 let units = pod_read_unaligned::<u64>(rest);
                 (
                     pod_read_unaligned::<GpuCounters>(counters),
-                    units as f64 * f64::from(self.dx).powi(3) / 6144.0,
+                    units as f64 * f64::from(self.dx).powi(3) / 196608.0,
                 )
             },
         )

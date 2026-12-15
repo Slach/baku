@@ -183,3 +183,75 @@ fn sw_apply_impact(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_w
   st.z = st.z + st.x * (params.impact_mom.y * e + rad_v);
   state_a[id] = st;
 }
+// Optional resolved film mode. s.yz are shared +x/+y face discharges.
+// The pressure head h+b is well balanced over a non-flat floor; there is
+// no Rusanov diffusion of h across a pinned contact line or a dry sill.
+@group(0) @binding(3) var<storage,read> forcing:array<vec4<f32>>;
+@group(0) @binding(4) var<storage,read_write> predicted:array<vec2<f32>>;
+
+fn discharge(i:u32,j:u32,a:u32,d:f32)->f32{
+  let p=state_a[i];
+  let q=state_a[j];
+  if(max(p.x,q.x)<1e-9){return 0.;}
+  let dt=params.phys.y;
+  let g=params.phys.x;
+  let left=p.w+p.x;
+  let right=q.w+q.x;
+  let sill=max(p.w,q.w);
+  // Keep one face depth for inertia and acceleration. Repeatedly
+  // converting flux through a cell average and back through the deeper
+  // donor amplifies steep slopes and excites a grid-scale checkerboard.
+  let h=0.5*(max(left-sill,0.)+max(right-sill,0.));
+  if(h<1e-8){return 0.;}
+  let f=forcing[i];
+  let b=forcing[j];
+  // Dissipate the two-cell momentum mode without diffusing depth
+  // (which would creep across stationary, pinned contact lines).
+  let k=select(1u,params.dims.x,a==1u);
+  let u0=p[a+1u]/max(h,1e-6);
+  let courant=(abs(u0)+sqrt(g*h))*dt/d;
+  let visc=min(0.22,params.impact_pos.z*dt/(d*d)+0.17*courant);
+  var curvature=0.;
+  if(select(i%params.dims.x>0u,i>=k,a==1u)){curvature+=state_a[i-k][a+1u]-p[a+1u];}
+  if(select(j%params.dims.x+1u<params.dims.x,j+k<arrayLength(&state_a),a==1u)){
+    curvature+=q[a+1u]-p[a+1u];
+  }
+  let velocity=(p[a+1u]+visc*curvature)/max(h,1e-6);
+  let grad=(right-left+0.58*(b.z-f.z))/d;
+  let grip=clamp(0.5*(b.w+f.w)*52.*dt,0.,1.);
+  let u=mix(velocity*exp(-params.phys.z*dt)-dt*g*grad,0.5*(f[a]+b[a]),grip);
+  let donor=select(q.x,p.x,u>=0.);
+  let receiver=select(p.x,q.x,u>=0.);
+  if(donor<=0.){return 0.;}
+  let channel=smoothstep(0.0001,0.0015,params.impact_pos.y-max(p.w,q.w));
+  // Bingham contact yield: rough dry plateaus pin first. Recessed,
+  // pre-wet channels have lower advancing resistance and greater depth.
+  let threshold=params.impact_pos.x*mix(1.,0.065,channel)*
+                (1.-smoothstep(0.0001,0.002,receiver));
+  let mobile=max(0.,abs(u)-dt*threshold/max(donor,1e-6));
+  let flux=mobile*h;
+  return sign(u)*min(flux,0.24*d*donor/dt);
+}
+@compute @workgroup_size(128)
+fn sw_predict_film(@builtin(global_invocation_id) gid:vec3<u32>){
+  let i=gid.x;
+  let nx=params.dims.x;
+  if(i>=nx*params.dims.y){return;}
+  var f=vec2<f32>(0.);
+  if(i%nx+1u<nx){f.x=discharge(i,i+1u,0u,params.origin_dx_dy.z);}
+  if(i/nx+1u<params.dims.y){f.y=discharge(i,i+nx,1u,params.origin_dx_dy.w);}
+  predicted[i]=f;
+}
+@compute @workgroup_size(128)
+fn sw_integrate_film(@builtin(global_invocation_id) gid:vec3<u32>){
+  let i=gid.x;
+  let nx=params.dims.x;
+  if(i>=nx*params.dims.y){return;}
+  var inward=vec2<f32>(0.);
+  if(i%nx>0u){inward.x=predicted[i-1u].x;}
+  if(i>=nx){inward.y=predicted[i-nx].y;}
+  let old=state_a[i];
+  let f=predicted[i];
+  let dh=dot(inward-f,vec2<f32>(params.phys.y)/params.origin_dx_dy.zw);
+  state_b[i]=vec4<f32>(max(old.x+dh,0.),f,old.w);
+}

@@ -253,7 +253,25 @@ physics
   Fluid: bake.physics {kind:"FLUID", solver:"GPU", gpu_fluid:{...}} runs Baku's pure-Rust +
   standalone WGSL 3D MAC liquid + 2D thin-film/shallow-water + sparse gas/fire solver; omit solver for Mantaflow.
   Psychoscript: ba.fluid.solve(cfg), ba.fluid.presets(). CLI, no Blender: ba fluid solve|bench|presets.
-  Turn-1 rule: ALWAYS start from a high-level scenario (scenario: "wall_splat_rivulets" | "lake_splash" |
+  V4 preset = editable raw physics + meshing + Cycles optics. Choose water, blood (alias
+  arterial_blood), thick_blood, slime, goo (alias ooze), honey, oil, milk or custom.
+  ba.fluid.solve({scenario:"blood_spray",preset:"blood",viscosity:.012,surface_tension:.045,
+    optics:{roughness:.031,micro_ripple_scale:.0065},frames:48,sequence_dir:"take"})
+  Only specified fields change. Raw: omit scenario and preset or use preset:"custom".
+  Physics: rest_density, viscosity, shear_thinning_index, yield_stress, surface_tension,
+  flip_ratio, adhesion and whitewater. optics: absorption:[r,g,b] (m⁻¹), ior, roughness,
+  specular, subsurface, micro_ripple_scale (m), micro_ripple_strength, foam_strength.
+  CLI: --preset blood --recipe '{"viscosity":0.012,"optics":{"ior":1.38}}'.
+  Narrow-Band FLIP keeps a 3–4-cell collar at ≥1M slots (default 4M, up to 10M for
+  large shots); set narrow_band:true|false or surface_particles_per_cell:12. Check
+  liquid.narrow_band, liquid.reserved_bytes and surface_scale (2 by default; 1 on tight budgets).
+  2D pool: layers:["shallow_water"], shallow_water:{resolution:[512,512],origin_xy:[-.256,-.256],
+    size_xy:[.512,.512],surface_z:.003,base_depth_m:.003,capillary:{yield_pa:3,
+    pool:{center:[0,0],radii:[.12,.09]},grout:{spacing:[.12,.09],width_m:.007,depth_m:.002},
+    drops:[{frame:6,center:[0,0],radius_m:.004,impulse_m_s:-.06,volume_ml:.05}]}}.
+  Use capillary.driver for a keyed upright Box blade, or bed for signed row-major heights (m).
+  Waves on thin_film (local UV metres) or shallow_water (XY metres) support grids up to 1024².
+  Start with a high-level scenario (scenario: "wall_splat_rivulets" | "lake_splash" |
   "swamp_plunge" | "blood_spray" | "fireball" | "smoke_plume") or 1 clean connected emitter strictly OUTSIDE
   all solid colliders — NEVER stack overlapping spheres or spawn inside a wall (fails closed with fix_hint).
   const take = ba.fluid.solve({scenario:"wall_splat_rivulets",frames:24,sequence_dir:"splat"});

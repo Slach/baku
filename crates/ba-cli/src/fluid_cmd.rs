@@ -14,10 +14,10 @@ use crate::output;
 use ba_cli::args::Globals;
 use ba_cli::error::CliError;
 use ba_fluid_gpu::bench_scene;
-use ba_fluid_gpu::config::{GasConfig, GasPreset, LiquidConfig, LiquidPreset};
+use ba_fluid_gpu::config::{GasConfig, GasPreset, LiquidPreset};
 use ba_fluid_gpu::sequence::{Layer, MANIFEST, Output, Sequence, Sidecar};
 use ba_fluid_gpu::session::FluidSession;
-use ba_fluid_gpu::{DomainConfig, FluidError, MAX_GRID_RES, MIN_GRID_RES};
+use ba_fluid_gpu::{DomainConfig, FluidError, LiquidRecipe, MAX_GRID_RES, MIN_GRID_RES};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -30,7 +30,7 @@ const DEFAULT_BENCH_FRAMES: u32 = 100;
 /// Cubic grid edge "solve"/"bench" use when --res is absent.
 const DEFAULT_RESOLUTION: [u32; 3] = [128, 128, 128];
 /// Liquid particle budget the canonical scenes use when --particles is absent.
-const DEFAULT_PARTICLES: u32 = 200_000;
+const DEFAULT_PARTICLES: u32 = ba_fluid_gpu::DEFAULT_PARTICLES;
 
 pub fn run(globals: &Globals, args: &[String]) -> i32 {
     let Some((sub, rest)) = args.split_first() else {
@@ -182,9 +182,9 @@ impl ScenePlan {
             }
             if let Some(name) = preset {
                 let p = parse_liquid_preset(name)?;
-                let mut config = LiquidConfig::from_preset(p);
-                config.max_particles = plan.domain.liquid.max_particles;
-                plan.domain.liquid = config;
+                let mut recipe = LiquidRecipe::from_preset(p);
+                recipe.physics.max_particles = plan.domain.liquid.max_particles;
+                recipe.apply(&mut plan.domain);
             }
             plan.preset = serde_json::json!(plan.domain.liquid.preset);
         } else {
@@ -201,22 +201,8 @@ impl ScenePlan {
 
 /// One liquid preset name (snake_case, as "ba fluid presets" reports it).
 fn parse_liquid_preset(name: &str) -> Result<LiquidPreset, CliError> {
-    Ok(match name {
-        "water" => LiquidPreset::Water,
-        "arterial_blood" => LiquidPreset::ArterialBlood,
-        "thick_blood" => LiquidPreset::ThickBlood,
-        "ooze" => LiquidPreset::Ooze,
-        "honey" => LiquidPreset::Honey,
-        "custom" => LiquidPreset::Custom,
-        other => {
-            return Err(CliError::parse(format!(
-                "unknown liquid preset '{other}' for a liquid scene"
-            ))
-            .with_hint(
-                "Liquid presets: water, arterial_blood, thick_blood, ooze, honey, custom (ba fluid presets).",
-            ));
-        }
-    })
+    LiquidPreset::parse(name).ok_or_else(||CliError::parse(format!("unknown liquid preset '{name}' for a liquid scene"))
+        .with_hint("Use water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk or custom (ba fluid presets)."))
 }
 
 /// One gas preset name (snake_case, as "ba fluid presets" reports it).
@@ -373,7 +359,8 @@ struct SolveOptions {
     output: Output,
     thin_film: bool,
     shallow_water: bool,
-    surface_scale: u32,
+    surface_scale: Option<u32>,
+    recipe: Option<serde_json::Value>,
     allow_coarse: bool,
     auto_receivers: bool,
 }
@@ -392,7 +379,8 @@ impl SolveOptions {
             output: Output::default(),
             thin_film: false,
             shallow_water: false,
-            surface_scale: 1,
+            surface_scale: None,
+            recipe: None,
             allow_coarse: false,
             auto_receivers: true,
         };
@@ -439,13 +427,20 @@ impl SolveOptions {
                 options.allow_coarse = true;
                 i += 1;
             } else if token == "--surface-scale" || token.starts_with("--surface-scale=") {
-                options.surface_scale = parse_count(
+                let scale = parse_count(
                     &take_flag_value(args, &mut i, "--surface-scale")?,
                     "--surface-scale",
                 )?;
-                if options.surface_scale > 2 {
+                options.surface_scale = Some(scale);
+                if scale > 2 {
                     return Err(CliError::parse("--surface-scale expects 1 or 2"));
                 }
+            } else if token == "--recipe" || token.starts_with("--recipe=") {
+                let raw = take_flag_value(args, &mut i, "--recipe")?;
+                options.recipe =
+                    Some(serde_json::from_str(&raw).map_err(|e| {
+                        CliError::parse(format!("--recipe expects liquid JSON: {e}"))
+                    })?);
             } else if token == "--thin-film" {
                 options.thin_film = true;
                 i += 1;
@@ -539,7 +534,34 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
         options.preset.as_deref(),
     )?;
     let resolution = plan.domain.resolution;
-    plan.domain.meshing.surface_scale = options.surface_scale;
+    if let Some(fields) = options.recipe {
+        if gas {
+            return Err(CliError::parse("--recipe requires a liquid scene"));
+        }
+        if options.preset.is_some()
+            && (fields.get("preset").is_some() || fields.pointer("/physics/preset").is_some())
+        {
+            return Err(CliError::parse(
+                "supply the preset once with --preset or in --recipe",
+            ));
+        }
+        let base = options
+            .preset
+            .as_ref()
+            .map(|_| LiquidRecipe::from_domain(&plan.domain));
+        LiquidRecipe::resolve(base, fields)
+            .map_err(fluid_to_cli)?
+            .apply(&mut plan.domain);
+        plan.preset = serde_json::json!(plan.domain.liquid.preset);
+        if let Some(n) = options.particles {
+            plan.domain.liquid.max_particles = n;
+        }
+    }
+    if let Some(scale) = options.surface_scale {
+        plan.domain.meshing.surface_scale = scale;
+    }
+    let requested_scale = plan.domain.meshing.surface_scale;
+    plan.domain.validate().map_err(fluid_to_cli)?;
     let voxel_mm = 1000.0 * plan.domain.voxel_size();
     let warning = plan.domain.resolution_warning();
     if let Some(issue) = &warning {
@@ -633,6 +655,12 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
             rejected += u64::from(liquid.whitewater_rejected);
             stuck_particles = liquid.stuck_particles;
         }
+        if let Some(sw) = &telemetry.shallow_water {
+            step_ms_sum += sw.step_ms;
+        }
+        if let Some(film) = &telemetry.thin_film {
+            step_ms_sum += film.step_ms;
+        }
         if let Some(gas) = &telemetry.gas {
             step_ms_sum += gas.step_ms;
             peak_bricks = peak_bricks.max(gas.active_bricks);
@@ -664,6 +692,7 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
     let liquid_summary = (!gas).then(|| {
         serde_json::json!({
             "particles_peak": peak_particles,
+            "narrow_band":session.band_summary(),"reserved_bytes":session.liquid_buffer_bytes(),"live_buffer_bytes":session.liquid_live_bytes(),
             "whitewater_peak": peak_whitewater,
             "max_speed_m_s": speed_peak,
             "primary_speed_clamps": speed_clamps,
@@ -699,7 +728,8 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
         "ok": true,
         "command": "fluid.solve",
         "voxel_mm": voxel_mm,
-        "surface_mm": voxel_mm / options.surface_scale as f32,
+        "surface_mm": voxel_mm / session.surface_scale() as f32,
+        "requested_surface_scale":requested_scale,"surface_scale":session.surface_scale(), "optics":sequence.optics,
         "warnings": warning.iter().collect::<Vec<_>>(),
         "gpu_wait_ms": crate::gpu_cmd::wait_ms(&admission),
         "scene": options.scene.label(),

@@ -213,7 +213,7 @@ fn layered_bakes_seek_and_render_without_external_callbacks() {
     "#,
     );
     assert_ne!(waves[0]["bounds"], waves[1]["bounds"]);
-    assert_eq!(waves[1]["vertices"], 128 * 128);
+    assert_eq!(waves[1]["vertices"], 512 * 512);
     eprintln!(
         "Wave seek + upload ms: {}, {}, {}",
         waves[0]["elapsed_ms"], waves[1]["elapsed_ms"], waves[2]["elapsed_ms"]
@@ -278,7 +278,7 @@ fn physical_liquid_and_secondary_playback() {
     let proof = script(
         r#"
 const bake=ba.fluid.solve({
-    preset:"arterial_blood", resolution:[40,48,40], fps:60,
+    preset:"arterial_blood",optics:{specular:0.43}, resolution:[40,48,40], fps:60,
     domain_min:[-0.5,-0.6,0],domain_max:[0.5,0.6,1],
     emitters:[{shape:{Sphere:{center:[0,0.25,0.54],radius:0.16}},initial_velocity:[0,-6,0],continuous:false}],
     colliders:[{id:"wall",shape:{Box:{center:[0,-0.12,0.5],half_extents:[0.5,0.05,0.5]}},sticky:true}],
@@ -315,6 +315,27 @@ const live=check("Rush");
 if(live[2]!==bake.liquid.spray_samples) throw Error("live spray count mismatch");
 ba.fluid.import_sequence({sequence_dir:"rush",output_object:"Replay"});
 const imported=check("Replay");
+const first=D.objects.get("Rush.liquid.0001"), replay=D.objects.get("Replay.liquid.0001");
+function profile(ob) {
+    const nodes=Array.from(ob.active_material.node_tree.nodes)
+    const bsdf=nodes.find(n=>n.bl_idname==="ShaderNodeBsdfPrincipled");
+    if(!bsdf.inputs.get("Normal").is_linked||nodes.filter(n=>n.bl_idname==="ShaderNodeTexNoise").length!==4)
+        throw Error("missing flow-advected dual octaves");
+    for (const key of ["ripple","foam","flow_a","flow_b","flow_mix"])
+        if(!ob.data.attributes.get(key))throw Error("missing "+key);
+    return [bsdf.inputs.get("IOR").default_value,bsdf.inputs.get("Specular IOR Level").default_value]
+}
+for(const ob of [first,replay]){
+    const [ior,spec]=profile(ob)
+    if(Math.abs(ior-1.37)>0.001||Math.abs(spec-0.43)>0.001)throw Error("lost optical override");
+}
+for(const [args,ior,spec] of [[{optics:{ior:1.42}},1.42,.43],[{preset:"oil",optics:{specular:.38}},1.465,.38]]){
+    ba.fluid.load_sequence_frame({sequence_dir:"rush",layer:"liquid",object:"Grade",frame:1,...args});
+    const values=profile(D.objects.get("Grade"))
+    if(Math.abs(values[0]-ior)>.001||Math.abs(values[1]-spec)>.001)throw Error("wrong seek optics "+values)
+}
+if(Math.abs(profile(first)[0]-1.37)>.001)throw Error("seek modified the original material");
+
 for(const frame of [8,3,1,8]) {
     C.scene.frame_set(frame);
     const result=ba.fluid.load_sequence_frame({sequence_dir:"rush",layer:"spray",object:"Drops",frame});

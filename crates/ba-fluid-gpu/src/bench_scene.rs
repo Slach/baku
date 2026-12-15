@@ -76,21 +76,7 @@ pub fn blood_wall_splat_and_crown_splash(
         max_speed: 35.0,
         boundaries: BoundaryMask::all_closed(),
         liquid,
-        meshing: MeshingConfig {
-            surface_scale: 1,
-            enabled: true,
-            anisotropic: true,
-            anisotropic_kr: 4.0,
-            particle_radius_voxels: 1.75,
-            iso_level: 0.48,
-            // Perf Pass 2: the GPU narrow-band SDF smoothing already yields
-            // smooth normals, so the CPU-side Taubin pass is disabled.
-            sdf_smoothing_iters: 3,
-            taubin_iters: 0,
-            max_vertices: 3_000_000,
-            max_triangles: 2_000_000,
-            smooth_normals: true,
-        },
+        meshing: MeshingConfig::default(),
         ..DomainConfig::default()
     };
 
@@ -202,14 +188,9 @@ pub fn vertical_wall_adhesion_probe(
         boundaries: BoundaryMask::all_closed(),
         liquid,
         meshing: MeshingConfig {
-            surface_scale: 1,
-            enabled: true,
-            anisotropic: true,
-            sdf_smoothing_iters: 1,
-            taubin_iters: 1,
             max_vertices: 500_000,
-            max_triangles: 500_000,
-            ..MeshingConfig::default()
+            max_triangles: 1_000_000,
+            ..Default::default()
         },
         ..DomainConfig::default()
     };
@@ -282,7 +263,6 @@ pub fn fireball_explosion_smoke(
         boundaries: BoundaryMask::open_sides_and_top(),
         gas,
         meshing: MeshingConfig {
-            surface_scale: 1,
             enabled: false,
             ..MeshingConfig::default()
         },
@@ -600,19 +580,7 @@ pub fn build_scenario(
                 max_speed: 35.0,
                 boundaries: BoundaryMask::all_closed(),
                 liquid,
-                meshing: MeshingConfig {
-                    surface_scale: 1,
-                    enabled: true,
-                    anisotropic: true,
-                    anisotropic_kr: 4.0,
-                    particle_radius_voxels: 1.7,
-                    iso_level: 0.48,
-                    sdf_smoothing_iters: 2,
-                    taubin_iters: 0,
-                    max_vertices: 2_500_000,
-                    max_triangles: 2_000_000,
-                    smooth_normals: true,
-                },
+                meshing: MeshingConfig::default(),
                 ..DomainConfig::default()
             };
 
@@ -678,19 +646,7 @@ pub fn build_scenario(
                 max_speed: 35.0,
                 boundaries: BoundaryMask::open_top(),
                 liquid,
-                meshing: MeshingConfig {
-                    surface_scale: 1,
-                    enabled: true,
-                    anisotropic: true,
-                    anisotropic_kr: 4.0,
-                    particle_radius_voxels: 1.65,
-                    iso_level: 0.48,
-                    sdf_smoothing_iters: 2,
-                    taubin_iters: 0,
-                    max_vertices: 2_500_000,
-                    max_triangles: 2_000_000,
-                    smooth_normals: true,
-                },
+                meshing: MeshingConfig::default(),
                 ..DomainConfig::default()
             };
 
@@ -745,19 +701,9 @@ pub fn build_scenario(
                 max_speed: 35.0,
                 boundaries: BoundaryMask::open_top(),
                 liquid,
-                meshing: MeshingConfig {
-                    surface_scale: 1,
-                    enabled: true,
-                    anisotropic: true,
-                    anisotropic_kr: 4.0,
-                    particle_radius_voxels: 1.65,
-                    iso_level: 0.48,
-                    sdf_smoothing_iters: 2,
-                    taubin_iters: 0,
-                    max_vertices: 2_500_000,
-                    max_triangles: 2_000_000,
-                    smooth_normals: true,
-                },
+                meshing: MeshingConfig::default(),
+                optics: crate::materials::material_preset_by_name("swamp_plunge")
+                    .and_then(|m| m.as_liquid().cloned()),
                 ..DomainConfig::default()
             };
 
@@ -808,19 +754,7 @@ pub fn build_scenario(
                 max_speed: 40.0,
                 boundaries: BoundaryMask::open_sides_and_top(),
                 liquid,
-                meshing: MeshingConfig {
-                    surface_scale: 1,
-                    enabled: true,
-                    anisotropic: true,
-                    anisotropic_kr: 4.5,
-                    particle_radius_voxels: 1.6,
-                    iso_level: 0.48,
-                    sdf_smoothing_iters: 2,
-                    taubin_iters: 0,
-                    max_vertices: 2_500_000,
-                    max_triangles: 2_000_000,
-                    smooth_normals: true,
-                },
+                meshing: MeshingConfig::default(),
                 ..DomainConfig::default()
             };
 
@@ -880,7 +814,6 @@ pub fn build_scenario(
                 boundaries: BoundaryMask::open_sides_and_top(),
                 gas,
                 meshing: MeshingConfig {
-                    surface_scale: 1,
                     enabled: false,
                     ..MeshingConfig::default()
                 },

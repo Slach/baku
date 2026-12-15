@@ -2345,6 +2345,17 @@ fn p_fluid_v2_physics_and_ergonomics_regressions() {
 /// surface and its reloaded, independently keyed droplet and receiver tracks.
 #[test]
 fn p_fluid_v3_moving_seal_stain_spray_and_optical_depth() {
+    moving_seal(false);
+}
+
+/// P-FLUID-GPU-12: run the exact adversarial moving gate with an
+/// Eulerian core, sticky leaves, and the automatic face atlas.
+#[test]
+fn p_fluid_v4_moving_seal_and_smooth_automatic_wetting() {
+    moving_seal(true);
+}
+
+fn moving_seal(band: bool) {
     use ba_fluid_gpu::materials::material_preset_by_name;
     use ba_fluid_gpu::sequence::{Layer, Output, Sequence};
     use ba_fluid_gpu::wetting::{Face, Receiver};
@@ -2380,7 +2391,13 @@ fn p_fluid_v3_moving_seal_stain_spray_and_optical_depth() {
     cfg.domain_min = [-0.4, -0.6, 0.0];
     cfg.domain_max = [0.4, 0.6, 0.8];
     cfg.fps = 60.0;
-    cfg.liquid.max_particles = 50_000;
+    cfg.liquid.max_particles = if band { 220_000 } else { 50_000 };
+    cfg.liquid.narrow_band = Some(band);
+    cfg.dry_witness = band.then_some(ba_fluid_gpu::DryWitness {
+        min: [-0.4, -0.6, 0.],
+        max: [0.4, 0., 0.8],
+        through: 12,
+    });
     cfg.liquid.whitewater.max_particles = 256;
     cfg.liquid.whitewater.lifetime_s = 0.22;
     cfg.liquid.whitewater.velocity_threshold = 0.8;
@@ -2410,21 +2427,25 @@ fn p_fluid_v3_moving_seal_stain_spray_and_optical_depth() {
             "id":if side<0.0{"L"}else{"R"},
             "shape":{"Box":{"center":[0.21*side,0.0,0.40],"half_extents":[0.21,0.017,0.41]}},
             "keyframes":[{"frame":12},{"frame":27,"translation":[0.43*side,0,0]}],
-            "linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"sticky":false,"enabled":true
+            "linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"sticky":band,"enabled":true
         }))
         .unwrap();
         s.add_obstacle(c).unwrap();
     }
-    s.set_receivers(&[Receiver {
-        collider: "L".into(),
-        face: Face::PositiveY,
-        resolution: [28, 48],
-    }])
-    .unwrap();
+    if !band {
+        s.set_receivers(&[Receiver {
+            collider: "L".into(),
+            face: Face::PositiveY,
+            resolution: [28, 48],
+        }])
+        .unwrap();
+    }
     s.validate_scene_strict().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let mut seq = Sequence::new(&s, 1, 36, Output::default()).unwrap();
     let mut initial = 0.0;
+    let mut material_volume = None;
+    let mut feather = 0;
     let mut old = 0;
     let mut last = 0;
     let mut emitted = 0;
@@ -2432,6 +2453,12 @@ fn p_fluid_v3_moving_seal_stain_spray_and_optical_depth() {
     for f in 1..=36 {
         let l = s.step_frame().unwrap().liquid.unwrap();
         assert!(l.max_speed < 50.0);
+        if band {
+            let b = l.band.unwrap();
+            let v = b.grid_volume_m3 + b.particle_volume_m3;
+            let start = *material_volume.get_or_insert(v);
+            assert!((v / start - 1.).abs() < 1e-5);
+        }
         let primary = s.read_particles().unwrap();
         let secondary = s.read_whitewater().unwrap();
         assert_eq!(secondary.len(), l.whitewater_count as usize);
@@ -2461,7 +2488,7 @@ fn p_fluid_v3_moving_seal_stain_spray_and_optical_depth() {
             assert!(initial > 0.12);
         }
         assert!(
-            (mesh.signed_volume() / initial - 1.0).abs() < 0.05,
+            (mesh.signed_volume() / initial - 1.0).abs() < if band { 0.005 } else { 0.05 },
             "volume F{f}: {} vs {initial}",
             mesh.signed_volume()
         );
@@ -2479,8 +2506,18 @@ fn p_fluid_v3_moving_seal_stain_spray_and_optical_depth() {
             assert!((0.0..=0.22).contains(&w.pos_life[3]));
             old += usize::from(w.meta[1] - w.pos_life[3] > 2.0 / 60.0);
         }
-        seq.capture(&mut s, Layer::Wetting, f, Some(cache.path()))
+        let wet = seq
+            .capture(&mut s, Layer::Wetting, f, Some(cache.path()))
+            .unwrap()
             .unwrap();
+        if band && !wet.mesh.is_empty() {
+            assert_eq!(wet.mesh.open_boundary_stats(), (0, 0));
+            feather += wet.scalars[1]
+                .1
+                .iter()
+                .filter(|&&m| m > 0.02 && m < 0.95)
+                .count();
+        }
         if f == 12 {
             at_hold = s
                 .wetting_state()
@@ -2515,9 +2552,17 @@ fn p_fluid_v3_moving_seal_stain_spray_and_optical_depth() {
     assert_eq!(loaded, emitted);
     let stain = reloaded.load(cache.path(), Layer::Wetting, 36).unwrap();
     assert!(!stain.mesh.is_empty());
-    assert!(stain.mesh.positions.iter().all(|p| p[0] < -0.42));
+    if band {
+        let stats = s.band_summary().unwrap();
+        assert!(stats.retired > 0 && stats.reseeded > 0 && stats.peak_grid_volume_m3 > 0.);
+        assert_eq!(seq.summary()["wetting"]["receivers"], 12);
+        assert!(stain.mesh.positions.iter().all(|p| p[0].abs() > 0.42));
+        assert!(feather > 50);
+    } else {
+        assert!(stain.mesh.positions.iter().all(|p| p[0] < -0.42));
+    }
     eprintln!(
-        "V3: {last} downstream, {loaded} droplets ({old} aged), wet texels {at_hold}->{final_wet}"
+        "band={band}: {last} downstream, {loaded} droplets ({old} aged), wet texels {at_hold}->{final_wet}"
     );
 }
 
@@ -2707,6 +2752,226 @@ fn p_fluid_subcell_diagonals_follow_euclidean_not_grid_distance() {
     .title("Thin-film edges track diagonal length across subcell phase shifts")
     .seed(0xBAF1_00D9)
     .runs(12)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .check();
+}
+
+/// Area-weighted RMS surface slope on the interior of a quiescent box.
+/// This uses actual face cross-products; custom normals or denoising can't
+/// improve the statistic. Vary the subcell phase with the source jitter.
+fn settled_patch(jitter: f32, filtered: bool) -> f64 {
+    let mut d = valid_domain(48, SolverMode::Liquid);
+    d.domain_min = [-0.24, -0.24, 0.];
+    d.domain_max = [0.24, 0.24, 0.48];
+    d.gravity = [0.; 3];
+    d.fps = 100.;
+    d.liquid.max_particles = 325_000;
+    d.liquid.whitewater.enabled = false;
+    d.liquid.narrow_band = Some(true);
+    if !filtered {
+        d.meshing.sdf_smoothing_iters = 0;
+        d.meshing.taubin_iters = 0;
+    }
+    let mut s = FluidSession::new();
+    s.init_domain(d).unwrap();
+    s.add_emitter(LiquidEmitter {
+        id: "level".into(),
+        shape: LiquidEmitterShape::Box {
+            min: [-0.196, -0.196, 0.01],
+            max: [0.196, 0.196, 0.145],
+        },
+        initial_velocity: [0.; 3],
+        particles_per_cell: 3,
+        continuous: false,
+        start_frame: 0,
+        end_frame: None,
+        enabled: true,
+        jitter,
+    })
+    .unwrap();
+    let mut reference = None;
+    for _ in 0..4 {
+        let t = s.step_frame().unwrap().liquid.unwrap();
+        let b = t.band.unwrap();
+        let total = b.particle_volume_m3 + b.grid_volume_m3;
+        let v = *reference.get_or_insert(total);
+        assert!((total / v - 1.).abs() < 1e-6);
+        assert!(b.grid_volume_m3 > 0.001);
+    }
+    let band = s.band_summary().unwrap();
+    assert!(band.retired > 0 && band.refined > 0);
+    let mesh = s.extract_mesh().unwrap();
+    assert_eq!(mesh.open_boundary_stats(), (0, 0));
+    let mut area = 0.;
+    let mut slopes = 0.;
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let [a, b, c] = tri.map(|i| mesh.positions[i as usize]);
+        if [a, b, c]
+            .iter()
+            .any(|p| p[0].abs() > 0.14 || p[1].abs() > 0.14 || p[2] < 0.1)
+        {
+            continue;
+        }
+        let nz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if nz <= 1e-10 {
+            continue;
+        }
+        let nx = (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]);
+        let ny = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]);
+        area += f64::from(nz);
+        slopes += f64::from((nx * nx + ny * ny) / nz);
+    }
+    assert!(area > 0.14);
+    (slopes / area).sqrt()
+}
+
+#[tear_pbt::test]
+fn p_fluid_v4_narrow_band_and_geometric_smoothing() {
+    if !gpu_available() {
+        return;
+    }
+    let _ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    property(f32_in(0.58..=0.93), |_, jitter| {
+        let raw = settled_patch(jitter, false);
+        let smooth = settled_patch(jitter, true);
+        prop_assert!(
+            smooth < 0.8 * raw,
+            "RMS slope {raw} -> {smooth} for {jitter}"
+        );
+    })
+    .property_id("P-FLUID-GPU-10")
+    .title("Narrow-Band ownership conserves volume; filtered geometry reduces RMS slope")
+    .seed(0xBAF1_0010)
+    .runs(4)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .check();
+}
+
+#[tear_pbt::test]
+fn p_fluid_v4_capillary_wake_and_grout() {
+    use ba_fluid_gpu::{
+        LiquidRecipe,
+        capillary::{CapillaryConfig, Grout, Pool},
+        sequence::{Layer, Output, Sequence},
+        shallow_water::ShallowWaterConfig,
+    };
+    use serde_json::json;
+    if !gpu_available() {
+        return;
+    }
+    let _ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    property(f32_in(2.8..=4.2), |_, yield_pa| {
+        let mut domain = valid_domain(32, SolverMode::Liquid);
+        domain.fps = 96.;
+        let request = json!({
+            "preset": "blood", "roughness": 0.032, "adhesion": {"strength": 11.0}
+        });
+        let recipe = LiquidRecipe::resolve(None, request).unwrap();
+        recipe.clone().apply(&mut domain);
+        let mut s = FluidSession::new();
+        s.init_domain(domain).unwrap();
+        let blade = json!({
+            "id": "blade",
+            "shape":{"Box":{
+                "center":[-0.07,-0.031,0.011], "half_extents":[0.003,0.025,0.01]
+            }},
+            "keyframes":[{"frame":1},{"frame":18,"translation":[0.034,0,0]}],
+            "linear_velocity":[0,0,0], "angular_velocity":[0,0,0], "sticky":false, "enabled":true
+        });
+        s.add_obstacle(serde_json::from_value(blade).unwrap())
+            .unwrap();
+        s.attach_shallow_water(ShallowWaterConfig {
+            resolution: [512; 2],
+            origin_xy: [-0.256; 2],
+            size_xy: [0.512; 2],
+            base_depth_m: 0.0026,
+            surface_z: 0.0026,
+            drag_rate: 9.,
+            sponge_border: false,
+            capillary: Some(CapillaryConfig {
+                pool: Some(Pool {
+                    center: [0.; 2],
+                    radii: [0.093; 2],
+                }),
+                grout: Some(Grout {
+                    spacing: [0.36; 2],
+                    offset: [0.; 2],
+                    width_m: 0.007,
+                    depth_m: 0.0021,
+                }),
+                driver: Some("blade".into()),
+                yield_pa,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let layer = Layer::ShallowWater;
+        let mut seq = Sequence::new(
+            &s,
+            1,
+            36,
+            Output {
+                stride: 35,
+                layers: Some(vec![layer]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut reference = None;
+        let mut final_mesh = None;
+        for f in 1..=36 {
+            let frame = s.step_frame().unwrap();
+            prop_assert!(frame.liquid.is_none());
+            let volume = frame.shallow_water.unwrap().total_volume_m3;
+            let initial = *reference.get_or_insert(volume);
+            prop_assert!((volume / initial - 1.).abs() < 1e-5);
+            if f == 1 || f == 36 {
+                final_mesh = seq.capture(&mut s, layer, f, Some(dir.path())).unwrap();
+            }
+        }
+        let cells = s.shallow_water_state().unwrap();
+        let front = |y: usize| {
+            (256_usize..512)
+                .rfind(|&x| cells[x + y * 512][0] > 0.00015)
+                .unwrap()
+        };
+        prop_assert!(front(256) > front(268) + 9);
+        seq.seal(dir.path()).unwrap();
+        let saved = Sequence::open(dir.path()).unwrap();
+        prop_assert_eq!(saved.optics.as_ref(), Some(&recipe.optics));
+        let after = saved.load(dir.path(), layer, 36).unwrap();
+        let before = saved.load(dir.path(), layer, 1).unwrap();
+        let peak = |surface: &ba_fluid_gpu::sequence::Surface| {
+            let wave = &surface
+                .scalars
+                .iter()
+                .find(|v| v.0 == "capillary")
+                .unwrap()
+                .1;
+            surface
+                .mesh
+                .positions
+                .iter()
+                .zip(wave)
+                .filter(|(p, _)| p[0] > -0.018)
+                .map(|(_, z)| z.abs())
+                .fold(0., f32::max)
+        };
+        // No disturbance at rest; wave has propagated at least 15 mm
+        // beyond the final blade footprint, after the blade has stopped.
+        prop_assert_eq!(peak(&before), 0.);
+        prop_assert!(peak(&after) > 1e-6);
+        prop_assert_eq!(after.mesh.open_boundary_stats(), (0, 0));
+        let original = final_mesh.unwrap();
+        prop_assert_eq!(after.mesh.positions, original.mesh.positions);
+        prop_assert_eq!(after.mesh.normals, original.mesh.normals);
+    })
+    .property_id("P-FLUID-GPU-11")
+    .title("512² capillary wake leaves a keyed blade; recessed channels lead pinned flats")
+    .seed(0xBAF1_0011)
+    .runs(3)
     .suppress_health_check(HealthCheck::TooSlow)
     .check();
 }

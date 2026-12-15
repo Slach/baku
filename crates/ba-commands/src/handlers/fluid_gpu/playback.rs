@@ -2,7 +2,7 @@
 //! meshes: variable topology, empty intervals and visibility survive a .blend
 //! round trip and work in Blender's batched renderer without a frame callback.
 
-use super::material::Materials;
+use super::material::{self, Materials};
 use super::{
     DEFAULT_OUTPUT_OBJECT, count, fluid_error, get, option, output_name, round_ms, validation,
 };
@@ -35,10 +35,65 @@ fn field(mesh: R, name: &str, kind: &str, values: &mut [f32]) -> Result<(), Stri
         .put(if kind == "FLOAT" { "value" } else { "vector" }, values)
 }
 
+/// Cycles can sample these fields identically on a keyed mesh or a
+/// random-access cache seek. No dependency on an earlier Blender frame.
+/// The second backtrace crosses its reset while its weight is zero.
+fn flow_fields(
+    data: R,
+    mesh: &ba_fluid_gpu::mesher::FluidMesh,
+    time: f32,
+    has_foam: bool,
+) -> Result<(), String> {
+    use glam::Vec3;
+    let count = mesh.vertex_count();
+    let mut bending = vec![0_f32; count];
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let ix = tri.map(|i| i as usize);
+        for (a, b) in [(ix[0], ix[1]), (ix[1], ix[2]), (ix[2], ix[0])] {
+            let angle = 1. - Vec3::from(mesh.normals[a]).dot(Vec3::from(mesh.normals[b]));
+            bending[a] = bending[a].max(angle);
+            bending[b] = bending[b].max(angle);
+        }
+    }
+    let period = 0.095;
+    let t = (time / period).fract();
+    let alpha = 0.5 + 0.5 * (std::f32::consts::TAU * t).cos();
+    let mut ripple = Vec::with_capacity(count);
+    let mut foam = Vec::with_capacity(count);
+    let mut coords = Vec::with_capacity(count);
+    for (i, &angle) in bending.iter().enumerate() {
+        let speed = Vec3::from(mesh.velocities[i]).length();
+        let bend = (3. * angle).clamp(0., 1.);
+        let energy = (speed / (speed + 0.5)).clamp(0., 1.);
+        ripple.push((0.035 + energy * (0.7 + 0.45 * bend)).min(1.));
+        let normal = mesh.normals[i];
+        foam.push((bend * energy * (normal[2] * 1.2 + 0.13)).clamp(0., 1.));
+    }
+    for (name, phase) in [("flow_a", t), ("flow_b", (t + 0.5).fract())] {
+        let dt = (phase - 0.5) * period;
+        coords.clear();
+        for (p, v) in mesh.positions.iter().zip(&mesh.velocities) {
+            coords.push((Vec3::from(*p) - dt * Vec3::from(*v)).to_array());
+        }
+        field(data, name, "FLOAT_VECTOR", coords.as_flattened_mut())?;
+    }
+    field(data, "flow_mix", "FLOAT", &mut vec![alpha; count])?;
+    field(data, "ripple", "FLOAT", &mut ripple)?;
+    if !has_foam {
+        field(data, "foam", "FLOAT", &mut foam)?;
+    }
+    Ok(())
+}
+
 /// The cache reader validates every index before it reaches this point. Reuse
 /// the existing Mesh ID (and hence material slots, transforms and modifiers).
 /// Blender 5.3 consumes POINT custom_normal float3s directly as vertex normals.
-fn upload(engine: &BlenderEngine, name: &str, mut surface: Surface) -> Result<R, String> {
+fn upload(
+    engine: &BlenderEngine,
+    name: &str,
+    mut surface: Surface,
+    time: f32,
+) -> Result<R, String> {
     let objects = R::data()?.ptr("objects")?;
     if let Some(ob) = objects.named(name)? {
         if ob.string("type")? != "MESH" || ob.string("mode")? != "OBJECT" {
@@ -68,6 +123,12 @@ fn upload(engine: &BlenderEngine, name: &str, mut surface: Surface) -> Result<R,
     if !mesh.positions.is_empty() {
         let data = object.ptr("data")?;
         if !mesh.indices.is_empty() {
+            flow_fields(
+                data,
+                mesh,
+                time,
+                surface.scalars.iter().any(|(k, _)| *k == "foam"),
+            )?;
             field(
                 data,
                 "custom_normal",
@@ -104,7 +165,7 @@ pub(super) fn last(
         } else {
             format!("{base}.{}", layer.name())
         };
-        let ob = upload(engine, &name, surface).map_err(error)?;
+        let ob = upload(engine, &name, surface, seq.sample_time(seq.frame_end)).map_err(error)?;
         materials.bind(ob, layer, Some(ob)).map_err(error)?;
         names.push(name);
     }
@@ -242,7 +303,12 @@ pub(super) fn keyed(
                 let ob = objects.make("new", &[Arg::Str(&name), Arg::Ptr(mesh)])?;
                 group.ptr("objects")?.exec("link", &[Arg::Ptr(ob)])?;
                 ob.custom(OWNER, Arg::Str(base))?;
-                upload(engine, &ob.string("name")?, surface)?;
+                upload(
+                    engine,
+                    &ob.string("name")?,
+                    surface,
+                    seq.sample_time(sample.frame),
+                )?;
                 materials.bind(ob, layer, prior)?;
                 let after = sample
                     .frame
@@ -290,8 +356,15 @@ pub(super) fn load(
     if let Some(enabled) = option(map, "auto_material")? {
         seq.auto_material = Some(enabled);
     }
-    if let Some(look) = option(map, "preset")? {
-        seq.look = Some(look);
+    if let Some(name) = option::<String>(map, "preset")? {
+        seq.optics = None;
+        seq.look = Some(name);
+    }
+    if let Some(fields) = get(map, "optics") {
+        let look = material::resolved_look(&seq).map_err(error)?;
+        seq.optics = Some(
+            ba_fluid_gpu::LiquidRecipe::patch_optics(&look, fields.clone()).map_err(fluid_error)?,
+        );
     }
     let materials = option(map, "materials")?.unwrap_or_default();
     if import {
@@ -335,12 +408,12 @@ pub(super) fn load(
     let decoded = started.elapsed();
     let _handles = Handles::acquire().map_err(error)?;
     let mut materials = Materials::resolve(&seq, &materials).map_err(error)?;
-    let ob = upload(engine, &object, surface).map_err(error)?;
+    let ob = upload(engine, &object, surface, seq.sample_time(frame)).map_err(error)?;
     materials.bind(ob, layer, Some(ob)).map_err(error)?;
     let elapsed = started.elapsed();
     Ok(json!({
         "object":object, "frame":frame, "layer":layer, "vertices":vertices, "triangles":triangles,
-        "attributes": layer.attributes(), "bounds":bounds, "uploads":1,
+        "attributes": seq.attributes(layer), "bounds":bounds, "uploads":1,
         "decode_ms":round_ms(decoded.as_secs_f64()*1000.0),
         "upload_ms":round_ms((elapsed-decoded).as_secs_f64()*1000.0),
         "elapsed_ms":round_ms(elapsed.as_secs_f64()*1000.0),

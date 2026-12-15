@@ -47,6 +47,8 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Instant;
 
+mod band;
+pub use band::BandStats;
 use bytemuck::{bytes_of, cast_slice};
 
 use crate::collider::{Collider, ColliderShape, SDF_FAR, voxelize_triangle_meshes_cpu};
@@ -108,6 +110,8 @@ const _: () = assert!(WHITEWATER_STRIDE == 48);
 /// [`GpuLiquidSolver::step_frame`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StepStats {
+    pub band: Option<BandStats>,
+    pub resident_bytes: u64,
     /// Substeps executed for the frame (CFL-clamped to the configured range).
     pub substeps: u32,
     /// Uncapped CFL/sweep request, so a capped time step is observable.
@@ -240,6 +244,7 @@ struct LiquidBindings {
 /// [`GpuLiquidSolver::step_frame`] once per rendered frame. The device is owned
 /// by the shared [`GpuContext`], so several solvers can run on one GPU.
 pub struct GpuLiquidSolver {
+    band: Option<band::Band>,
     ctx: Arc<GpuContext>,
     domain: DomainConfig,
     liquid: LiquidConfig,
@@ -396,21 +401,28 @@ impl GpuLiquidSolver {
         }
 
         let max_particles = domain.liquid.max_particles;
-        check_workgroups(
+        check_workgroups_2d(
             u64::from(max_particles),
             "liquid particle capacity",
             max_workgroups,
+            GRID_WORKGROUP_SIZE,
         )?;
         // Morton sorting is optional: when it is disabled the solver never
         // allocates the scratch/order buffers nor dispatches a bitonic network,
         // so neither the power-of-two padding nor its dispatch width may reject
         // a domain that is otherwise perfectly runnable.
-        let sort_enabled = domain.liquid.enable_morton_sort;
+        let narrow = domain.liquid.uses_narrow_band();
+        let sort_enabled = domain.liquid.enable_morton_sort && !narrow;
         let padded_capacity = if sort_enabled {
             let padded = max_particles.checked_next_power_of_two().ok_or_else(|| {
                 FluidError::InvalidConfig("particle capacity overflows a power of two".to_string())
             })?;
-            check_workgroups(u64::from(padded), "Morton sort padding", max_workgroups)?;
+            check_workgroups_2d(
+                u64::from(padded),
+                "Morton sort padding",
+                max_workgroups,
+                WORKGROUP_SIZE,
+            )?;
             padded
         } else {
             1
@@ -482,6 +494,11 @@ impl GpuLiquidSolver {
         }
 
         let resident_bytes = face_fixed_bytes
+            .saturating_add(if narrow {
+                band::bytes(cells_u64, u64::from(max_particles))
+            } else {
+                0
+            })
             .saturating_add(texels * 36 + chart_bytes)
             .saturating_add(face_vec_bytes.saturating_mul(3))
             .saturating_add(cell_vec_bytes.saturating_mul(2))
@@ -492,7 +509,7 @@ impl GpuLiquidSolver {
             .saturating_add(whitewater_bytes)
             .saturating_add(collider_bytes)
             .saturating_add(uniform_bytes)
-            .saturating_add(size_of::<GpuCounters>() as u64);
+            .saturating_add(size_of::<GpuCounters>() as u64 + band::STATS_BYTES);
         let budget = domain.memory_budget.max_vram_bytes;
         if resident_bytes > budget {
             return Err(FluidError::MemoryBudgetExceeded {
@@ -510,9 +527,12 @@ impl GpuLiquidSolver {
             | wgpu::BufferUsages::COPY_DST;
         let uniform = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
 
-        let make =
+        let mut live = 0_u64;
+        let mut make =
             |label: &str, size: u64, usage: wgpu::BufferUsages| -> FluidResult<wgpu::Buffer> {
-                create_buffer(device, label, size, usage, limits.max_buffer_size)
+                let b = create_buffer(device, label, size, usage, limits.max_buffer_size)?;
+                live += b.size();
+                Ok(b)
             };
 
         let grid = GridBuffers {
@@ -567,7 +587,7 @@ impl GpuLiquidSolver {
         let whitewater = make("ba-fluid liquid whitewater", whitewater_bytes, storage)?;
         let counters = make(
             "ba-fluid liquid counters",
-            size_of::<GpuCounters>() as u64,
+            size_of::<GpuCounters>() as u64 + band::STATS_BYTES,
             storage,
         )?;
         let collider_prims = make("ba-fluid liquid collider prims", collider_bytes, storage)?;
@@ -590,7 +610,20 @@ impl GpuLiquidSolver {
         };
         let binds = create_bindings(device, &layouts, max_substeps, sort_slots, &bind_ctx);
 
+        let band = if narrow {
+            Some(band::Band::new(
+                &ctx,
+                &grid,
+                &particles,
+                cells,
+                max_particles,
+            )?)
+        } else {
+            None
+        };
+        let resident_bytes = live + band.as_ref().map_or(0, |b| b.allocated_bytes);
         let mut solver = Self {
+            band,
             ctx,
             liquid: domain.liquid,
             domain,
@@ -655,6 +688,10 @@ impl GpuLiquidSolver {
     #[must_use]
     pub fn particle_buffer(&self) -> &wgpu::Buffer {
         &self.particles
+    }
+
+    pub(crate) fn grid_interior(&self) -> Option<&wgpu::Buffer> {
+        self.band.as_ref().map(|b| &b.cells)
     }
 
     pub(crate) fn obstacle_sdf(&self) -> &wgpu::Buffer {
@@ -861,7 +898,10 @@ impl GpuLiquidSolver {
         self.write_pressure_uniforms(dt);
         // The Morton order is rebuilt only on re-sort frames, so those are the
         // only frames whose bitonic uniform slots have to be rewritten.
-        if frame_index.is_multiple_of(SORT_INTERVAL_FRAMES) {
+        if let Some(band) = &self.band {
+            band.prepare(self, dt);
+        }
+        if self.padded_capacity > 1 && frame_index.is_multiple_of(SORT_INTERVAL_FRAMES) {
             self.write_sort_uniforms(self.particle_count, padded);
         }
         self.write_collider_uniforms(colliders, frame_index, substeps, sweep)?;
@@ -884,7 +924,12 @@ impl GpuLiquidSolver {
         if self.liquid.pressure_iters > 0 {
             self.pressure_initialized = true;
         }
-        let counters = self.read_counters()?;
+        let (counters, summary) = self.read_counters()?;
+        let band = self.band.as_ref().map(|_| {
+            let (n, stats) = BandStats::read(summary, self.dx);
+            self.particle_count = n;
+            stats
+        });
         if counters.triangle_count != 0 || counters.active_cell_count != 0 {
             return Err(FluidError::InvalidState(format!(
                 "DRY_WITNESS F{}: {} primary and {} droplet substep hits. Check gate seals and source timing.",
@@ -895,6 +940,12 @@ impl GpuLiquidSolver {
         }
         let max_speed = sanitize_speed(counters.max_speed_fixed);
         let stats = StepStats {
+            band,
+            resident_bytes: self.resident_bytes
+                + self
+                    .mesh_band
+                    .as_ref()
+                    .map_or(0, |b| b[0].size() + b[1].size()),
             substeps,
             requested_substeps,
             // Lane 4 is reserved for the active brick count in gas mode.
@@ -926,6 +977,9 @@ impl GpuLiquidSolver {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ba-fluid-gpu liquid reset"),
             });
+        if let Some(band) = &self.band {
+            encoder.clear_buffer(&band.cells, 0, None);
+        }
         for buffer in [
             &self.particles,
             &self.sort_scratch,
@@ -1076,7 +1130,9 @@ impl GpuLiquidSolver {
             .filter(|region| frame_index < region.through);
         GpuSimParams {
             witness_min: witness.map_or([0.0; 4], |w| [w.min[0], w.min[1], w.min[2], 1.0]),
-            witness_max: witness.map_or([0.0; 4], |w| [w.max[0], w.max[1], w.max[2], 0.0]),
+            witness_max: witness.map_or([0.0, 0.0, 0.0, whitewater.radius_max_m], |w| {
+                [w.max[0], w.max[1], w.max[2], whitewater.radius_max_m]
+            }),
             grid_dims: [
                 self.dims[0],
                 self.dims[1],
@@ -1145,7 +1201,7 @@ impl GpuLiquidSolver {
             ],
             extra: [
                 time_s,
-                self.liquid.sor_omega,
+                whitewater.radius_min_m,
                 adhesion.yield_stress,
                 whitewater.lifetime_s,
             ],
@@ -1351,18 +1407,17 @@ impl GpuLiquidSolver {
             self.face_dims[1].max(1),
             self.face_dims[2].max(1),
         );
-        let particles = (
-            self.particle_count.div_ceil(GRID_WORKGROUP_SIZE).max(1),
-            1,
-            1,
-        );
+        let particles = flat_groups(self.particle_count, GRID_WORKGROUP_SIZE);
         let whitewater = (
             self.whitewater_capacity.div_ceil(WORKGROUP_SIZE).max(1),
             1,
             1,
         );
 
-        let sort_now = self.liquid.enable_morton_sort
+        if let Some(band) = &self.band {
+            encoder.clear_buffer(&band.stats, 0, None);
+        }
+        let sort_now = self.padded_capacity > 1
             && self.particle_count > 1
             && frame_index.is_multiple_of(SORT_INTERVAL_FRAMES);
 
@@ -1410,6 +1465,9 @@ impl GpuLiquidSolver {
                 &self.binds.p2g[sim_index],
                 particles,
             );
+            if let Some(band) = &self.band {
+                band.couple(&mut pass);
+            }
 
             let grid_index = sim_index
                 .saturating_mul(3)
@@ -1443,6 +1501,9 @@ impl GpuLiquidSolver {
             }
 
             self.project(&mut pass);
+            if let Some(band) = &self.band {
+                band.advect(&mut pass);
+            }
 
             dispatch(
                 &mut pass,
@@ -1474,13 +1535,9 @@ impl GpuLiquidSolver {
                 "liquid-shared-drift",
                 &self.pipelines.advect,
                 &self.binds.collider[sim_index],
-                (
-                    self.particle_count
-                        .max(self.whitewater_capacity)
-                        .div_ceil(GRID_WORKGROUP_SIZE)
-                        .max(1),
-                    1,
-                    1,
+                flat_groups(
+                    self.particle_count.max(self.whitewater_capacity),
+                    GRID_WORKGROUP_SIZE,
                 ),
             );
 
@@ -1496,6 +1553,9 @@ impl GpuLiquidSolver {
             }
         }
 
+        if let Some(band) = &self.band {
+            band.rebalance(&mut pass, self.particle_count);
+        }
         if !self.charts.is_empty() {
             let cells = (self.grid.wet_state.size() / 16) as u32;
             dispatch(
@@ -1507,6 +1567,9 @@ impl GpuLiquidSolver {
             );
         }
         drop(pass);
+        if let Some(band) = &self.band {
+            encoder.copy_buffer_to_buffer(&band.stats, 0, &self.counters, 32, band::STATS_BYTES);
+        }
         if !self.charts.is_empty() {
             encoder.copy_buffer_to_buffer(
                 &self.grid.wet_next,
@@ -1524,8 +1587,8 @@ impl GpuLiquidSolver {
     /// only encoder-level command between them is the single copy back into
     /// the particle buffer.
     fn encode_sort(&self, encoder: &mut wgpu::CommandEncoder, padded: u32) {
-        let groups = (padded.div_ceil(WORKGROUP_SIZE).max(1), 1, 1);
-        let reorder_groups = (self.particle_count.div_ceil(WORKGROUP_SIZE).max(1), 1, 1);
+        let groups = flat_groups(padded, WORKGROUP_SIZE);
+        let reorder_groups = flat_groups(self.particle_count, WORKGROUP_SIZE);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("ba-fluid-gpu liquid morton sort"),
@@ -1564,14 +1627,13 @@ impl GpuLiquidSolver {
         }
     }
 
-    /// Reads the 32-byte counter block back to the host.
-    fn read_counters(&self) -> FluidResult<GpuCounters> {
-        let values = self
-            .ctx
-            .read_buffer_typed::<GpuCounters>(&self.counters, 1)?;
-        values.into_iter().next().ok_or_else(|| {
-            FluidError::GpuExecution("liquid counter read-back returned no element".to_string())
-        })
+    /// One readback for both pressure/velocity counters and the marker budget.
+    fn read_counters(&self) -> FluidResult<(GpuCounters, [u32; 16])> {
+        let data = self.ctx.read_buffer_typed::<u32>(&self.counters, 24)?;
+        Ok((
+            bytemuck::pod_read_unaligned(cast_slice(&data[..8])),
+            data[8..].try_into().unwrap(),
+        ))
     }
 
     /// Fills the obstacle field with the analytic far field (`+SDF_FAR`).
@@ -2038,6 +2100,13 @@ fn normalize_particle(mut particle: GpuParticle, default_volume: f32) -> GpuPart
     let active = (flags & 1) != 0;
     particle.c2_flags[3] = f32::from_bits(if active { flags | 1 } else { flags & !1 });
     particle
+}
+
+/// Linearize wide marker passes using the portable 65535-group limit.
+fn flat_groups(count: u32, size: u32) -> (u32, u32, u32) {
+    let groups = count.div_ceil(size).max(1);
+    let y = groups.div_ceil(65535);
+    (groups.div_ceil(y), y, 1)
 }
 
 /// Records one dispatch (pipeline, bind group, workgroup counts) into the
