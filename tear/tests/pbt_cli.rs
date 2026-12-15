@@ -1011,6 +1011,7 @@ enum RefInv {
     SessionList(Vec<String>),
     Extension(Vec<String>),
     Fluid(Vec<String>),
+    Update(Vec<String>),
     Mcp,
     SubHelp,
     Run { cmd: String, args: Vec<String> },
@@ -1029,6 +1030,7 @@ fn inv_of(invocation: &Invocation) -> RefInv {
         Invocation::SessionList(v) => RefInv::SessionList(v.clone()),
         Invocation::Extension(v) => RefInv::Extension(v.clone()),
         Invocation::Fluid(v) => RefInv::Fluid(v.clone()),
+        Invocation::Update(v) => RefInv::Update(v.clone()),
         Invocation::Mcp(_) => RefInv::Mcp,
         Invocation::SubHelp(_) => RefInv::SubHelp,
         Invocation::Run { cmd, args } => RefInv::Run {
@@ -1228,7 +1230,7 @@ fn globals_case() -> Gen<GlobalsCase> {
         let flat = |units: &[Vec<String>], tail: &[String]| -> Vec<String> {
             units.iter().flatten().chain(tail).cloned().collect()
         };
-        let (units, tail, invocation) = match below(src, 7)? {
+        let (units, tail, invocation) = match below(src, 8)? {
             0 => {
                 let cmd = pick(src, &SPECS)?.name.clone();
                 let rest = command_units(src)?;
@@ -1302,6 +1304,15 @@ fn globals_case() -> Gen<GlobalsCase> {
                 vec![vec!["worker".into()], vec!["join".into()], vec!["-".into()]],
                 vec![],
                 RefInv::Worker(vec!["join".into(), "-".into()]),
+            ),
+            6 => (
+                vec![
+                    vec!["update".into()],
+                    vec!["--channel".into(), "dev".into()],
+                    vec!["--check".into()],
+                ],
+                vec![],
+                RefInv::Update(vec!["--channel".into(), "dev".into(), "--check".into()]),
             ),
             _ => (vec![vec!["version".to_string()]], vec![], RefInv::Version),
         };

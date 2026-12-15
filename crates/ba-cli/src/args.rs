@@ -68,6 +68,7 @@ pub enum Invocation {
     SubHelp(&'static str),
     Version,
     Guide,
+    Update(Vec<String>),
     /// "ba describe" / "ba help" (no argument means help).
     Describe(Vec<String>),
     Commands(Vec<String>),
@@ -331,6 +332,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
             Invocation::Describe(rest)
         }
         "guide" => Invocation::Guide,
+        "update" => Invocation::Update(rest),
         "search" => Invocation::Search(rest),
         "daemon" => Invocation::Daemon(rest),
         "session.list" => Invocation::SessionList(rest),
@@ -406,6 +408,13 @@ fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
 pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str> {
     let bare = first.is_none_or(|arg| arg.starts_with('-'));
     Some(match command {
+        "update" => concat!(
+            "Usage: ba update [--channel stable|dev] [--check | --force] [--prefix DIR] [--install-dir DIR]\n",
+            "Verify the signed release checksums and install the latest build for this platform.\n",
+            "--check verifies metadata and reports versions without writing files. --force reinstalls the same version.\n",
+            "Channel: --channel, BAKU_CHANNEL, install.json, then stable. Paths override BAKU_PREFIX and BAKU_INSTALL.\n",
+            "The previous version stays available to running sessions. Restart clients to reload the bundled skill.\n"
+        ),
         "extension" => concat!(
             "Usage: ba extension <install|list|describe|verify|remove> [OPTIONS]\n\n",
             "Manage verified, BLAKE3-locked Baku extensions for a project:\n",

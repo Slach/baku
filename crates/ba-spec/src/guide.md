@@ -359,6 +359,11 @@ physics
   See bake.physics (full) for layers, preroll, stride, materials and playback. No JS mesh arrays needed.
 
 CLI
+  ba update --check verifies signed checksums and compares versions without installing.
+  ba update installs the latest on BAKU_CHANNEL or the installed channel (otherwise stable).
+  Use --channel stable|dev to switch, --force to reinstall. --prefix DIR and --install-dir DIR
+  override BAKU_PREFIX (version tree) and BAKU_INSTALL (command links). See ba update --help.
+
 ```js
 // @input: js <<'END'
 await ba.session.open({path: '/path/to/shot.blend'});

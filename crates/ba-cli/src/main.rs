@@ -16,6 +16,7 @@ mod output;
 mod registry_cmds;
 mod session;
 mod tasks_cmd;
+mod update;
 // The render-farm pairing verbs: CLI-side plumbing only, no farm code in this binary.
 #[cfg(feature = "farm")]
 mod worker;
@@ -80,6 +81,7 @@ fn dispatch(argv: &[String]) -> i32 {
             0
         }
         Invocation::Version => version(),
+        Invocation::Update(args) => update::run(&globals, &args),
         Invocation::Guide => {
             out::print_text(&ba_spec::guide::guide());
             0

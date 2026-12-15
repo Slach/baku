@@ -5,6 +5,11 @@ description: Drive headless Blender 5.3 with Baku (the `ba` CLI). Open a .blend 
 
 # Baku
 
+**Updates (CLI only):** `ba update --check` checks the signed release without writing files.
+Run `ba update` to install, `--channel stable|dev` to switch or `--force` to reinstall.
+For custom locations use `--prefix DIR --install-dir DIR` (`BAKU_PREFIX`, `BAKU_INSTALL`).
+Refresh this skill from `current/skills/baku` after updating.
+
 Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bpy-style JavaScript: `D` is `bpy.data`, `C` is `bpy.context`, no Python). Call commands in the same program with `await ba.<group>.<command>({...})`. Commands act on the live scene; the saved `.blend` is only what `session.open` reads and `session.save` writes.
 
 **Editing a film?** Start with `ba edit help mix` and `ba edit get --project DIR`. Use only native `ba edit` for inspection, mixing, mastering, retakes and verification. No Python or external media tools.
