@@ -448,6 +448,7 @@ jobs:
           bin="$temp/in/build-windows-x64-stage/baku-$RELEASE_VERSION-windows-x64/bin"
           mkdir -p "$temp/work"
           cp "$bin/ba.exe" "$bin/ba-daemon.exe" "$bin/baku.dll" "$temp/work/"
+          cp "$bin/../lib/edit/ba_media.dll" "$temp/work/"
       - name: Sign in to Azure
         if: steps.credentials.outputs.available == 'true'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
