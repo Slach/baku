@@ -48,6 +48,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod band;
+mod multigrid;
 mod optics;
 pub use band::BandStats;
 use bytemuck::{bytes_of, cast_slice};
@@ -262,6 +263,7 @@ struct LiquidBindings {
 /// [`GpuLiquidSolver::step_frame`] once per rendered frame. The device is owned
 /// by the shared [`GpuContext`], so several solvers can run on one GPU.
 pub struct GpuLiquidSolver {
+    multigrid: Option<multigrid::Multigrid>,
     pub(crate) palette: crate::phase::Palette,
     optics: Option<optics::Optics>,
     band: Option<band::Band>,
@@ -517,23 +519,26 @@ impl GpuLiquidSolver {
             )));
         }
 
+        let mg = domain.liquid.pressure_iters > 0 && cells <= 16_777_216;
+        let mg_bytes = if mg { multigrid::bytes(dims) } else { 0 };
         let resident_bytes = face_fixed_bytes
-            .saturating_add(if narrow {
-                band::bytes(cells_u64, u64::from(max_particles))
-            } else {
-                0
-            })
-            .saturating_add(texels * 36 + chart_bytes)
-            .saturating_add(face_vec_bytes.saturating_mul(3))
-            .saturating_add(cell_vec_bytes.saturating_mul(2))
-            .saturating_add(cell_scalar_bytes + tile_bytes + 32)
-            .saturating_add(particle_bytes)
-            .saturating_add(scratch_bytes)
-            .saturating_add(key_bytes)
-            .saturating_add(whitewater_bytes)
-            .saturating_add(collider_bytes)
-            .saturating_add(uniform_bytes)
-            .saturating_add(size_of::<GpuCounters>() as u64 + band::STATS_BYTES);
+            + mg_bytes
+                .saturating_add(if narrow {
+                    band::bytes(cells_u64, u64::from(max_particles))
+                } else {
+                    0
+                })
+                .saturating_add(texels * 36 + chart_bytes)
+                .saturating_add(face_vec_bytes.saturating_mul(3))
+                .saturating_add(cell_vec_bytes.saturating_mul(2))
+                .saturating_add(cell_scalar_bytes + tile_bytes + 32)
+                .saturating_add(particle_bytes)
+                .saturating_add(scratch_bytes)
+                .saturating_add(key_bytes)
+                .saturating_add(whitewater_bytes)
+                .saturating_add(collider_bytes)
+                .saturating_add(uniform_bytes)
+                .saturating_add(size_of::<GpuCounters>() as u64 + band::STATS_BYTES);
         let budget = domain.memory_budget.max_vram_bytes;
         if resident_bytes > budget {
             return Err(FluidError::MemoryBudgetExceeded {
@@ -663,8 +668,11 @@ impl GpuLiquidSolver {
         } else {
             None
         };
-        let resident_bytes = live + band.as_ref().map_or(0, |b| b.allocated_bytes);
+        let resident_bytes = live + mg_bytes + band.as_ref().map_or(0, |b| b.allocated_bytes);
         let mut solver = Self {
+            multigrid: mg
+                .then(|| multigrid::Multigrid::new(&ctx, &grid, &uniforms.pressure, dims))
+                .transpose()?,
             optics: if palette.mixed() || domain.liquid.uses_foam() {
                 Some(optics::Optics::new(&ctx)?)
             } else {
@@ -1576,11 +1584,15 @@ impl GpuLiquidSolver {
                 &self.binds.size_tiles,
                 (1, 1, 1),
             );
-            pass.set_pipeline(&self.pipelines.solve_tiles);
-            for _ in 0..self.liquid.pressure_iters / self.local_iterations() {
-                for colour in 0..2 {
-                    pass.set_bind_group(0, &self.binds.pressure[colour], &[]);
-                    pass.dispatch_workgroups_indirect(&self.grid.tile_args, colour as u64 * 16);
+            if let Some(mg) = &self.multigrid {
+                mg.project(pass, self.liquid.pressure_iters);
+            } else {
+                pass.set_pipeline(&self.pipelines.solve_tiles);
+                for _ in 0..self.liquid.pressure_iters / self.local_iterations() {
+                    for colour in 0..2 {
+                        pass.set_bind_group(0, &self.binds.pressure[colour], &[]);
+                        pass.dispatch_workgroups_indirect(&self.grid.tile_args, colour as u64 * 16);
+                    }
                 }
             }
             dispatch(
