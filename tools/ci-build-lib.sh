@@ -27,7 +27,7 @@ mkdir -p "$src"
 
 echo "lib recipe key sha256 ${LIB_RECIPE_KEY:-not set (local build)}"
 # Never reuse a prepared developer tree in a release. build-blender.sh installs both
-# verified archives, including the Linux codec SDK used below.
+# verified archives, including the codec SDK used below.
 [ ! -e "$src/blender" ] || { echo "Expected a clean $src/blender" >&2; exit 1; }
 libs="$src/blender/lib/$platform"
 
@@ -47,14 +47,12 @@ BLENDER_SRC_ROOT="$src" BLENDER_DIR="$src/blender" BLENDER_LIBDIR="" \
   JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN)}" \
   "$here/build-blender.sh"
 
+# Link the edit runtime on both Unix platforms while the pinned static
+# archives still exist. The workflow caches the whole install, not the SDK.
+BAKU_EDIT_FFMPEG="$libs/ffmpeg" "$here/build-edit-codecs.sh" "$install/edit"
+
 # The tree CI uploads must be the tree the gate passed: the builder ran the fail-closed gate after
 # install, and this run repeats it read-only against the prefix (BAKU_SCAN_ONLY=1 writes nothing).
 # It is the same check a developer runs, so a prefix that changed after the build, or an install
 # whose required libraries/ABI exports are not there, fails here instead of in the release gate.
 BAKU_SCAN_ONLY=1 BAKU_LIB_DIR="$install" "$here/build-blender.sh"
-
-# The Linux release's source tree (including the pinned codec archives)
-# is removed before the Rust binaries build. Link the opt-in SDK here.
-if [ "$platform" = linux_x64 ]; then
-  BAKU_EDIT_FFMPEG="$libs/ffmpeg" "$here/build-edit-codecs.sh" "$install/edit"
-fi

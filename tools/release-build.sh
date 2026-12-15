@@ -7,6 +7,7 @@
 #   lib/                     the lib tree: libbaku, Blender's libraries in lib/lib (OpenUSD
 #                            included) and its data dir (5.3/: datafiles, Cycles kernels; no
 #                            Python)
+#   lib/edit/                private FFmpeg 8 runtime loaded by ba edit
 #   lib/license/             third-party attribution, including the vendored ufbx license
 #   skills/baku/             the agent skill (.opencode/skills/baku), which the README's setup
 #                            has agents copy
@@ -14,10 +15,10 @@
 # into <out>/baku-<version>-<platform>.tar.zst (Linux) or .tar.xz (macOS, whose tar reads no zstd).
 # It refuses the package when any executable or library in it searches an absolute directory for
 # libraries, when (Linux) one needs a newer glibc or libstdc++ than RHEL 8's (Blender's own floor:
-# glibc 2.28), when a required library (libbaku, lib/libusd_ms, lib/libbf_intern_ktx_bridge) is
+# glibc 2.28), when a required library (including edit/libba_media) is
 # missing from its exact runtime path, is empty or not an ELF/Mach-O object, or does not export
 # the ABI symbols it is loaded for (a 0-byte decoy with the right name used to pass), when fewer
-# than five binaries were inspected at all (nothing inspected is a failure, not a pass), when
+# than six binaries were inspected at all (nothing inspected is a failure, not a pass), when
 # any ELF/Mach-O file carries a Python/boost::python symbol or links a versioned libpython (or
 # Python.framework), when (Linux) libbaku or libusd_ms links X11/GL/OpenGL/Vulkan or has an
 # unresolved dependency, when it carries CPython at all (a 5.3/python tree, a libpython, a .py,
@@ -30,8 +31,7 @@
 # negative controls (symbol, dependency, payload and required-library matchers, plus a real
 # binary when one is given, or BA_PYTHON_CONTROL): the positives prove detections still fire (a
 # stock Python-linked libusd_ms.so must be caught), the negatives prove the gate refuses a
-# package that ships three 0-byte files named libbaku.so, libusd_ms.so and
-# libbf_intern_ktx_bridge.so instead of the libraries, so a gate that inspects zero binaries can
+# package that ships 0-byte files instead of the libraries, so a gate that inspects zero binaries can
 # never pass. Both have to hold for --verify-gates to exit 0.
 #
 # usage: tools/release-build.sh <out>
@@ -53,7 +53,7 @@ PY_DEP_DYLIB_RE='libpython[0-9.]*\.dylib|/Python\.framework/'
 BANNED_SO_RE='NEEDED.*\[(libX11|libGLX|libGL\.|libOpenGL)'
 # Exact runtime paths inside the lib tree (the flat WITH_BAKU_LIB install layout: the shim at the
 # lib root, OpenUSD and the native KTX bridge under lib/).
-REQUIRED_LIBS=(libbaku lib/libusd_ms lib/libbf_intern_ktx_bridge)
+REQUIRED_LIBS=(libbaku lib/libusd_ms lib/libbf_intern_ktx_bridge edit/libba_media)
 
 bad=""
 add_bad() {
@@ -97,6 +97,7 @@ check_required_lib() {
     libbaku)                     req='^ba_init$ ^ba_abi_manifest$' ;;
     lib/libusd_ms)               req='UsdStage' ;;
     lib/libbf_intern_ktx_bridge) req='^decodeFromFile$ ^encodeToFile$' ;;
+    edit/libba_media)            req='^avcodec_version$ ^avformat_version$ ^avutil_version$' ;;
     *)                           req='' ;;
   esac
   if [ ! -e "${path}" ]; then
@@ -117,6 +118,13 @@ check_required_lib() {
   fi
   case "${platform}" in
     darwin-arm64)
+      if [ "$rel" = edit/libba_media ]; then
+        # A cache hit bypasses the codec linker. Reject a wrong-architecture
+        # object, an executable or a link even if it exports the same symbols.
+        [ ! -L "$path" ] && [ "$(lipo -archs "$path")" = arm64 ] &&
+          [[ "$(file -b "$path")" == "Mach-O 64-bit dynamically linked shared library arm64"* ]] ||
+          { add_bad "$label is not a regular arm64 Mach-O dylib"; return 1; }
+      fi
       if ! dump="$(nm -g "${path}" 2>&1)"; then
         add_bad "${rel}: nm -g failed: $(printf '%s' "${dump}" | sed -n '1p')"
         return 1
@@ -291,17 +299,16 @@ verify_gates() {
   bad="$saved"
   rm -rf "$tmp"
 
-  # Negative control: the three required libraries as 0-byte files with the right names at the
+  # Negative control: all required libraries as 0-byte files with the right names at the
   # right paths. The name-only required-library check this replaces inspected 0 ELF/Mach-O files
   # and passed exactly such a tree ("libbaku, libusd_ms and bf_intern_ktx_bridge present"). The
   # gate must refuse it, and the refusal must come from its own decision, not from a crashed
   # helper: both are checked here.
   fake="$(mktemp -d)"
   fake_ext="$(shlib_ext)"
-  mkdir -p "$fake/lib"
-  : > "$fake/libbaku.$fake_ext"
-  : > "$fake/lib/libusd_ms.$fake_ext"
-  : > "$fake/lib/libbf_intern_ktx_bridge.$fake_ext"
+  local rel required=${#REQUIRED_LIBS[@]}
+  mkdir -p "$fake/lib" "$fake/edit"
+  for rel in "${REQUIRED_LIBS[@]}"; do : > "$fake/$rel.$fake_ext"; done
   saved="$bad"
   bad=""
   check_required_binaries "$fake" 2>/dev/null
@@ -310,13 +317,13 @@ verify_gates() {
   # The decision itself must be a non-zero status, taken in a clean subshell: 0-byte files may
   # never be "present" libraries, however many the tree holds.
   if ( bad=""; check_required_binaries "$fake" >/dev/null 2>&1; gate_accepts ); then
-    echo "  FAILED: the required-library gate accepted three 0-byte fake libraries (its decision returned success, $n/3 finding(s))" >&2
+    echo "  FAILED: the required-library gate accepted 0-byte libraries ($n/$required findings)" >&2
     failures=$((failures + 1))
-  elif [ "$n" -lt 3 ]; then
-    echo "  FAILED: three 0-byte fake libraries produced only $n/3 required-library finding(s)" >&2
+  elif [ "$n" -lt "$required" ]; then
+    echo "  FAILED: 0-byte libraries produced only $n/$required required-library findings" >&2
     failures=$((failures + 1))
   else
-    echo "  ok: 0-byte fake libbaku.$fake_ext, libusd_ms.$fake_ext and libbf_intern_ktx_bridge.$fake_ext rejected ($n required-library finding(s); the gate's decision is a non-zero failure)"
+    echo "  ok: all $required empty .$fake_ext libraries rejected, including edit/libba_media"
   fi
   rm -rf "$fake"
 
@@ -421,8 +428,6 @@ done < <(find "$pkg" -type l)
 elves=0
 machos=0
 if [ "$platform" = linux-x64 ]; then
-  [ -f "$pkg/lib/edit/libba_media.so" ] && [ -s "$pkg/lib/edit/libba_media.so" ] ||
-    die "missing or empty lib/edit/libba_media.so in Linux package"
   newest() { tr ' ' '\n' | { grep -o "^$1[0-9.]*[0-9]" || true; } | sed "s/^$1//" | sort -uV | tail -1; }
   newer() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" != "$2" ]; }
   while IFS= read -r file; do
@@ -475,10 +480,11 @@ fi
 
 # A package that produced no binaries (or fewer than its required libraries plus the two
 # executables) must never pass: zero inspected is a failure, not "nothing to complain about".
+minimum=$((2 + ${#REQUIRED_LIBS[@]}))
 if [ "$platform" = linux-x64 ]; then
-  [ "$elves" -ge 5 ] || add_bad "only $elves ELF file(s) inspected in the package (at least 5 required: ba, ba-daemon, libbaku, libusd_ms, bf_intern_ktx_bridge)"
+  [ "$elves" -ge "$minimum" ] || add_bad "only $elves ELF files inspected (at least $minimum required)"
 else
-  [ "$machos" -ge 5 ] || add_bad "only $machos Mach-O file(s) inspected in the package (at least 5 required: ba, ba-daemon, libbaku, libusd_ms, bf_intern_ktx_bridge)"
+  [ "$machos" -ge "$minimum" ] || add_bad "only $machos Mach-O files inspected (at least $minimum required)"
 fi
 
 # Required libraries, then the Python-free gate over every binary and the whole tree.

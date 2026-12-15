@@ -16,13 +16,11 @@ test adapters depend on the command layer.
 
 ## Build and use
 
-Prebuilt **movie codecs ship on Linux x86-64 only**. Project editing and
-history do not load them. For movie work on macOS or Windows, supply a
-matching `libba_media.dylib` or `ba_media.dll` through an absolute
-`BAKU_EDIT_LIB_DIR`, or build and verify the movie on Linux x86-64.
-The build script supports Linux and macOS, not Windows. Linux x86-64 CI
-links a private media library under `lib/edit` from the pinned FFmpeg 8
-archives before discarding the SDK. A standalone Linux build can use:
+Linux x86-64 and macOS arm64 release builds link a private movie codec
+library under `lib/edit` from the pinned FFmpeg 8 archives before discarding
+the SDK. Project editing and history do not load it. For Windows movie
+work, supply a matching `ba_media.dll` through an absolute `BAKU_EDIT_LIB_DIR`.
+A standalone Linux build can use:
 
 ```sh
 export BAKU_EDIT_FFMPEG="$HOME/src/blender/lib/linux_x64/ffmpeg"

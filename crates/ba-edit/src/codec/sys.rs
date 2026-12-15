@@ -184,13 +184,13 @@ fn bundle_error(path: &std::path::Path) -> String {
         ("linux", "x86_64") => {
             "Reinstall the Linux x86-64 package or set BAKU_EDIT_LIB_DIR to an absolute directory containing the FFmpeg 8 edit bundle."
         }
-        ("macos", _) => {
-            "The macOS package does not ship libba_media.dylib. Build and verify movies on Linux x86-64 or supply a matching macOS bundle via BAKU_EDIT_LIB_DIR."
+        ("macos", "aarch64") => {
+            "Install the latest macOS arm64 package or set BAKU_EDIT_LIB_DIR to an absolute directory containing libba_media.dylib (FFmpeg 8)."
         }
         ("windows", _) => {
-            "The Windows package does not ship ba_media.dll. Build and verify movies on Linux x86-64 or supply a matching Windows bundle via BAKU_EDIT_LIB_DIR."
+            "The Windows package does not ship ba_media.dll. Build and verify movies on Linux x86-64 or macOS arm64, or supply a matching Windows bundle via BAKU_EDIT_LIB_DIR."
         }
-        _ => "Prebuilt edit codecs are currently available on Linux x86-64 only.",
+        _ => "Prebuilt edit codecs are available on Linux x86-64 and macOS arm64.",
     };
     format!(
         "Cannot load Baku Edit movie codecs at {}. {hint}",
