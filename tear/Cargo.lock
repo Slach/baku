@@ -339,6 +339,7 @@ version = "0.4.30"
 dependencies = [
  "bytemuck",
  "glam",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "wgpu",
 ]
@@ -423,6 +424,7 @@ dependencies = [
  "blake3",
  "blender-sys",
  "crc32fast",
+ "glam",
  "hound",
  "image",
  "libc",

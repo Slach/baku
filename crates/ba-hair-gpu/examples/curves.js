@@ -1,19 +1,26 @@
 // Run with ba script in an empty scene. Supply the same rest packet as bake.
-// This displays the solved guide layer in head space. Production children use
-// two indexed reads and their stored interpolation weight instead of Index.
+// Guide positions only. Production followers consume the accompanying
+// director cache and sparse sliding corrections, not positional offsets.
 const data = JSON.parse(fs.read(params.input))
 const cache = fs.stat(params.cache)
+const n = data.segments + 1
+if (![17, 33, 65, 129].includes(n) || !Number.isFinite(data.fps) || data.fps < 12 || data.fps > 240) {
+  throw Error('Explicit frame rate and arc resolution required')
+}
 const count = data.points.length
 const frames = data.frames.length
 const scale = data.scale ?? 1
-if (!count || count % 33 || !frames || cache.bytes !== 32 + count * 12 * frames) {
-  throw Error('Expected a matching 32-segment PC2 guide cache')
+if (!count || count % n || !frames || cache.bytes !== 32 + count * 12 * frames) {
+  throw Error('Expected a matching PC2 guide cache')
 }
+const manifest = JSON.parse(fs.read(params.cache + '.json'))
+if (manifest.schema !== 'baku.rod-cache/2' || manifest.guides * n !== count || manifest.frames !== frames ||
+    manifest.segments + 1 !== n || manifest.fps !== data.fps || Math.abs(manifest.scale - scale) > .000001) throw Error('Stale PC2 descriptor')
 const geometry = D.hair_curves.new('Solved guides')
-geometry.add_curves(Array.from({length: count / 33}, () => 33))
+geometry.add_curves(Array.from({length: count / n}, () => n))
 const position = Float32Array.from(data.points.flat(), v => v / scale)
 geometry.attributes.get('position').data.foreach_set('vector', position)
-const radius = Float32Array.from({length: count}, (_, i) => 0.000012 + 0.000043 * (1 - (i % 33) / 32))
+const radius = Float32Array.from({length: count}, (_, i) => 0.000012 + 0.000043 * (1 - (i % n) / (n - 1)))
 geometry.attributes.new('radius', 'FLOAT', 'POINT').data.foreach_set('value', radius)
 const material = D.materials.new('Guide fibres')
 material.use_nodes = true
@@ -63,8 +70,8 @@ hair.modifiers.new('Guide positions', 'NODES').node_group = tree
 const scene = C.scene
 scene.frame_start = 1
 scene.frame_end = frames
-scene.render.fps = data.fps ?? 24
-scene.render.fps_base = 1
+scene.render.fps = Math.round(data.fps)
+scene.render.fps_base = scene.render.fps / data.fps
 scene.frame_set(1)
 const samples = []
 let ms = 0
@@ -73,9 +80,9 @@ for (let f = 1; f <= frames; f++) {
   scene.frame_set(f)
   const h = hair.evaluated_get(C.evaluated_depsgraph_get()).data
   ms += Date.now() - t
-  if (h.points.length !== count || h.curves.length !== count / 33) throw Error('Changing guide topology')
+  if (h.points.length !== count || h.curves.length !== count / n) throw Error('Changing guide topology')
   const point = h.points[count - 1].position
   samples.push(Array.from(point))
 }
 scene.frame_set(1)
-return {guides: count / 33, frames, evalMsPerFrame: ms / frames, lastTip: samples}
+return {guides: count / n, frames, evalMsPerFrame: ms / frames, lastTip: samples}

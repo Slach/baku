@@ -10,11 +10,16 @@ pub struct PointCache<W> {
 }
 
 impl<W: Write> PointCache<W> {
-    pub fn new(mut out: W, guides: usize, frames: u32) -> Result<Self, Error> {
+    pub fn new(out: W, guides: usize, frames: u32) -> Result<Self, Error> {
         if !(1..=MAX_GUIDES).contains(&guides) || frames == 0 || frames > i32::MAX as u32 {
             return Err(Error::Invalid("invalid PC2 dimensions"));
         }
-        let count = guides * POINTS;
+        Self::new_points(out, guides * POINTS, frames)
+    }
+    pub fn new_points(mut out: W, count: usize, frames: u32) -> Result<Self, Error> {
+        if !(1..=MAX_GUIDES * 128 * 3).contains(&count) || frames == 0 || frames > i32::MAX as u32 {
+            return Err(Error::Invalid("invalid PC2 shape"));
+        }
         out.write_all(b"POINTCACHE2\0")?;
         for x in [1u32, count as u32, 0, 1f32.to_bits(), frames] {
             out.write_all(&x.to_le_bytes())?;
@@ -47,5 +52,53 @@ impl<W: Write> PointCache<W> {
         }
         self.out.flush()?;
         Ok(self.out)
+    }
+}
+
+/// Bind the ordered material stream to its input packet. Byte count or
+/// PC2 dimensions alone cannot distinguish equal-size actors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheKey {
+    pub request: [u8; 32],
+    pub data: [u8; 32],
+    pub points: u32,
+    pub frames: u32,
+}
+impl CacheKey {
+    pub fn inspect(packet: &[u8], file: &[u8]) -> Result<Self, Error> {
+        use sha2::{Digest, Sha256};
+        if file.len() < 32 || &file[..12] != b"POINTCACHE2\0" {
+            return Err(Error::Invalid("wrong cache signature"));
+        }
+        let word = |k: usize| u32::from_le_bytes(file[k..k + 4].try_into().unwrap());
+        let (points, frames) = (word(16), word(28));
+        if word(12) != 1
+            || word(20) != 0
+            || word(24) != 1f32.to_bits()
+            || points == 0
+            || frames == 0
+            || frames > i32::MAX as u32
+            || points as usize > MAX_GUIDES * 128 * 3
+            || 32 + u64::from(points) * 12 * u64::from(frames) != file.len() as u64
+            || file[32..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|v| !f32::from_le_bytes(*v).is_finite())
+        {
+            return Err(Error::Invalid("invalid or nonfinite PC2 payload"));
+        }
+        Ok(Self {
+            request: Sha256::digest(packet).into(),
+            data: Sha256::digest(file).into(),
+            points,
+            frames,
+        })
+    }
+    pub fn verify(&self, packet: &[u8], file: &[u8]) -> Result<(), Error> {
+        if &Self::inspect(packet, file)? != self {
+            return Err(Error::Invalid("take identity mismatch"));
+        }
+        Ok(())
     }
 }

@@ -1,4 +1,4 @@
-//! Portable motion probes, with no prebuilt rig, cache or installation needed.
+//! Self-contained perturbations. Use a calibrated actor export for filming.
 use anyhow::{Result, ensure};
 use ba_hair_gpu::{MAX_GUIDES, POINTS, SEGMENTS};
 use serde_json::json;
@@ -7,70 +7,79 @@ use std::{
     io::BufWriter,
 };
 fn smooth(t: f32) -> f32 {
-    let t = t.clamp(0., 1.);
-    t * t * (3. - 2. * t)
+    let x = t.clamp(0., 1.);
+    x * x * (3. - 2. * x)
 }
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let case = args.next().unwrap_or("gust".into());
-    let n = args.next().as_deref().unwrap_or("500").parse::<usize>()?;
-    ensure!((1..=MAX_GUIDES).contains(&n), "invalid guide count");
+    let count = args.next().as_deref().unwrap_or("500").parse::<usize>()?;
+    ensure!((1..=MAX_GUIDES).contains(&count), "invalid guide count");
     ensure!(
-        matches!(case.as_str(), "whip" | "spin" | "coils" | "gust" | "collar"),
-        "expected whip, spin, coils, gust or collar"
+        matches!(
+            case.as_str(),
+            "whip" | "spin" | "coils" | "gust" | "collar" | "hang" | "tie"
+        ),
+        "expected whip, spin, coils, gust, collar, hang or tie"
     );
+    let tied = matches!(case.as_str(), "whip" | "spin" | "tie");
     let coil = case == "coils";
-    let mut points = Vec::with_capacity(n * POINTS);
-    for i in 0..n {
-        let a = (i as f32) * 2.399963;
-        let sign = (i % 24) as f32 / 11.5 - 1.;
+    let hang = case == "hang";
+    let mut points = Vec::with_capacity(count * POINTS);
+    for i in 0..count {
+        let a = i as f32 * 2.399963;
+        let r = 0.0101 * ((i as f32 + 0.5) / count as f32).sqrt();
+        let length = 0.30 + 0.022 * a.sin();
         for j in 0..POINTS {
             let u = j as f32 / SEGMENTS as f32;
             let p = if coil {
-                let angle = a + TAU * 3. * u;
+                let phi = a + TAU * 3. * u;
                 let radius = 0.0065 + 0.0015 * (a * 2.).sin();
                 [
-                    0.110 * a.cos() + radius * angle.cos(),
-                    0.23 + 0.039 * a.sin() + radius * angle.sin(),
+                    0.110 * a.cos() + radius * phi.cos(),
+                    0.23 + 0.039 * a.sin() + radius * phi.sin(),
                     0.075 - 0.202 * u,
                 ]
-            } else if case == "spin" || case == "whip" {
-                [
-                    0.012 * a.cos() + 0.036 * u * (a + u).sin(),
-                    0.178 + 0.11 * (1. - (-6. * u).exp()) + 0.024 * u * a.sin(),
-                    0.076 - (0.316 + 0.043 * a.cos()) * u * u,
-                ]
+            } else if tied {
+                let arc = if j <= 15 {
+                    0.002 * j as f32
+                } else {
+                    0.03 + (length - 0.03) * (j - 15) as f32 / 17.
+                };
+                [r * a.cos(), 0.188 + r * a.sin(), 0.046 - arc]
+            } else if hang {
+                [0.32 * u, 0., 0.]
             } else {
-                [
-                    0.115 * sign + 0.024 * u * (a + 5. * u).cos(),
-                    0.197 + 0.074 * u + 0.009 * (a + 6. * u).sin(),
-                    0.003 - (0.304 + 0.035 * a.sin()) * u,
-                ]
+                let b = (i % 64) as f32 / 31.5 - 1.;
+                [0.112 * b, 0.189 + 0.007 * a.sin(), 0.003 - length * u]
             };
             points.push(p);
         }
     }
     let frames:Vec<_>=(0..120).map(|i|{
-   let t=i as f32;
-   let yaw=match case.as_str(){
-    "whip"=>PI*smooth((t-12.)/8.),
-    "spin"=>6.*PI*((t-12.)/24.).clamp(0.,1.),
-    "collar"=>1.02*(TAU*t/56.).sin(),
-    _=>0.42*(0.07*t).sin()
-   };
-   let pulse=if case=="gust"{14.}else if coil{5.}else{4.};
-   let gust=pulse*smooth((t-10.)/15.)*(1.-smooth((t-60.)/10.))+2.*smooth((t-60.)/10.);
-   let x=0.026*(0.09*t).cos();
-   let y=0.012*(0.11*t).sin();
-   let lift=if case=="collar"{0.038*(1.+(t*0.16).sin())}else{0.};
-   let spheres=[[x-0.07*yaw.sin(),y+0.07*yaw.cos(),0.004,0.078],[x,0.070,-0.143,0.053],[0.,0.071,-0.344,0.123],[0.142,0.088,-0.298+lift,0.09],[-0.142,0.087,-0.298+lift,0.09],[0.,0.091,-0.215+lift*0.56,0.071]];
-   json!({"origin":[x,y,0.0],"rotation":[0.0,0.0,(yaw*0.5).sin(),(yaw*0.5).cos()],"spheres":spheres,
-       "wind":[gust*(t*0.115).cos(),gust*(t*0.115).sin()*0.25,1.15*(t*0.33).sin()]})
+  let t=i as f32;
+  let yaw=match case.as_str(){
+   "whip"=>PI*smooth((t-12.)/8.),
+   "spin"=>6.*PI*((t-12.)/24.).clamp(0.,1.),
+   "collar"=>0.2*(TAU*t/56.).sin(),
+   "coils"=>0.38*(t*0.073).sin(),
+   _=>0.
+  };
+  let wind=if case=="gust"{14.*smooth((t-10.)/15.)*(1.-smooth((t-60.)/10.))+2.*smooth((t-60.)/10.)}else{0.};
+  let mut spheres=vec![];
+  if case=="collar"{
+   for sign in [-1.,1.]{
+    spheres.push([sign*0.09,0.086+0.0296*(t*0.094).sin(),-0.216+0.038*(1.+(t*0.16).sin()),0.090]);
+   }
+  }
+  json!({"origin":[0.,0.,0.],"rotation":[0.,0.,(yaw*0.5).sin(),(yaw*0.5).cos()],"wind":[wind,0.,0.],"spheres":spheres})
  }).collect();
-    let mut packet = json!({"points":points,"frames":frames,"pre":24,"substeps":5,"margin":0.016});
+    let mut packet = json!({"points":points,"frames":frames,"segments":SEGMENTS,"fps":24,"pre":120,"substeps":if tied{36}else{10},"iterations":if tied{26}else{9},"settle":tied,"straight":!coil,"margin":0.0018,"population":50000./count as f32,"viscosity":3.5,"exposure":if hang{0.}else{0.08}});
+    if tied {
+        packet["tie"] = json!({"center":[0.,0.188,0.046],"radius":0.01055,"angle":65});
+    }
     if coil {
         packet["roll"] = json!(0.072);
-        packet["bend"] = json!(0.00000065);
     }
     serde_json::to_writer(BufWriter::new(std::io::stdout().lock()), &packet)?;
     Ok(())

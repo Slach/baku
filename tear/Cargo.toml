@@ -32,6 +32,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 ba-edit = { path = "../crates/ba-edit" }
 ba-fluid-gpu = { path = "../crates/ba-fluid-gpu" }
 ba-hair-gpu = { path = "../crates/ba-hair-gpu" }
+glam = "0.30"
 ba-frames = { path = "../crates/ba-frames" }
 blender-sys = { path = "../crates/blender-sys" }
 anyhow = "1"

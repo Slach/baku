@@ -4,10 +4,15 @@
 
 #![forbid(unsafe_code)]
 mod cache;
+mod contact;
+mod mechanics;
+pub mod reference;
 mod solver;
-pub use cache::PointCache;
+pub use cache::{CacheKey, PointCache};
+pub use contact::*;
 use glam::{Quat, Vec3};
-pub use solver::{Frame, Solver};
+pub use mechanics::*;
+pub use solver::{Diagnostics, Frame, Solver};
 
 /// One invocation per edge and one workgroup per open strand.
 pub const SEGMENTS: usize = 32;
@@ -86,7 +91,7 @@ impl Pose {
 }
 
 /// Head-local rest curve and the rest roll of the cross-section at each edge.
-/// Roll is an angle in radians relative to the parallel-transported frame.
+/// Each roll is an incremental axial angle in radians, after parallel transport.
 #[derive(Clone, Debug)]
 pub struct Guide {
     pub points: [[f32; 3]; POINTS],
@@ -132,53 +137,6 @@ impl Guide {
             prev = next;
             delta.to_array()
         }))
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Settings {
-    pub fps: f32,
-    pub substeps: u32,
-    /// Compliances normalized by the segment inertia, in s².
-    pub bend: f32,
-    pub twist: f32,
-    pub drag: f32,
-    /// Friction and attraction from the cell velocity and centroid.
-    pub friction: f32,
-    pub cohesion: f32,
-    /// Additional proxy clearance, metres.
-    pub margin: f32,
-}
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            fps: 24.,
-            substeps: 5,
-            bend: 0.000026,
-            twist: 0.,
-            drag: 3.6,
-            friction: 0.17,
-            cohesion: 7.,
-            margin: 0.016,
-        }
-    }
-}
-impl Settings {
-    pub fn validate(&self) -> Result<(), Error> {
-        if !(12.0..=240.).contains(&self.fps)
-            || !(1..=24).contains(&self.substeps)
-            || !(0.0..=0.1).contains(&self.bend)
-            || !(0.0..=0.1).contains(&self.twist)
-            || !(0.0..=30.).contains(&self.drag)
-            || !(0.0..=1.).contains(&self.friction)
-            || !(0.0..=1000.).contains(&self.cohesion)
-            || !(0.0..=0.05).contains(&self.margin)
-        {
-            return Err(Error::Invalid(
-                "invalid clock, material or collision parameters",
-            ));
-        }
-        Ok(())
     }
 }
 
