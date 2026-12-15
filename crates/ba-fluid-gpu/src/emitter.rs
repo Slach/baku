@@ -404,6 +404,58 @@ impl LiquidEmitter {
             return Ok(Vec::new());
         }
 
+        // Treat the prescribed velocity as nozzle-relative. Integrating
+        // successive cumulative budgets rather than independently rounding
+        // counts carries fractional marker debt across ticks. Rejection
+        // does not turn into an unphysical catch-up burst.
+        if self.continuous
+            && domain.liquid.metered_inlet
+            && let LiquidEmitterShape::Jet {
+                origin,
+                direction,
+                radius,
+            } = self.shape
+        {
+            let axis = normalize_or(direction, [0., 0., 1.]);
+            let velocity = geometry.limit_velocity(self.initial_velocity);
+            let speed =
+                (velocity[0] * axis[0] + velocity[1] * axis[1] + velocity[2] * axis[2]).max(0.);
+            let length = speed * domain.frame_dt();
+            let per_tick = std::f64::consts::PI * f64::from(radius).powi(2) * f64::from(length)
+                / f64::from(geometry.rest_volume);
+            let elapsed = f64::from(frame - self.start_frame);
+            let n = (((elapsed + 1.) * per_tick).round() - (elapsed * per_tick).round()) as usize;
+            let count = n.min(max_to_emit).min(geometry.capacity);
+            let mut out = Vec::with_capacity(count.min(65536));
+            let ctx = SeedCtx {
+                seed,
+                jitter: self.jitter,
+                mass: geometry.mass_for(self.particles_per_cell),
+            };
+            let (u, v) = orthonormal_basis(axis);
+            // Equal-area disk and a stratified swept interval. The source
+            // origin is the upstream plane, one tick behind the visible lip.
+            // A Kronecker lattice admits a non-cubic number of markers.
+            let rotation = ctx.unit(0, 1) * ctx.jitter;
+            for i in 0..count {
+                let q = (i as f64 + 0.5) / count as f64;
+                let r = radius
+                    * ((q + f64::from(ctx.unit(i, 0) - 0.5) * f64::from(ctx.jitter) / count as f64)
+                        as f32)
+                        .sqrt();
+                let theta = TAU * ((i as f64 * 0.618033988749895).fract() as f32 + rotation);
+                let axial = length
+                    * ((i as f64 * 0.4142135623730951).fract() as f32
+                        + ctx.unit(0, 2) * ctx.jitter)
+                        .fract();
+                let (sin, cos) = theta.sin_cos();
+                let p = std::array::from_fn(|k| {
+                    origin[k] + axis[k] * axial + r * (cos * u[k] + sin * v[k])
+                });
+                push_particle(&mut out, &geometry, ctx.mass, p, self.initial_velocity);
+            }
+            return Ok(out);
+        }
         let mesh = match &self.shape {
             LiquidEmitterShape::MeshSurface {
                 vertices,
@@ -2516,6 +2568,53 @@ mod tests {
             let decoded: GasEmitterShape =
                 serde_json::from_str(&json).expect("deserialize gas shape");
             assert_eq!(decoded, shape);
+        }
+    }
+}
+
+#[cfg(test)]
+mod metered_nozzle {
+    use super::*;
+    #[test]
+    fn constant_flow_carries_fractional_lots_across_clocks() {
+        for fps in [74, 148, 296] {
+            let mut d = DomainConfig {
+                resolution: [88; 3],
+                domain_min: [-0.055; 3],
+                domain_max: [0.055; 3],
+                fps: fps as f32,
+                ..Default::default()
+            };
+            d.liquid.metered_inlet = true;
+            let mut e = LiquidEmitter {
+                id: "low".into(),
+                enabled: true,
+                start_frame: 0,
+                end_frame: None,
+                continuous: true,
+                phase: None,
+                particles_per_cell: 5,
+                jitter: 0.6,
+                initial_velocity: [0., 0., -0.3746],
+                shape: LiquidEmitterShape::Jet {
+                    origin: [0.; 3],
+                    direction: [0., 0., -1.],
+                    radius: 0.0049,
+                },
+            };
+            let mut total = 0.;
+            for i in 0..fps {
+                for p in e.emit_particles(&d, i, i.into(), 5000).unwrap() {
+                    total += f64::from(p.vel_vol[3]);
+                }
+            }
+            let expected = std::f64::consts::PI * 0.0049_f64.powi(2) * 0.3746;
+            eprintln!("{fps} Hz: {} mL; target {}", total * 1e6, expected * 1e6);
+            assert!((total - expected).abs() < f64::from(d.voxel_size()).powi(3) / 5.);
+            e.initial_velocity = [0.; 3];
+            assert!(e.emit_particles(&d, 0, 0, 5000).unwrap().is_empty());
+            e.continuous = false;
+            assert!(!e.emit_particles(&d, 0, 0, 5000).unwrap().is_empty());
         }
     }
 }
