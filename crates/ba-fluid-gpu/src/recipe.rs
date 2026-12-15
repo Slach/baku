@@ -87,7 +87,7 @@ fn overlay<T: DeserializeOwned + Serialize>(base: &T, key: &str, v: Value) -> Fl
         }
         Value::Object(fields) => {
             for (k, val) in fields {
-                if !current.contains_key(&k) {
+                if !current.contains_key(&k) && !(key == "foam" && k == "nucleation_rate") {
                     return Err(invalid(format!("unknown {key}.{k}")));
                 }
                 current.insert(k, val);
@@ -436,9 +436,10 @@ mod tests {
 
     #[test]
     fn foam_defaults_follow_preset_and_whitewater_master() {
+        let blood = LiquidConfig::from_preset(LiquidPreset::ArterialBlood);
+        assert!(blood.uses_whitewater() && !blood.foam.enabled);
         for preset in [
             LiquidPreset::Water,
-            LiquidPreset::ArterialBlood,
             LiquidPreset::ThickBlood,
             LiquidPreset::Milk,
         ] {

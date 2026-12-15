@@ -1,5 +1,6 @@
 override PHASES: bool = true;
 override AERATION: bool = true;
+override NUCLEATION: f32 = 0.0;
 // =============================================================================
 // liquid_g2p.wgsl (V3 — Centred Staggered MAC APIC/FLIP Gather, Substep-Invariant
 // Time-Rate Wall Adhesion, Per-Collider Sticky ABI, Distinct Stuck Count,
@@ -491,7 +492,9 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   let sdf_now = sample_sdf_world(pos);
   let obs_vel_now = sample_obsvel_world(pos);
   var edge_obs_rate_raw_s = 0.0;
-  if (foam_enabled && sdf_now < contact_band && sdf_now > -contact_band) {
+  // Do not nucleate wall foam on the opposite side of an unresolved
+  // plate. The shared analytic sweep below the velocity kick owns motion.
+  if (foam_enabled && sdf_now < contact_band && sdf_now >= 0.0) {
     let n_obs = sdf_normal_world(pos);
     let rel_obs = v_new - obs_vel_now;
     let vn_obs = dot(rel_obs, n_obs);
@@ -623,7 +626,20 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   crest_rate_s *= share;
   vort_rate_s *= share;
   edge_rate_s *= share;
-  let sum_rate_s = spray_rate_s + trapped_rate_s + crest_rate_s + vort_rate_s + edge_rate_s;
+  // Exsolution, independent of mechanical air entrainment. Use the
+  // gas-facing fraction in the direction of buoyancy; a side wall or
+  // bottom with a sparse particle stencil is not a free surface.
+  var gas_rate_s = 0.0;
+  if (AERATION && NUCLEATION>0.0 && params.foam_b.w>0.0) {
+    let up = -params.gravity_dt.xyz/max(1e-6,length(params.gravity_dt.xyz));
+    let above = liquid_mass(c+vec3<i32>(round(up*1.5)));
+    let below = liquid_mass(c-vec3<i32>(round(up*1.5)));
+    let exposed = smoothstep(0.28,0.82,below-above);
+    // Interior nuclei are much rarer than outgassing at low pressure.
+    let dissolved = 0.008*smoothstep(0.72,0.95,mass);
+    gas_rate_s = share*NUCLEATION*(exposed+dissolved);
+  }
+  let sum_rate_s = spray_rate_s + trapped_rate_s + crest_rate_s + vort_rate_s + edge_rate_s + gas_rate_s;
   let total_rate_s = min(sum_rate_s, 64.0);
   var wants_spawn = false;
   var spawn_kind = KIND_SPRAY;
@@ -636,8 +652,10 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
       let mark_seed = hash_u32(pid ^ (params.bounds_flags.z * 2891336453u) ^ (phase * 747796405u));
       let mark = f32(mark_seed & 65535u) * (1.0 / 65536.0);
       let pick = mark * sum_rate_s;
-      if (pick >= spray_rate_s) {
-        spawn_edge = pick >= sum_rate_s - edge_rate_s;
+      if (pick >= sum_rate_s-gas_rate_s && gas_rate_s>0.0) {
+        spawn_kind=select(KIND_FOAM,KIND_BUBBLE,mass>0.72);
+      } else if (pick >= spray_rate_s) {
+        spawn_edge = pick >= sum_rate_s - gas_rate_s - edge_rate_s;
         let entrained = !spawn_edge && pick >= spray_rate_s + crest_rate_s && mass > 0.52;
         spawn_kind = select(KIND_FOAM, KIND_BUBBLE, entrained);
       }

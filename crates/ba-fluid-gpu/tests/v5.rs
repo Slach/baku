@@ -494,3 +494,219 @@ fn capillary_drift_moves_live_films_without_resizing_the_pool() {
     assert!(raft.values().any(|p| p.meta[0] > 0.0015));
     assert!(raft.values().any(|p| p.meta[0] < 0.0002));
 }
+
+/// Four sub-voxel walls deliberately fall between SDF samples. Include
+/// the rendered support and reconstruction halo in the witness, not
+/// just the centres. Track optical changes in the moving particle frame.
+#[test]
+fn swept_glass_and_carried_optics() {
+    use std::collections::HashMap;
+    let mut d = domain(0.01);
+    d.liquid.narrow_band = Some(true);
+    d.liquid.surface_particles_per_cell = 4;
+    d.liquid.whitewater.enabled = true;
+    d.liquid.whitewater.max_particles = 24000;
+    d.liquid.whitewater.lifetime_s = 0.19;
+    d.liquid.whitewater.radius_max_m = 0.002;
+    d.liquid.foam.nucleation_rate = 24.;
+    d.liquid.foam.bubble_radius_mm = 2.;
+    d.liquid.foam.trapped_air_rate = 64.;
+    let pitch = d.liquid.foam.voxel_pitch(0.01);
+    let mut s = FluidSession::new();
+    s.init_domain(d).unwrap();
+    let mut e = block("impact", [0.076, 0.068, 0.005], [0.16, 0.16, 0.125], None);
+    e.initial_velocity = [3.9, 0.55, 0.];
+    s.add_emitter(e).unwrap();
+    for axis in 0..2 {
+        for side in [-1., 1.] {
+            let mut center = [0.16, 0.12, 0.16];
+            let mut half = [0.16, 0.12, 0.16];
+            center[axis] += side * 0.09;
+            half[axis] = 0.0002;
+            s.add_obstacle(serde_json::from_value(json!({
+                "id":format!("wall{axis}{side}"),"shape":{"Box":{"center":center,"half_extents":half}},
+                "sticky":true,"linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"enabled":true
+            })).unwrap()).unwrap();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut seq = Sequence::new(
+        &s,
+        1,
+        36,
+        Output {
+            layers: Some(vec![Layer::Spray]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut counts = [0usize; 4];
+    let mut archived = HashMap::new();
+    let mut active_fog = 0;
+    let mut prev = HashMap::new();
+    let mut raw = 0_f64;
+    let mut filtered = 0_f64;
+    let gap = |x: f32, y: f32| 0.0898 - (x - 0.16).abs().max((y - 0.12).abs());
+    for f in 1..=36 {
+        s.step_frame().unwrap();
+        for p in s.read_particles().unwrap() {
+            if p.c2_flags[3].to_bits() & 1 == 0 {
+                continue;
+            }
+            assert!(
+                gap(p.pos_mass[0], p.pos_mass[1]) >= 0.00149,
+                "liquid F{f} {:?}",
+                p.pos_mass
+            );
+            counts[0] += 1;
+        }
+        let drops = s.read_whitewater().unwrap();
+        let view = seq
+            .capture(&mut s, Layer::Spray, f, Some(dir.path()))
+            .unwrap()
+            .unwrap();
+        let column = |key| &view.scalars.iter().find(|c| c.0 == key).unwrap().1;
+        let film = column("film_radius");
+        let fog = column("fog_radius");
+        active_fog += fog.iter().filter(|v| **v > 0.).count();
+        if [3, 29, 36].contains(&f) {
+            archived.insert(f, view.scalars.clone());
+        }
+        let mut next = HashMap::new();
+        for (i, p) in drops.iter().enumerate() {
+            let clear = gap(p.pos_life[0], p.pos_life[1]);
+            let r = p.meta[0];
+            assert!(
+                clear >= r && clear >= film[i] && (fog[i] == 0. || clear >= fog[i] + 3. * pitch),
+                "drop F{f} {p:?}"
+            );
+            counts[1 + p.vel_kind[3] as usize] += 1;
+            let key = (p.meta[3] as u32, p.meta[2].to_bits());
+            let (a, b) = prev.remove(&key).unwrap_or_default();
+            raw += f64::from(r - a).powi(2);
+            filtered += f64::from(film[i] - b).powi(2);
+            assert!(next.insert(key, (r, film[i])).is_none());
+        }
+        for (a, b) in prev.into_values() {
+            raw += f64::from(a).powi(2);
+            filtered += f64::from(b).powi(2);
+        }
+        prev = next;
+    }
+    assert!(counts[0] > 10000 && counts[2] > 100 && counts[3] > 100);
+    eprintln!(
+        "glass 0/{} [liquid,spray,film,bubble]={counts:?}, radius first-difference energy {raw:.8} -> {filtered:.8} ({:.2}%)",
+        counts.iter().sum::<usize>(),
+        100. * (filtered / raw - 1.)
+    );
+    assert!(active_fog > 100, "no resolved fog: {active_fog}");
+    assert!(filtered < raw * 0.65);
+    seq.seal(dir.path()).unwrap();
+    let replay = Sequence::open(dir.path()).unwrap();
+    replay.verify(dir.path(), None).unwrap();
+    for f in [36, 3, 29] {
+        let drops = replay.load(dir.path(), Layer::Spray, f).unwrap();
+        // Sparse young films can have zero volumetric support. A seek
+        // must preserve even those samples, including slot and envelope.
+        assert_eq!(drops.scalars, archived[&f]);
+    }
+    std::fs::write(dir.path().join("spray_0029.scalars"), [0; 20]).unwrap();
+    assert!(replay.load(dir.path(), Layer::Spray, 29).is_err());
+}
+
+/// The collision proxy is finite: a jet above the lip must be able to
+/// cross to the dry side and fall below the rim under gravity.
+#[test]
+fn open_lip_allows_overflow() {
+    let mut d = domain(0.01);
+    d.liquid.narrow_band = Some(true);
+    d.liquid.whitewater.enabled = true;
+    d.liquid.whitewater.max_particles = 8192;
+    d.liquid.foam.nucleation_rate = 25.;
+    let mut s = FluidSession::new();
+    s.init_domain(d).unwrap();
+    s.add_obstacle(serde_json::from_value(json!({
+        "id":"lip","shape":{"Box":{"center":[0.16,0.12,0.06],"half_extents":[0.0002,0.12,0.06]}},
+        "linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"sticky":true,"enabled":true
+    })).unwrap()).unwrap();
+    let mut e = block("pour", [0.078, 0.06, 0.149], [0.148, 0.18, 0.194], None);
+    e.initial_velocity = [0.82, 0., 0.];
+    s.add_emitter(e).unwrap();
+    let mut above = 0;
+    let mut beyond = 0;
+    let mut foam = 0;
+    for _ in 0..28 {
+        s.step_frame().unwrap();
+        for p in s.read_particles().unwrap() {
+            if p.c2_flags[3].to_bits() & 1 == 0 {
+                continue;
+            }
+            let [x, _, z, _] = p.pos_mass;
+            above += usize::from(x > 0.16 && z > 0.12);
+            beyond += usize::from(x > 0.163 && z < 0.115);
+        }
+        for p in s.read_whitewater().unwrap() {
+            foam +=
+                usize::from(p.pos_life[0] > 0.163 && p.pos_life[2] < 0.115 && p.vel_kind[3] == 1.);
+        }
+    }
+    eprintln!("Over lip: {above} above, {beyond} below on outer side, {foam} floating films");
+    assert!(above > 100 && beyond > 100 && foam > 0);
+}
+
+/// In a narrow band it is incorrect to sum unweighted fractions:
+/// surface markers split and the pure water core may retire to the grid.
+#[test]
+fn three_liquids_conserve_integer_dye_in_the_band() {
+    let mut d = domain(0.01);
+    d.liquid.narrow_band = Some(true);
+    d.liquid.surface_particles_per_cell = 4;
+    d.liquid.mixing_rate = 2.;
+    d.liquid.whitewater.enabled = true;
+    d.liquid.whitewater.max_particles = 8192;
+    d.liquid.foam.nucleation_rate = 3.;
+    let voxel = d.voxel_size().powi(3);
+    let mut s = FluidSession::new();
+    s.init_domain(d).unwrap();
+    for (j, phase) in [
+        None,
+        Some(json!({"preset":"blood","viscosity":0.04})),
+        Some(json!({"preset":"honey","viscosity":1.5,"shear_thinning_index":1,"yield_stress":0})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 0.01 + 0.1 * j as f32;
+        let mut e = block(
+            &format!("stripe{j}"),
+            [x, 0.015, 0.005],
+            [x + 0.1, 0.225, 0.15],
+            phase.map(|v| serde_json::from_value(v).unwrap()),
+        );
+        e.initial_velocity = [0., if j == 1 { -0.4 } else { 0.4 }, 0.];
+        e.particles_per_cell = 2;
+        s.add_emitter(e).unwrap();
+    }
+    let mut initial = None;
+    let mut mixed = 0;
+    let mut spray = 0;
+    for frame in 1..=120 {
+        let step = s.step_frame().unwrap().liquid.unwrap();
+        spray += step.whitewater_count;
+        let mut dye = [0_u64; 2];
+        for p in s.read_particles().unwrap() {
+            let units = (p.vel_vol[3] / voxel * 196608.).round() as u64;
+            let populations = p.phase_fractions().map(|x| (1023. * x).round() as u64);
+            mixed += usize::from(populations.iter().filter(|v| **v != 0).count() > 1);
+            for (n, q) in dye.iter_mut().zip(&populations[1..3]) {
+                *n += q * units;
+            }
+        }
+        let reference = *initial.get_or_insert(dye);
+        assert_eq!(reference, dye, "F{frame}");
+    }
+    eprintln!(
+        "water/crimson/honey: {initial:?} lots, {mixed} blended and {spray} secondary observations"
+    );
+    assert!(initial.unwrap().iter().all(|n| *n > 0) && mixed > 0 && spray > 0);
+}

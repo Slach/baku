@@ -328,7 +328,7 @@ struct Primary {
   pos_mass: vec4<f32>, vel_vol: vec4<f32>, c0_wet: vec4<f32>, c1_age: vec4<f32>, c2_flags: vec4<f32>,
 };
 struct Secondary {
-  pos_life: vec4<f32>, vel_kind: vec4<f32>, extra_meta: vec4<f32>,
+  pos_life: vec4<f32>, vel_kind: vec4<f32>, extra_meta: vec4<f32>, optical: vec4<f32>,
 };
 @group(0) @binding(4) var<uniform> sim: Sim;
 @group(0) @binding(5) var<storage, read_write> particles: array<Primary>;
@@ -580,7 +580,24 @@ fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
   if (AERATION && i < u32(sim.whitewater_cfg.w)) {
     let w = spray[i];
     if (w.pos_life.w > 0.0) {
-      let state = drift(w.pos_life.xyz, w.vel_kind.xyz, w.extra_meta.x, true);
+      let dx = params.domain_min_dx.w;
+      let state = drift(w.pos_life.xyz, w.vel_kind.xyz, w.extra_meta.x+0.002*dx, true);
+      if (last && sim.foam_b.w>0.0) {
+        // The grid is only a broad phase for analytic walls. The 1-Lipschitz
+        // centre bound is conservative for static triangle bands too.
+        var gap = grid_obs_sdf[cell_of(state.pos)].w - 0.867*dx;
+        if (params.flags.x==0u && gap<5.0*dx) {
+          gap=SDF_FAR;
+          for(var j=0u;j<params.grid_dims.w;j++){
+            gap=min(gap,rigid_sdf(prims[params.flags.y+j],state.pos,0.0).w);
+          }
+        }
+        for(var a=0u;a<3u;a++){
+          if ((sim.bounds_flags.x&(1u<<(2u*a)))!=0u){gap=min(gap,state.pos[a]-sim.domain_min_dx[a]);}
+          if ((sim.bounds_flags.x&(2u<<(2u*a)))!=0u){gap=min(gap,sim.domain_max_inv_dx[a]-state.pos[a]);}
+        }
+        spray[i].optical.y=gap;
+      }
       spray[i].pos_life = vec4<f32>(state.pos, select(0.0, w.pos_life.w, state.live));
       spray[i].vel_kind = vec4<f32>(state.vel, w.vel_kind.w);
       witness(state.pos, 2u);

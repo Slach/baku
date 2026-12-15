@@ -41,7 +41,7 @@ impl GpuLiquidSolver {
         staging: Option<&wgpu::Buffer>,
     ) -> FluidResult<crate::sequence::PointFields> {
         let mixed = self.palette.mixed();
-        let foam = self.liquid.uses_whitewater();
+        let foam = self.liquid.uses_foam();
         let Some(opt) = &self.optics else {
             return Ok(vec![]);
         };

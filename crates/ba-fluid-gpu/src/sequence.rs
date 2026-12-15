@@ -31,7 +31,9 @@ pub const MANIFEST: &str = "sequence.json";
 // V4 derives cut-cell contour topology from the same TF01 / WT01
 // samples. Older manifests have counts for the previous tessellator.
 // V5 adds a checked adjacent liquid scalar sidecar and mixing/foam settings.
-const VERSION: u32 = 6;
+// V7 stores filtered optical support separately from physical radii.
+const VERSION: u32 = 7;
+const DROP_FIELDS: [&str; 3] = ["film_radius", "fog_radius", "wall_limit"];
 const SCALAR_MAGIC: [u8; 4] = *b"BSAT";
 const SCALAR_VERSION: u32 = 1;
 const MAX_SCALAR_COLUMNS: usize = 32;
@@ -57,10 +59,17 @@ const LIQUID_SCALARS: [&str; 15] = [
 ];
 
 fn liquid_scalar_name(name: &str) -> Option<&'static str> {
-    LIQUID_SCALARS.iter().copied().find(|known| *known == name)
+    LIQUID_SCALARS
+        .iter()
+        .chain(&DROP_FIELDS)
+        .copied()
+        .find(|known| *known == name)
 }
 
-fn scalar_file(frame: u32) -> String {
+fn scalar_file(layer: Layer, frame: u32) -> String {
+    if layer == Layer::Spray {
+        return format!("spray_{frame:04}.scalars");
+    }
     format!("frame_{frame:04}.scalars")
 }
 
@@ -473,10 +482,7 @@ impl Sequence {
         let film = session.film_config();
         let water = session.water_config();
         let mixed = crate::phase::Palette::new(domain, session.liquid_emitters())?.mixed();
-        let foam = domain
-            .liquid
-            .uses_whitewater()
-            .then_some(domain.liquid.foam);
+        let foam = domain.liquid.uses_foam().then_some(domain.liquid.foam);
         let receivers = if session.sheet_only() {
             &[][..]
         } else {
@@ -574,6 +580,14 @@ impl Sequence {
         Ok(seq)
     }
 
+    pub fn filtered_drops(&self) -> bool {
+        self.version >= 7 && self.foam.is_some()
+    }
+
+    fn drop_track(&self, layer: Layer) -> bool {
+        self.filtered_drops()
+            && (layer == Layer::Spray || (layer == Layer::Liquid && self.output.no_mesh))
+    }
     pub fn legacy_foam(&self) -> bool {
         self.version < 5
     }
@@ -589,6 +603,9 @@ impl Sequence {
 
     pub fn attributes(&self, layer: Layer) -> Vec<&'static str> {
         let mut attrs = layer.attributes().to_vec();
+        if layer == Layer::Spray && self.drop_track(layer) {
+            attrs.extend(DROP_FIELDS);
+        }
         if layer == Layer::Liquid {
             if self.mixed {
                 attrs.extend([
@@ -661,6 +678,7 @@ impl Sequence {
                 layer.name()
             )));
         }
+        let mut embedded_fields = None;
         let (surface, bytes) = match layer {
             Layer::Liquid => {
                 let mesh = if self.output.no_mesh {
@@ -682,7 +700,16 @@ impl Sequence {
                     frame,
                     mesh,
                     whitewater: if dir.is_some() && self.output.no_mesh {
-                        session.read_whitewater()?
+                        if self.drop_track(layer) {
+                            let (points, fields) = session.optical_drops()?;
+                            embedded_fields = Some(Surface {
+                                mesh: FluidMesh::default(),
+                                scalars: fields,
+                            });
+                            points
+                        } else {
+                            session.read_whitewater()?
+                        }
                     } else {
                         vec![]
                     },
@@ -701,8 +728,13 @@ impl Sequence {
                 )
             }
             Layer::Spray => {
-                let points = session.read_whitewater()?;
-                let surface = Surface::droplets(&points)?;
+                let (points, fields) = if self.drop_track(layer) {
+                    session.optical_drops()?
+                } else {
+                    (session.read_whitewater()?, vec![])
+                };
+                let mut surface = Surface::droplets(&points)?;
+                surface.scalars.extend(fields);
                 let bytes = if dir.is_some() {
                     export::write_bfluid_bytes(&BfluidFrame {
                         frame,
@@ -741,7 +773,13 @@ impl Sequence {
             }
         };
         if let Some(dir) = dir {
-            self.record(dir, layer, frame, surface.as_ref(), &bytes)?;
+            self.record(
+                dir,
+                layer,
+                frame,
+                embedded_fields.as_ref().or(surface.as_ref()),
+                &bytes,
+            )?;
         }
         Ok(surface)
     }
@@ -755,10 +793,23 @@ impl Sequence {
         bytes: &[u8],
     ) -> FluidResult<()> {
         let name = layer.file(frame);
-        let scalar_cache = if layer == Layer::Liquid && self.scalar_track() {
+        let scalar_cache = if self.drop_track(layer) {
+            let fields = &surface
+                .ok_or_else(|| invalid("missing spray surface"))?
+                .scalars;
+            let start = fields
+                .len()
+                .checked_sub(DROP_FIELDS.len())
+                .ok_or_else(|| invalid("missing optical fields"))?;
+            if !fields[start..].iter().map(|v| v.0).eq(DROP_FIELDS) {
+                return Err(invalid("missing optical fields"));
+            }
+            let encoded = encode_scalars(frame, fields[start].1.len(), &fields[start..])?;
+            Some((scalar_file(layer, frame), encoded))
+        } else if layer == Layer::Liquid && self.scalar_track() {
             let surface = surface.ok_or_else(|| invalid("missing liquid surface"))?;
             let encoded = encode_scalars(frame, surface.mesh.vertex_count(), &surface.scalars)?;
-            Some((scalar_file(frame), encoded))
+            Some((scalar_file(layer, frame), encoded))
         } else {
             None
         };
@@ -866,7 +917,7 @@ impl Sequence {
     }
 
     fn validate(&self) -> FluidResult<()> {
-        if !matches!(self.version, 1 | 3 | 4 | 5 | VERSION) || self.layers.is_empty() {
+        if !matches!(self.version, 1 | 3 | 4 | 5 | 6 | VERSION) || self.layers.is_empty() {
             return Err(invalid("unknown or empty fluid sequence"));
         }
         if let Some(cfg) = &self.foam {
@@ -912,8 +963,7 @@ impl Sequence {
                     )));
                 }
             }
-            if self.scalar_track()
-                && *layer == Layer::Liquid
+            if (self.scalar_track() && *layer == Layer::Liquid || self.drop_track(*layer))
                 && samples.iter().any(|sample| sample.scalars.is_none())
             {
                 return Err(invalid("missing liquid scalar track"));
@@ -957,7 +1007,7 @@ impl Sequence {
         layer: Layer,
         sample: &Sample,
     ) -> FluidResult<Option<Vec<u8>>> {
-        let required = self.scalar_track() && layer == Layer::Liquid;
+        let required = self.scalar_track() && layer == Layer::Liquid || self.drop_track(layer);
         let Some(cache) = &sample.scalars else {
             if required {
                 return Err(invalid(format!(
@@ -967,7 +1017,7 @@ impl Sequence {
             }
             return Ok(None);
         };
-        let name = scalar_file(sample.frame);
+        let name = scalar_file(layer, sample.frame);
         let bytes = read(dir, &name, cache.bytes)?;
         if bytes.len() != cache.bytes || digest(&bytes) != cache.blake3 {
             return Err(invalid(format!("liquid scalar {name} checksum mismatch")));
@@ -985,11 +1035,14 @@ impl Sequence {
                 dir
             };
             for sample in samples {
-                Self::checked_bytes(root, layer, sample)?;
-                if layer == Layer::Liquid
-                    && let Some(bytes) = self.checked_scalar_bytes(root, layer, sample)?
-                {
-                    decode_scalars(&bytes, sample.frame, sample.vertices)?;
+                let data = Self::checked_bytes(root, layer, sample)?;
+                if let Some(bytes) = self.checked_scalar_bytes(root, layer, sample)? {
+                    let n = if self.drop_track(layer) && self.output.no_mesh {
+                        export::read_bfluid_bytes(&data)?.whitewater.len()
+                    } else {
+                        sample.vertices
+                    };
+                    decode_scalars(&bytes, sample.frame, n)?;
                 }
                 if let (Some((size, hash)), Some(kind)) = (&sample.sidecar, self.output.sidecar) {
                     let name = layer.file(sample.frame);
@@ -1036,7 +1089,19 @@ impl Sequence {
                 return Err(invalid(format!("wrong liquid frame {}", cache.frame)));
             }
             if layer == Layer::Spray {
-                Surface::droplets(&cache.whitewater)?
+                let mut drops = Surface::droplets(&cache.whitewater)?;
+                if self.drop_track(source)
+                    && let Some(data) = self.checked_scalar_bytes(dir, source, sample)?
+                {
+                    drops.scalars.extend(decode_scalars(
+                        &data,
+                        sample.frame,
+                        cache.whitewater.len(),
+                    )?);
+                }
+                drops
+            } else if self.output.no_mesh {
+                Surface::default()
             } else {
                 let scalars = match self.checked_scalar_bytes(dir, Layer::Liquid, sample)? {
                     Some(bytes) => decode_scalars(&bytes, sample.frame, cache.mesh.vertex_count())?,

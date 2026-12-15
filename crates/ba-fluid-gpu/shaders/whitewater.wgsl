@@ -1,6 +1,7 @@
 // V3: persistent ballistic secondary particles. The velocity kick is
 // followed by the shared swept drift in collider_sdf.wgsl.
 
+override CARBONATED: bool = false;
 struct GpuSimParams {
   grid_dims: vec4<u32>,
   domain_min_dx: vec4<f32>,
@@ -28,6 +29,7 @@ struct GpuWhitewater {
   pos_life: vec4<f32>,
   vel_kind: vec4<f32>,
   extra_meta: vec4<f32>,
+  optical: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: GpuSimParams;
@@ -187,7 +189,15 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
   let f = c.x + c.y * fx + c.z * fxy;
   let grid = grid_vel[f];
   let surface = interface_sample(g);
-  let mass = surface.w;
+  var mass = surface.w;
+  let vertical = -params.gravity_dt.xyz/max(length(params.gravity_dt.xyz),1e-6);
+  // A poorly occupied wall cell below the waterline is still submerged.
+  // Count liquid on the buoyant side, so gas rises instead of sticking
+  // to an apparent interface at the bottom or sides of a glass.
+  if (CARBONATED && kind!=0.0) {
+    let overburden=interface_sample(g+vertical*1.6).w;
+    mass=max(mass,smoothstep(0.4,0.8,overburden));
+  }
   let age = w.extra_meta.y - life;
   let dx = params.domain_min_dx.w;
   let bubble_max = clamp(params.foam_b.w*0.001,1e-5,max(1e-5,min(0.36*dx,params.witness_max.w)));
@@ -211,11 +221,11 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
         lifetime = age + life;
       }
       radius = min(bubble_max, radius * (1.0 + 0.12 * clump));
-    } else if (kind == 1.0 && mass < 0.065) {
+    } else if (kind == 1.0 && mass < 0.025 && dot(v,v)>0.25) {
       kind = 0.0;
       radius *= 0.68;
     }
-    if (kind == 1.0 && mass > 0.97) { kind = 2.0; }
+    if (kind == 1.0 && mass > 0.99) { kind = 2.0; }
   } else if (mass > 0.68 && age > 0.04) {
     life = 0.0;
   }
@@ -254,6 +264,14 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
       let normal = select(up,surface.xyz/max(slope,1e-5),slope>0.05);
       let lock = clamp((mass-0.42)/max(slope,0.25),-0.5,0.5);
       drift = 95.0*dx*lock*normal;
+      if (CARBONATED && dot(normal,up)>0.0) {
+        // Repulsive pressure in packed rafts balances the interface
+        // spring. Vary support with local carried area, not world height.
+        let packed=w.optical.x;
+        let support=interface_sample(g-up*(1.0+packed)).w;
+        let lift=packed*smoothstep(0.12,0.8,support);
+        drift+=up*dx*(62.0*lift);
+      }
       if (clump>0.0) {
         drift += 30.0*dx*clump*raft(c,g,radius/dx,normal);
       }
@@ -350,7 +368,8 @@ fn spawn_whitewater(@builtin(global_invocation_id) gid: vec3<u32>,
       whitewater[slot] = GpuWhitewater(
         vec4<f32>(p.pos_mass.xyz, max(0.0, lifetime - params.gravity_dt.w)),
         vec4<f32>(vel, kind),
-        vec4<f32>(radius, lifetime, params.extra.x, f32(slot)));
+        vec4<f32>(radius, lifetime, params.extra.x, f32(slot)),
+        vec4<f32>(0.0,0.0,0.0,select(0.0,1.0,kind==1.0)));
     }
     used += countOneBits(lo) + countOneBits(hi);
     workgroupBarrier();
@@ -359,4 +378,56 @@ fn spawn_whitewater(@builtin(global_invocation_id) gid: vec3<u32>,
     atomicAdd(&counters[0], used - available);
     atomicOr(&counters[5], 2u);
   }
+}
+
+// Particle-in-cell temporal filter. Carry the previous lattice density
+// along each swept trajectory, then reconstruct on the *new* lattice.
+// The three accumulators hold projected area, history and carrier weight.
+// No Eulerian trails remain when a sheet moves or a wall closes.
+fn stencil(g:vec3<f32>, k:u32)->vec2<u32>{
+  let o = vec3<u32>(k&1u,(k>>1u)&1u,k>>2u);
+  let c = vec3<u32>(clamp(floor(g)+vec3<f32>(o),vec3<f32>(0.0),vec3<f32>(params.grid_dims.xyz)-1.0));
+  let w = select(1.0-fract(g),fract(g),o!=vec3<u32>(0u));
+  return vec2<u32>(cluster_index(c),u32(round(w.x*w.y*w.z*4096.0)));
+}
+
+@compute @workgroup_size(64)
+fn splat_history(@builtin(global_invocation_id) gid:vec3<u32>){
+  let i=gid.x;
+  if (i>=u32(params.whitewater_cfg.w)){return;}
+  let w=whitewater[i];
+  if (w.pos_life.w<=0.0){return;}
+  let frame_dt=params.gravity_dt.w*f32(1u+(params.bounds_flags.y&65535u));
+  let age=max(0.0,w.extra_meta.y-w.pos_life.w);
+  let fade=smoothstep(0.0,6.0*frame_dt,age)*smoothstep(0.0,12.0*frame_dt,w.pos_life.w);
+  let film=mix(w.optical.w,select(0.0,1.0,w.vel_kind.w==1.0),0.35);
+  whitewater[i].optical.z=fade;
+  whitewater[i].optical.w=film;
+  if (film<0.001){return;}
+  let g=(w.pos_life.xyz-params.domain_min_dx.xyz)*params.domain_max_inv_dx.w-0.5;
+  let r=w.extra_meta.x*params.domain_max_inv_dx.w;
+  for(var k=0u;k<8u;k++){
+    let a=stencil(g,k);
+    let weight=f32(a.y)*film*fade;
+    atomicAdd(&population[a.x],u32(round(weight*min(1.0,20.0*r*r))));
+    atomicAdd(&population[a.x+1u],u32(round(weight*w.optical.x)));
+    atomicAdd(&population[a.x+2u],u32(round(weight)));
+  }
+}
+
+@compute @workgroup_size(64)
+fn gather_history(@builtin(global_invocation_id) gid:vec3<u32>){
+  let i=gid.x;
+  if (i>=u32(params.whitewater_cfg.w)){return;}
+  let w=whitewater[i];
+  if (w.pos_life.w<=0.0 || w.optical.w<0.001){return;}
+  let g=(w.pos_life.xyz-params.domain_min_dx.xyz)*params.domain_max_inv_dx.w-0.5;
+  var density=0.0;
+  for(var k=0u;k<8u;k++){
+    let a=stencil(g,k);
+    let now=1.0-exp(-f32(atomicLoad(&population[a.x]))/4096.0);
+    let history=f32(atomicLoad(&population[a.x+1u]))/max(1.0,f32(atomicLoad(&population[a.x+2u])));
+    density+=f32(a.y)*mix(history,now,0.32)/4096.0;
+  }
+  whitewater[i].optical.x=clamp(density,0.0,1.0);
 }

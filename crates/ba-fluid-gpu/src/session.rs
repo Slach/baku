@@ -932,6 +932,15 @@ impl FluidSession {
         }
     }
 
+    pub(crate) fn optical_drops(
+        &self,
+    ) -> FluidResult<(Vec<GpuWhitewater>, crate::sequence::PointFields)> {
+        self.liquid
+            .as_ref()
+            .ok_or_else(|| FluidError::InvalidState("missing liquid".into()))?
+            .optical_drops()
+    }
+
     /// Read current secondary whitewater (spray/foam/bubble) particles back to host memory.
     pub fn read_whitewater(&self) -> FluidResult<Vec<GpuWhitewater>> {
         let domain = self.require_domain()?;

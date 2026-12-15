@@ -536,7 +536,7 @@ pub(super) fn resolved_look(seq: &Sequence) -> Result<BeerLambertLiquidShader, S
 fn film_material(foam: ba_fluid_gpu::FoamConfig) -> Result<R, String> {
     let materials = R::data()?.ptr("materials")?;
     let digest = blake3::hash(&serde_json::to_vec(&foam.tint).map_err(|e| e.to_string())?).to_hex();
-    let name = format!("BA V7 film · {}", &digest[..16]);
+    let name = format!("BA V8 film · {}", &digest[..16]);
     if let Some(mat) = materials.named(&name)?
         && tagged(mat, &name)
     {
@@ -552,10 +552,10 @@ fn film_material(foam: ba_fluid_gpu::FoamConfig) -> Result<R, String> {
     let [r, g, b] = foam.tint;
     input(film, "Base Color")?.write("default_value", Arg::Array(&[r, g, b, 1.]))?;
     for (key, value) in [
-        ("Roughness", 0.062),
+        ("Roughness", 0.17),
         ("Specular IOR Level", 1.),
         ("IOR", 1.333),
-        ("Coat Weight", 0.92),
+        ("Coat Weight", 0.32),
         ("Coat Roughness", 0.04),
         ("Thin Film IOR", 1.38),
     ] {
@@ -583,7 +583,7 @@ fn film_material(foam: ba_fluid_gpu::FoamConfig) -> Result<R, String> {
     weight
         .ptr("inputs")?
         .at(1)?
-        .write("default_value", Arg::Num(1.85))?;
+        .write("default_value", Arg::Num(0.68))?;
     weight
         .ptr("inputs")?
         .at(2)?
@@ -602,6 +602,7 @@ struct Raft {
     film: R,
     fog: R,
     pitch: f32,
+    filtered: bool,
 }
 /// A second, independent material for the VDB component. A point sphere
 /// itself has no volume interior in Cycles. Scale extinction with voxel
@@ -610,7 +611,7 @@ fn froth_volume(foam: ba_fluid_gpu::FoamConfig, pitch: f32) -> Result<R, String>
     let materials = R::data()?.ptr("materials")?;
     let digest =
         blake3::hash(&serde_json::to_vec(&(foam.tint, pitch)).map_err(|e| e.to_string())?).to_hex();
-    let name = format!("BA V7 mist · {}", &digest[..16]);
+    let name = format!("BA V9 mist · {}", &digest[..16]);
     if let Some(mat) = materials.named(&name)?
         && tagged(mat, &name)
     {
@@ -632,7 +633,7 @@ fn froth_volume(foam: ba_fluid_gpu::FoamConfig, pitch: f32) -> Result<R, String>
     )?;
     gain.ptr("inputs")?
         .at(1)?
-        .write("default_value", Arg::Num((0.085 / pitch).into()))?;
+        .write("default_value", Arg::Num((0.19 / pitch).into()))?;
     link(tree, gain, 0, input(scatter, "Density")?)?;
     input(scatter, "Anisotropy")?.write("default_value", Arg::Num(0.36))?;
     link(tree, scatter, 0, input(output, "Volume")?)?;
@@ -691,11 +692,17 @@ impl Materials {
                         if !dx.is_finite() || dx <= 0.0 {
                             return Err("invalid foam grid pitch".into());
                         }
-                        let pitch = (0.28 * dx).max(0.00075 * foam.bubble_radius_mm);
+                        let filtered = seq.filtered_drops();
+                        let pitch = if filtered {
+                            foam.voxel_pitch(dx)
+                        } else {
+                            (0.28 * dx).max(0.00075 * foam.bubble_radius_mm)
+                        };
                         core = Some(Raft {
                             film: film_material(foam)?,
                             fog: froth_volume(foam, pitch)?,
                             pitch,
+                            filtered,
                         });
                     }
                 }
@@ -769,6 +776,7 @@ fn droplet_instances(mat: Option<R>, core: Option<Raft>) -> Result<R, String> {
     let groups = R::data()?.ptr("node_groups")?;
     let key = (
         mat.map(|m| m.string("name")).transpose()?,
+        core.map(|raft| raft.filtered),
         core.map(|raft| raft.fog.string("name")).transpose()?,
     );
     let digest = blake3::hash(&serde_json::to_vec(&key).map_err(|e| e.to_string())?).to_hex();
@@ -822,6 +830,7 @@ fn droplet_instances(mat: Option<R>, core: Option<Raft>) -> Result<R, String> {
         film: film_mat,
         fog,
         pitch,
+        filtered,
     }) = core
     {
         // Convert the binary cache's loose vertex columns to a real POINTCLOUD
@@ -849,7 +858,10 @@ fn droplet_instances(mat: Option<R>, core: Option<Raft>) -> Result<R, String> {
         link(tree, split, 1, input(points, "Points")?)?;
         let size = node(tree, "GeometryNodeInputNamedAttribute", -800., 460.)?;
         size.set_str("data_type", "FLOAT")?;
-        input(size, "Name")?.set_str("default_value", "radius")?;
+        input(size, "Name")?.set_str(
+            "default_value",
+            if filtered { "film_radius" } else { "radius" },
+        )?;
         let cloud = node(tree, "GeometryNodeMeshToPoints", -520., 720.)?;
         cloud.set_str("mode", "VERTICES")?;
         link(tree, split, 0, input(cloud, "Mesh")?)?;
@@ -863,23 +875,51 @@ fn droplet_instances(mat: Option<R>, core: Option<Raft>) -> Result<R, String> {
         input(fog_grid, "Resolution Mode")?.set_str("default_value", "Size")?;
         input(fog_grid, "Voxel Size")?.write("default_value", Arg::Num(pitch.into()))?;
         input(fog_grid, "Density")?.write("default_value", Arg::Num(1.0))?;
-        let support = node(tree, "ShaderNodeMath", -520., 1080.)?;
-        support.set_str("operation", "MULTIPLY")?;
-        link(tree, size, 0, support.ptr("inputs")?.at(0)?)?;
-        support
-            .ptr("inputs")?
-            .at(1)?
-            .write("default_value", Arg::Num(1.85))?;
+        let support = if filtered {
+            let r = node(tree, "GeometryNodeInputNamedAttribute", -520., 1080.)?;
+            r.set_str("data_type", "FLOAT")?;
+            input(r, "Name")?.set_str("default_value", "fog_radius")?;
+            r
+        } else {
+            let support = node(tree, "ShaderNodeMath", -520., 1080.)?;
+            support.set_str("operation", "MULTIPLY")?;
+            link(tree, size, 0, support.ptr("inputs")?.at(0)?)?;
+            support
+                .ptr("inputs")?
+                .at(1)?
+                .write("default_value", Arg::Num(1.85))?;
+            support
+        };
         // Bound voxel work even when importing external point radii.
         let limit = node(tree, "ShaderNodeMath", -460., 1300.)?;
         limit.set_str("operation", "MINIMUM")?;
         link(tree, support, 0, limit.ptr("inputs")?.at(0)?)?;
-        limit
-            .ptr("inputs")?
-            .at(1)?
-            .write("default_value", Arg::Num((3. * pitch).into()))?;
+        limit.ptr("inputs")?.at(1)?.write(
+            "default_value",
+            Arg::Num(((if filtered { 4. } else { 3. }) * pitch).into()),
+        )?;
         link(tree, limit, 0, input(fog_grid, "Radius")?)?;
-        link(tree, cloud, 0, input(fog_grid, "Points")?)?;
+        // Keep the decaying density of a re-submerged raft, independent
+        // of the discrete material split. A clipped (zero radius) film
+        // must not contribute even a single minimum-size VDB voxel.
+        let carriers = if filtered {
+            let active = node(tree, "ShaderNodeMath", -1020., 1250.)?;
+            active.set_str("operation", "GREATER_THAN")?;
+            link(tree, support, 0, active.ptr("inputs")?.at(0)?)?;
+            active
+                .ptr("inputs")?
+                .at(1)?
+                .write("default_value", Arg::Num(0.))?;
+            let carriers = node(tree, "GeometryNodeMeshToPoints", -780., 1250.)?;
+            carriers.set_str("mode", "VERTICES")?;
+            link(tree, source, 0, input(carriers, "Mesh")?)?;
+            link(tree, active, 0, input(carriers, "Selection")?)?;
+            link(tree, limit, 0, input(carriers, "Radius")?)?;
+            carriers
+        } else {
+            cloud
+        };
+        link(tree, carriers, 0, input(fog_grid, "Points")?)?;
         let veil = node(tree, "GeometryNodeSetMaterial", 0., 1150.)?;
         input(veil, "Material")?.set_ptr("default_value", Some(fog))?;
         link(tree, fog_grid, 0, input(veil, "Geometry")?)?;

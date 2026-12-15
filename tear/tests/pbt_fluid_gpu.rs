@@ -3140,3 +3140,96 @@ fn p_fluid_v5_hydrostatic_column_and_dye_lots() {
     .suppress_health_check(HealthCheck::TooSlow)
     .check();
 }
+
+/// A wall thinner than one pressure voxel must constrain the whole optical
+/// support. Vary the sub-cell position so a lucky centre sample cannot pass.
+#[tear_pbt::test]
+fn p_fluid_v54_glass_support() {
+    use ba_fluid_gpu::{
+        LiquidRecipe,
+        sequence::{Layer, Output, Sequence},
+    };
+    let blood = LiquidRecipe::from_preset(LiquidPreset::ArterialBlood);
+    assert!(!blood.physics.uses_foam() && blood.physics.uses_whitewater());
+    if !gpu_available() {
+        return;
+    }
+    let _ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    property(f32_in(0.112..=0.122), |_, wall| {
+        let mut d = valid_domain(20, SolverMode::Liquid);
+        d.domain_min = [0.; 3];
+        d.domain_max = [0.2; 3];
+        d.fps = 100.;
+        d.liquid.narrow_band = Some(true);
+        d.liquid.whitewater.max_particles = 4096;
+        d.liquid.foam.nucleation_rate = 24.;
+        d.liquid.foam.bubble_radius_mm = 2.;
+        let halo = 3. * d.liquid.foam.voxel_pitch(d.voxel_size());
+        let mut s = FluidSession::new();
+        s.init_domain(d).unwrap();
+        s.add_obstacle(serde_json::from_value(serde_json::json!({
+            "id":"pane","shape":{"Box":{"center":[wall,0.1,0.1],"half_extents":[0.0001,0.1,0.1]}},
+            "linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"sticky":true,"enabled":true
+        })).unwrap()).unwrap();
+        let mut e = valid_liquid_emitter();
+        e.shape = LiquidEmitterShape::Box {
+            min: [0.03, 0.04, 0.01],
+            max: [0.085, 0.14, 0.07],
+        };
+        e.initial_velocity = [3.5, 0., 0.];
+        e.continuous = false;
+        e.start_frame = 0;
+        s.add_emitter(e).unwrap();
+        let mut seq = Sequence::new(
+            &s,
+            1,
+            12,
+            Output {
+                layers: Some(vec![Layer::Spray]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut visible = 0;
+        for f in 1..=12 {
+            s.step_frame().unwrap();
+            prop_assert!(
+                s.read_particles()
+                    .unwrap()
+                    .iter()
+                    .all(|p| p.pos_mass[0] < wall)
+            );
+            let view = seq
+                .capture(&mut s, Layer::Spray, f, Some(root.path()))
+                .unwrap()
+                .unwrap();
+            let column = |name| &view.scalars.iter().find(|c| c.0 == name).unwrap().1;
+            let film = column("film_radius");
+            let fog = column("fog_radius");
+            for (i, p) in view.mesh.positions.iter().enumerate() {
+                let gap = wall - 0.0001 - p[0];
+                prop_assert!(film[i] <= gap && (fog[i] == 0. || fog[i] + halo <= gap));
+                visible += usize::from(fog[i] > 0.);
+            }
+        }
+        prop_assert!(visible > 0);
+        seq.seal(root.path()).unwrap();
+        let seek = Sequence::open(root.path()).unwrap();
+        seek.verify(root.path(), None).unwrap();
+        prop_assert!(
+            !seek
+                .load(root.path(), Layer::Spray, 8)
+                .unwrap()
+                .mesh
+                .positions
+                .is_empty()
+        );
+    })
+    .property_id("P-FLUID-GPU-15")
+    .title("Sub-cell pane contains FLIP, film radii and OpenVDB reconstruction support")
+    .seed(0xBAF1_0015)
+    .runs(4)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .check();
+}

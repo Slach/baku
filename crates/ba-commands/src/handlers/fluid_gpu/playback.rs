@@ -245,6 +245,11 @@ fn upload(
             scalars.iter().find(|v| v.0 == "radius"),
             scalars.iter().find(|v| v.0 == "kind"),
         ) {
+            let radii = scalars
+                .iter()
+                .find(|v| v.0 == "film_radius")
+                .map_or(radii, |v| &v.1);
+            let limits = scalars.iter().find(|v| v.0 == "wall_limit");
             let mut axes = Vec::with_capacity(mesh.vertex_count());
             for ((&r, &kind), &v) in radii.iter().zip(kinds).zip(&mesh.velocities) {
                 let speed = glam::Vec3::from(v).length();
@@ -254,7 +259,8 @@ fn upload(
                     1.
                 };
                 let width = r / stretch.sqrt();
-                axes.push([width, width, r * stretch]);
+                let cap = limits.map_or(f32::MAX, |v| v.1[axes.len()]);
+                axes.push([width, width, (r * stretch).min(cap)]);
             }
             field(data, "drop_axes", "FLOAT_VECTOR", axes.as_flattened_mut())?;
         }

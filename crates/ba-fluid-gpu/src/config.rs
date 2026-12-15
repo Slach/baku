@@ -282,6 +282,10 @@ pub struct FoamConfig {
     pub tint: [f32; 3],
     /// Rate at which crest/edge air is trapped into foam (s^-1).
     pub trapped_air_rate: f32,
+    /// Exsolution events per occupied surface cell per second in a
+    /// carbonated liquid. Zero for unpressurised fluids.
+    #[serde(skip_serializing_if = "zero_rate")]
+    pub nucleation_rate: f32,
     /// Dimensionless crest curvature/height threshold for foam generation.
     pub crest_threshold: f32,
     /// Affinity of foam particles for wet edges/sheets.
@@ -298,6 +302,10 @@ pub struct FoamConfig {
     pub bubble_radius_mm: f32,
 }
 
+fn zero_rate(x: &f32) -> bool {
+    *x == 0.
+}
+
 impl Default for FoamConfig {
     fn default() -> Self {
         Self::from_preset(LiquidPreset::Water)
@@ -305,11 +313,17 @@ impl Default for FoamConfig {
 }
 
 impl FoamConfig {
+    /// Shared by the support clip and Blender's Points to Volume node.
+    pub fn voxel_pitch(&self, dx: f32) -> f32 {
+        (0.16 * dx).max(0.00032 * self.bubble_radius_mm)
+    }
+
     pub fn from_preset(preset: LiquidPreset) -> Self {
         let water = Self {
             enabled: true,
             tint: [0.93, 0.96, 0.98],
             trapped_air_rate: 18.0,
+            nucleation_rate: 0.,
             crest_threshold: 0.3,
             edge_affinity: 1.5,
             edge_shear_threshold: 0.4,
@@ -321,6 +335,7 @@ impl FoamConfig {
         match preset {
             LiquidPreset::Water => water,
             LiquidPreset::ArterialBlood => Self {
+                enabled: false,
                 tint: [0.82, 0.68, 0.68],
                 trapped_air_rate: 14.0,
                 crest_threshold: 0.26,
@@ -373,6 +388,7 @@ impl FoamConfig {
         for (i, &c) in self.tint.iter().enumerate() {
             check_finite_range(&format!("foam.tint[{i}]"), c, 0.0, 1.0)?;
         }
+        check_finite_range("foam.nucleation_rate", self.nucleation_rate, 0., 1000.)?;
         check_finite_range("foam.trapped_air_rate", self.trapped_air_rate, 0.0, 1e4)?;
         check_finite_range("foam.crest_threshold", self.crest_threshold, 0.0, 100.0)?;
         check_finite_range("foam.edge_affinity", self.edge_affinity, 0.0, 1e3)?;
@@ -448,9 +464,15 @@ impl Default for LiquidConfig {
 }
 
 impl LiquidConfig {
-    /// Both switches are hard gates for the shared secondary population.
+    /// Blood retains ballistic droplets independently of optional froth.
     pub fn uses_whitewater(&self) -> bool {
-        self.whitewater.enabled && self.foam.enabled && self.whitewater.max_particles > 0
+        self.whitewater.enabled
+            && self.whitewater.max_particles > 0
+            && (self.foam.enabled || self.preset == LiquidPreset::ArterialBlood)
+    }
+
+    pub fn uses_foam(&self) -> bool {
+        self.uses_whitewater() && self.foam.enabled
     }
 
     pub fn uses_narrow_band(&self) -> bool {
@@ -1282,7 +1304,8 @@ impl DomainConfig {
                 cap * 80
             };
             let ww = if self.liquid.uses_whitewater() {
-                (self.liquid.whitewater.max_particles as u64).saturating_mul(48)
+                (self.liquid.whitewater.max_particles as u64)
+                    .saturating_mul(crate::liquid_solver::WHITEWATER_STRIDE)
             } else {
                 0
             };

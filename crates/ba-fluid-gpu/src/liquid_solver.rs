@@ -92,8 +92,15 @@ const MIN_STORAGE_BUFFERS: u32 = 8;
 
 /// Bytes per particle, derived from the WGSL layout (5 x `vec4<f32>`).
 const PARTICLE_STRIDE: u64 = size_of::<GpuParticle>() as u64;
-/// Bytes per whitewater particle (3 x `vec4<f32>`).
-const WHITEWATER_STRIDE: u64 = size_of::<GpuWhitewater>() as u64;
+// Keep the public 48-byte cache ABI. Only the device keeps a fourth
+// vector: advected density, clearance, lifetime envelope, film fraction.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TrackedDrop {
+    drop: GpuWhitewater,
+    optical: [f32; 4],
+}
+pub(crate) const WHITEWATER_STRIDE: u64 = size_of::<TrackedDrop>() as u64;
 /// Bytes per `vec2<u32>` Morton key.
 const KEY_STRIDE: u64 = 8;
 
@@ -105,7 +112,7 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const _: () = assert!(WORKGROUP_SIZE == 64);
 const _: () = assert!(GRID_WORKGROUP_SIZE == 128);
 const _: () = assert!(PARTICLE_STRIDE == 80);
-const _: () = assert!(WHITEWATER_STRIDE == 48);
+const _: () = assert!(WHITEWATER_STRIDE == 64);
 
 /// Per-frame timing, occupancy and health reported by
 /// [`GpuLiquidSolver::step_frame`].
@@ -159,6 +166,8 @@ struct SecondaryPipelines {
     whitewater: wgpu::ComputePipeline,
     cluster_clear: wgpu::ComputePipeline,
     cluster_deposit: wgpu::ComputePipeline,
+    splat_history: wgpu::ComputePipeline,
+    gather_history: wgpu::ComputePipeline,
     spawn: wgpu::ComputePipeline,
 }
 
@@ -620,6 +629,11 @@ impl GpuLiquidSolver {
             &layouts,
             palette.mixed(),
             whitewater_capacity > 0,
+            if domain.liquid.uses_foam() {
+                domain.liquid.foam.nucleation_rate
+            } else {
+                0.
+            },
         )?;
 
         let (closed_mask, open_mask) = boundary_masks(domain.boundaries);
@@ -651,7 +665,7 @@ impl GpuLiquidSolver {
         };
         let resident_bytes = live + band.as_ref().map_or(0, |b| b.allocated_bytes);
         let mut solver = Self {
-            optics: if palette.mixed() || domain.liquid.uses_whitewater() {
+            optics: if palette.mixed() || domain.liquid.uses_foam() {
                 Some(optics::Optics::new(&ctx)?)
             } else {
                 None
@@ -1075,17 +1089,59 @@ impl GpuLiquidSolver {
     ///
     /// [`FluidError::GpuExecution`] when the buffer cannot be mapped.
     pub fn read_whitewater(&self) -> FluidResult<Vec<GpuWhitewater>> {
-        if self.whitewater_capacity == 0 || self.last_stats.whitewater_count == 0 {
-            return Ok(Vec::new());
-        }
-        let values = self.ctx.read_buffer_typed::<GpuWhitewater>(
-            &self.whitewater,
-            usize::try_from(self.whitewater_capacity).unwrap_or(usize::MAX),
-        )?;
+        Ok(self.live_drops()?.map(|p| p.drop).collect())
+    }
+
+    fn live_drops(&self) -> FluidResult<impl Iterator<Item = TrackedDrop>> {
+        let count = if self.last_stats.whitewater_count == 0 {
+            0
+        } else {
+            self.whitewater_capacity as usize
+        };
+        let values = if count == 0 {
+            vec![]
+        } else {
+            self.ctx
+                .read_buffer_typed::<TrackedDrop>(&self.whitewater, count)?
+        };
         Ok(values
             .into_iter()
-            .filter(|particle| particle.pos_life[3] > 0.0 && particle.pos_life[3].is_finite())
-            .collect())
+            .filter(|p| p.drop.pos_life[3] > 0. && p.drop.pos_life[3].is_finite()))
+    }
+
+    pub(crate) fn optical_drops(
+        &self,
+    ) -> FluidResult<(Vec<GpuWhitewater>, crate::sequence::PointFields)> {
+        let mut points = Vec::new();
+        let mut fog = Vec::new();
+        let mut film = Vec::new();
+        let mut limit = Vec::new();
+        let pitch = self.liquid.foam.voxel_pitch(self.dx);
+        for p in self.live_drops()? {
+            let [coverage, gap, envelope, fraction] = p.optical;
+            let r = p.drop.meta[0];
+            // Leave space for trilinear reconstruction beyond active VDB
+            // voxel centres; a grazing film may have no safe fog support.
+            let clear = (gap - self.dx * 0.001).max(0.);
+            let dense = coverage.clamp(0., 1.);
+            // Isolated menisci scatter through the film shader. Fade in
+            // volumetric support only as the advected density accumulates.
+            let t = ((dense - 0.14) / 0.47).clamp(0., 1.);
+            let support =
+                (1.65 * r + self.dx * 0.82 * dense).min(4. * pitch) * t * t * (3. - 2. * t);
+            fog.push((support * envelope * fraction).min((clear - 3.0 * pitch).max(0.)));
+            film.push((r * envelope * (1. - 0.83 * dense * fraction)).min(clear));
+            limit.push(clear);
+            points.push(p.drop);
+        }
+        Ok((
+            points,
+            vec![
+                ("film_radius", film),
+                ("fog_radius", fog),
+                ("wall_limit", limit),
+            ],
+        ))
     }
     pub(crate) fn clear_receivers(&mut self) {
         self.charts.clear();
@@ -1171,7 +1227,7 @@ impl GpuLiquidSolver {
                 foam.vorticity_threshold,
                 foam.clumping,
                 foam.dissolve_rate_s,
-                if self.whitewater_capacity > 0 {
+                if self.liquid.uses_foam() {
                     foam.bubble_radius_mm
                 } else {
                     0.
@@ -1680,6 +1736,36 @@ impl GpuLiquidSolver {
                     GRID_WORKGROUP_SIZE,
                 ),
             );
+
+            // The final drift has finished. Grid scratch is dead until
+            // rebalance. Advect history even on frames skipped by export.
+            if substep + 1 == substeps
+                && self.liquid.uses_foam()
+                && let Some(sec) = &self.pipelines.secondary
+            {
+                let bind = &self.binds.whitewater[sim_index];
+                dispatch(
+                    &mut pass,
+                    "clear optical grid",
+                    &sec.cluster_clear,
+                    bind,
+                    flat_groups(self.cells, 128),
+                );
+                dispatch(
+                    &mut pass,
+                    "scatter carried density",
+                    &sec.splat_history,
+                    bind,
+                    whitewater,
+                );
+                dispatch(
+                    &mut pass,
+                    "gather filtered density",
+                    &sec.gather_history,
+                    bind,
+                    whitewater,
+                );
+            }
 
             if sort_now && substep == 0 {
                 // The sort ends in a buffer copy, so the fused pass has to be
@@ -2452,6 +2538,7 @@ fn create_pipelines(
     layouts: &LiquidLayouts,
     mixed: bool,
     foam: bool,
+    nucleation_rate: f32,
 ) -> FluidResult<LiquidPipelines> {
     let p2g_module = compile_module(ctx, "liquid_p2g", crate::shaders::LIQUID_P2G)?;
     let grid_module = compile_module(
@@ -2588,10 +2675,28 @@ fn create_pipelines(
             &g2p_layout,
             &g2p_module,
             "g2p_advect",
-            &[("PHASES", f64::from(mixed)), ("AERATION", f64::from(foam))],
+            &[
+                ("PHASES", f64::from(mixed)),
+                ("AERATION", f64::from(foam)),
+                ("NUCLEATION", f64::from(nucleation_rate)),
+            ],
         )?,
         secondary: if let Some(whitewater_module) = whitewater_module {
             Some(SecondaryPipelines {
+                splat_history: build_pipeline(
+                    device,
+                    "foam-history-splat",
+                    &whitewater_layout,
+                    &whitewater_module,
+                    "splat_history",
+                )?,
+                gather_history: build_pipeline(
+                    device,
+                    "foam-history-gather",
+                    &whitewater_layout,
+                    &whitewater_module,
+                    "gather_history",
+                )?,
                 spawn: build_pipeline(
                     device,
                     "liquid-spawn-spray",
@@ -2613,12 +2718,13 @@ fn create_pipelines(
                     &whitewater_module,
                     "deposit_clusters",
                 )?,
-                whitewater: build_pipeline(
+                whitewater: specialized(
                     device,
                     "liquid-step-whitewater",
                     &whitewater_layout,
                     &whitewater_module,
                     "step_whitewater",
+                    &[("CARBONATED", f64::from(nucleation_rate > 0.))],
                 )?,
             })
         } else {
