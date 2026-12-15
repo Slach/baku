@@ -40,7 +40,9 @@ JOBS="${JOBS:-28}"
 PATCH_FILE="${BAKU_PATCH:-${REPO_ROOT}/patches/blender-5.3-ba-lib.patch}"
 BLENDER_TAG="v5.3.0"
 BLENDER_COMMIT="02f0899d78e374b63e7181d9061e1f7ab03419cc"
-OPTIX_TAG="v8.1.0"
+BLENDER_SHA256="e6720e6c339b37b04746272176aaa5a73dfb3f70368705e817704ae402f3f195"
+MIRROR="https://baku-upstream.anoma.ly/sha256"
+# OptiX v8.1.0
 OPTIX_COMMIT="50021ea0af6d41609a97777ceebbdf1e1d34efe7"
 
 case "$(uname -s)" in
@@ -49,6 +51,8 @@ case "$(uname -s)" in
     # the Command Line Tools') and Blender's CMAKE_OSX_SYSROOT (the active developer dir's).
     export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
     PLATFORM_LIBS="macos_arm64"
+    LIB_COMMIT="15fb54980d88e6e1a19ae050faf5fbbd1db6364c"
+    LIB_SHA256="46ecb397d25d9229c38b23a19b5e582eb3a312f75a0d539df5481ff88c4d8b1d"
     LIB_EXT="dylib"
     LIB_FILE="libbaku.dylib"
     PLATFORM_ARGS=(
@@ -62,6 +66,8 @@ case "$(uname -s)" in
     ;;
   *)
     PLATFORM_LIBS="linux_x64"
+    LIB_COMMIT="e92f1a54a92c774fbeb0cf51c4652bc510d9a50a"
+    LIB_SHA256="9e5fab019a0b1635c4e65f624c66f18b8fcc28b4195608ed162f43a4bf38ea93"
     LIB_EXT="so"
     LIB_FILE="libbaku.so"
     PLATFORM_ARGS=(
@@ -310,18 +316,50 @@ fi
 export PATH="$HOME/.local/bin:$PATH"
 mkdir -p "${SRC_ROOT}"
 
-if [ ! -e "${BLENDER_DIR}/.git" ]; then
-  git clone --depth 1 --branch "${BLENDER_TAG}" https://projects.blender.org/blender/blender.git "${BLENDER_DIR}"
-fi
-ACTUAL_COMMIT="$(git -C "${BLENDER_DIR}" rev-parse HEAD)"
-if [ "${ACTUAL_COMMIT}" != "${BLENDER_COMMIT}" ]; then
-  echo "WARNING: Blender HEAD is ${ACTUAL_COMMIT}, expected pinned ${BLENDER_COMMIT}" >&2
-fi
+sha256_of() {
+  if command -v sha256sum >/dev/null; then
+    sha256sum "$1" | cut -d ' ' -f 1
+  else
+    shasum -a 256 "$1" | cut -d ' ' -f 1
+  fi
+}
 
-# The lib dir inside the source tree is cloned once; BLENDER_LIBDIR names a prepared one (a lane's
-# overlay, a Python/GL/X11-free OpenUSD) and is used as it is.
-if [ -z "${BLENDER_LIBDIR:-}" ] && [ ! -e "${LIBDIR}/.git" ]; then
-  git clone --depth 1 --branch blender-v5.3-release "https://projects.blender.org/blender/lib-${PLATFORM_LIBS}.git" "${LIBDIR}"
+# The archives contain the pinned Git blobs with LFS pointers materialized. Only
+# publish a complete tree; never overlay a partial extraction or a developer checkout.
+install_tree() (
+  local dir=$1 commit=$2 digest=$3 tmp
+  if [ -e "$dir/.git" ]; then
+    [ "$(git -C "$dir" rev-parse HEAD)" = "$commit" ] || {
+      echo "Expected $commit in $dir" >&2; exit 1
+    }
+    return
+  fi
+  if [ -f "$dir/.baku-sha256" ]; then
+    [ "$(cat "$dir/.baku-sha256")" = "$digest" ] || {
+      echo "Wrong archive in $dir; select a clean tree" >&2; exit 1
+    }
+    return
+  fi
+  mkdir -p "$(dirname "$dir")"
+  if [ -d "$dir" ]; then rmdir "$dir"; fi
+  tmp="$(mktemp -d "$dir.tmp.XXXXXXXX")"
+  trap 'rm -rf "$tmp"' EXIT
+  echo "Fetching $dir at $commit"
+  curl -fsSL --retry 3 -o "$tmp/archive" "$MIRROR/$digest.tar.zst"
+  [ "$(sha256_of "$tmp/archive")" = "$digest" ] || {
+    echo "SHA-256 mismatch for $dir (expected $digest)" >&2; exit 1
+  }
+  mkdir "$tmp/tree"
+  zstd -dcq "$tmp/archive" | tar -xf - -C "$tmp/tree"
+  printf '%s\n' "$digest" > "$tmp/tree/.baku-sha256"
+  mv "$tmp/tree" "$dir"
+)
+
+echo "Blender $BLENDER_TAG and lib/$PLATFORM_LIBS"
+install_tree "$BLENDER_DIR" "$BLENDER_COMMIT" "$BLENDER_SHA256"
+# BLENDER_LIBDIR may name a prepared local overlay.
+if [ -z "${BLENDER_LIBDIR:-}" ]; then
+  install_tree "$LIBDIR" "$LIB_COMMIT" "$LIB_SHA256"
 fi
 [ -d "${LIBDIR}" ] || { echo "No lib dir at ${LIBDIR}: set BLENDER_LIBDIR to Blender's precompiled libs" >&2; exit 1; }
 
@@ -423,12 +461,9 @@ if [ -n "${CCACHE:-}" ]; then
   EXTRA_ARGS+=("-DCMAKE_C_COMPILER_LAUNCHER=${CCACHE}" "-DCMAKE_CXX_COMPILER_LAUNCHER=${CCACHE}")
 fi
 
-if [ "${PLATFORM_LIBS}" = "linux_x64" ] && [ ! -d "${OPTIX_DIR}/.git" ]; then
-  git clone --depth 1 --branch "${OPTIX_TAG}" https://github.com/NVIDIA/optix-dev.git "${OPTIX_DIR}"
-fi
-if [ "${PLATFORM_LIBS}" = "linux_x64" ] && [ "$(git -C "${OPTIX_DIR}" rev-parse HEAD)" != "${OPTIX_COMMIT}" ]; then
-  echo "OptiX ${OPTIX_TAG} in ${OPTIX_DIR} is not the pinned ${OPTIX_COMMIT}" >&2
-  exit 1
+if [ "$PLATFORM_LIBS" = linux_x64 ]; then
+  install_tree "$OPTIX_DIR" "$OPTIX_COMMIT" \
+    0b1f532ae6856a8ba5e2dabc2588cc7d97469f4559c994cc3f89528b475b6d6a
 fi
 
 # Apply our C ABI shim patch idempotently, judged by the patch itself and not by the existence of
@@ -436,11 +471,7 @@ fi
 # different patch version (or unrelated edits), and silently computing a new hash over it would
 # stamp the library with a patch it was not built from.
 [ -f "${PATCH_FILE}" ] || { echo "No patch file ${PATCH_FILE}: set BAKU_PATCH to the patch the source tree carries" >&2; exit 1; }
-if command -v sha256sum > /dev/null; then
-  PATCH_SHA256="$(sha256sum "${PATCH_FILE}" | cut -d ' ' -f 1)"
-else
-  PATCH_SHA256="$(shasum -a 256 "${PATCH_FILE}" | cut -d ' ' -f 1)"
-fi
+PATCH_SHA256="$(sha256_of "$PATCH_FILE")"
 
 patch_state() {
   # Prints 0 when already applied and reversible, 1 when it applies cleanly to this tree, 2 when
@@ -474,10 +505,10 @@ case "$(patch_state)" in
       echo "ERROR: ${PATCH_FILE} neither applies to nor reverse-applies from ${BLENDER_DIR}."
       echo "The tree carries a different patch version or unrelated edits to the files the patch"
       echo "touches; refusing to build and stamp a patch hash over it. Use a clean tree at"
-      echo "${BLENDER_COMMIT} (for example: git -C ${BLENDER_DIR} reset --hard ${BLENDER_COMMIT} if"
-      echo "it holds no work of yours), or point BLENDER_DIR at a clean worktree."
-      echo "Files the tree reports as modified (first 10):"
-      git -C "${BLENDER_DIR}" status --short | sed -n '1,10p'
+      echo "${BLENDER_COMMIT}, or point BLENDER_DIR at a clean worktree."
+      if [ -e "$BLENDER_DIR/.git" ]; then
+        git -C "$BLENDER_DIR" status --short | sed -n '1,10p'
+      fi
     } >&2
     exit 1
     ;;

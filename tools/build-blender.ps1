@@ -206,37 +206,56 @@ if ($env:BAKU_SCAN_ONLY -eq '1') {
     return
 }
 
-function Checkout($Dir, $Url, $Ref) {
-    if (!(Test-Path "$Dir\.git")) {
-        Invoke-Checked git @('clone', '-c', 'core.autocrlf=false', '--depth', '1', '--branch', $Ref, $Url, $Dir)
+$mirror = 'https://baku-upstream.anoma.ly/sha256'
+function Get-Archive($Path, $Digest, $Extension) {
+    Invoke-Checked curl.exe @('-fsSL', '--retry', '3', '-o', $Path, "$mirror/$Digest.$Extension")
+    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Digest) {
+        throw "SHA-256 mismatch for $Path (expected $Digest)"
     }
 }
-Checkout $src https://projects.blender.org/blender/blender.git v5.3.0
-if ((Invoke-Checked git @('-C', $src, 'rev-parse', 'HEAD')) -ne '02f0899d78e374b63e7181d9061e1f7ab03419cc') {
-    throw "Expected Blender 5.3.0 (02f0899d) in $src"
+
+# Keep prepared worktrees usable offline. Stage new trees beside their final
+# path so an interrupted extraction cannot pass as a prepared dependency.
+function Install-Tree($Dir, $Commit, $Digest) {
+    if (Test-Path -LiteralPath "$Dir\.git") {
+        if ((Invoke-Checked git @('-C', $Dir, 'rev-parse', 'HEAD')) -ne $Commit) {
+            throw "Expected $Commit in $Dir"
+        }
+        return
+    }
+    if (Test-Path -LiteralPath "$Dir\.baku-sha256") {
+        if ((Get-Content -LiteralPath "$Dir\.baku-sha256" -Raw).Trim() -ne $Digest) {
+            throw "Wrong archive in $Dir; select a clean tree"
+        }
+        return
+    }
+    if (Test-Path -LiteralPath $Dir) { [IO.Directory]::Delete($Dir) }
+    $tmp = "$Dir.tmp.$([guid]::NewGuid())"
+    New-Item -ItemType Directory -Path "$tmp\tree" -Force | Out-Null
+    try {
+        Write-Host "Fetching $Dir at $Commit"
+        Get-Archive "$tmp\archive" $Digest 'tar.zst'
+        # Windows tar.exe skips Unicode paths in Blender's test data.
+        Invoke-Checked cmake.exe @('-E', 'chdir', "$tmp\tree", 'cmake.exe', '-E', 'tar', 'xf', "$tmp\archive")
+        Set-Content -LiteralPath "$tmp\tree\.baku-sha256" -Value $Digest -Encoding ascii
+        [IO.Directory]::Move("$tmp\tree", $Dir)
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force
+    }
 }
-# Fetch Blender's exact submodule revision, including Git LFS payloads. A prepared lib dir (a lane's
-# overlay, a Python-free OpenUSD) carries no .git and is used as it is.
-$libCommit = '4d0478217fd7f53e785cdbac95de8f726f35cd55'
+
+# Blender v5.3.0 and the exact lib/windows_x64 gitlink, including its LFS payloads.
+Install-Tree $src '02f0899d78e374b63e7181d9061e1f7ab03419cc' 'e6720e6c339b37b04746272176aaa5a73dfb3f70368705e817704ae402f3f195'
 $gitItem = Get-Item -LiteralPath "$libs\.git" -Force -ErrorAction SilentlyContinue
-$isOverlay = $null -ne $gitItem -and ($gitItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
-if ($isOverlay) {
-    Write-Host "Prepared lib overlay $libs (.git is a junction): skipping git lfs pull"
-} elseif (Test-Path "$libs\.git") {
-    if ((Invoke-Checked git @('-C', $libs, 'rev-parse', 'HEAD')) -ne $libCommit) { throw "Wrong Blender 5.3 Windows libraries in $libs" }
-    Invoke-Checked git @('-C', $libs, 'lfs', 'pull')
-} elseif (!(Test-Path "$libs\imath") -or !(Test-Path "$libs\tbb")) {
-    Invoke-Checked git @('init', '-q', $libs)
-    Invoke-Checked git @('-C', $libs, 'remote', 'add', 'origin', 'https://projects.blender.org/blender/lib-windows_x64.git')
-    Invoke-Checked git @('-C', $libs, 'fetch', '--depth', '1', 'origin', $libCommit)
-    Invoke-Checked git @('-C', $libs, '-c', 'core.autocrlf=false', 'checkout', '-q', 'FETCH_HEAD')
-    if ((Invoke-Checked git @('-C', $libs, 'rev-parse', 'HEAD')) -ne $libCommit) { throw "Wrong Blender 5.3 Windows libraries in $libs" }
-    Invoke-Checked git @('-C', $libs, 'lfs', 'pull')
+$isOverlay = $null -ne $gitItem -and ($gitItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
+if ($env:BLENDER_LIBDIR -and ($isOverlay -or (!$gitItem -and !(Test-Path "$libs\.baku-sha256") -and
+        (Test-Path "$libs\imath") -and (Test-Path "$libs\tbb")))) {
+    Write-Host "Using prepared lib overlay $libs"
 } else {
-    Write-Host "Prepared lib dir $libs (no .git): used as it is"
+    Install-Tree $libs '4d0478217fd7f53e785cdbac95de8f726f35cd55' '7d18e6c86d71ba023374fc90c9e665ce5be2b30844190b66bc93bc51e351f155'
 }
-Checkout $optix https://github.com/NVIDIA/optix-dev.git v8.1.0
-if ((Invoke-Checked git @('-C', $optix, 'rev-parse', 'HEAD')) -ne '50021ea0af6d41609a97777ceebbdf1e1d34efe7') { throw "Expected OptiX v8.1.0 in $optix" }
+# OptiX v8.1.0
+Install-Tree $optix '50021ea0af6d41609a97777ceebbdf1e1d34efe7' '0b1f532ae6856a8ba5e2dabc2588cc7d97469f4559c994cc3f89528b475b6d6a'
 if (Test-Path "$src\source\creator\ba_shim.h") {
     Invoke-Checked git @('-C', $src, 'apply', '--reverse', '--check', $patch)
 } else {
@@ -373,11 +392,7 @@ $portable = Location-Or $env:PORTABLE_BLENDER_DIR "$root\blender-portable"
 if (!$env:PORTABLE_BLENDER_DIR -and !(Test-Path "$portable/blender.exe")) {
     $zip = Join-Path $build 'blender-5.3.0-windows-x64.zip'
     try {
-        Invoke-Checked curl.exe @('-fsSL', '--retry', '3', '-o', $zip,
-            'https://download.blender.org/release/Blender5.3/blender-5.3.0-windows-x64.zip')
-        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '3ac567a63d59d9934f7b9213bfb27ba05760e1fb366f8f55c381573ec3eabfa8') {
-            throw 'Blender Windows distribution checksum mismatch'
-        }
+        Get-Archive $zip '3ac567a63d59d9934f7b9213bfb27ba05760e1fb366f8f55c381573ec3eabfa8' 'zip'
         New-Item -ItemType Directory -Force -Path $portable | Out-Null
         Invoke-Checked tar.exe @('-xf', $zip, '-C', $portable, '--strip-components', '1')
     } finally {

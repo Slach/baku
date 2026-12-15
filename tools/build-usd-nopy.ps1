@@ -43,7 +43,7 @@ Parallel compile jobs. Default: min(8, logical processors).
 .NOTES
 Environment (explicit paths are never guessed; see the fallbacks below):
   USD_TARBALL      upstream tarball. Default: $WorkDir\usd-v26.08.tar.gz, then
-                   $HOME\work\no-python\usd-v26.08.tar.gz; otherwise fetched from GitHub. Its
+                   $HOME\work\no-python\usd-v26.08.tar.gz; otherwise fetched from the Baku R2 mirror. Its
                    SHA-256 is pinned below and checked before any archive is extracted.
   BLENDER_LIBDIR   Blender 5.3 prebuilt deps (read only), e.g. C:\Users\me\bl. BASE_LIBDIR is
                    accepted as an alias. An explicit path that is not a complete lib dir fails
@@ -109,7 +109,7 @@ $UsdVersion = '26.08'
 # Blender 5.3 builds from; its MD5 is 333b9530b83bf74036af45d25bdaa4a0). Checked before ANY cached
 # or freshly downloaded archive is extracted: a different source can change hunk counts or the ABI.
 $UsdSha256 = '4bccbb95cddda1dbeef2f74a08b9456352f2aa91bfd4578c0c613009c7950149'
-$UsdUri = "https://github.com/PixarAnimationStudios/OpenUSD/archive/v$UsdVersion.tar.gz"
+$UsdUri = "https://baku-upstream.anoma.ly/sha256/${UsdSha256}.tar.gz"
 # pxrBlender_v26_08: identical to Blender's USD_NAMESPACE
 # (build_files\build_environment\cmake\usd.cmake).
 $UsdNamespace = 'pxrBlender_v' + ($UsdVersion -replace '\.', '_')
@@ -438,9 +438,11 @@ function Resolve-Tarball {
         Write-Step "downloading $UsdUri"
         & curl.exe -fL --retry 3 -o $partial $UsdUri
         if ($LASTEXITCODE -ne 0) { Stop-Build "curl failed to download $UsdUri (exit $LASTEXITCODE)" }
+        Assert-Tarball $partial
         Move-Item -LiteralPath $partial -Destination $resolved -Force
+    } else {
+        Assert-Tarball $resolved
     }
-    Assert-Tarball $resolved
     return $resolved
 }
 

@@ -33,7 +33,7 @@
 # Environment (explicit paths are never guessed; see the fallbacks below)
 #   USD_TARBALL      upstream tarball. Default: $WORKDIR/usd-v26.08.tar.gz, then
 #                    ~/work/usd-nogl-spike/usd-v26.08.tar.gz; otherwise fetched
-#                    from GitHub. Its SHA-256 is pinned below and checked before
+#                    from the Baku R2 mirror. Its SHA-256 is pinned below and checked before
 #                    any archive is extracted.
 #   BLENDER_LIBDIR   Blender 5.3 prebuilt deps (read only). BASE_LIBDIR is
 #                    accepted as an alias. When neither is set, a short list of
@@ -102,7 +102,7 @@ USD_VERSION="26.08"
 # Checked before ANY cached or freshly downloaded archive is extracted: a
 # different source can change hunk counts, the ABI or the RPATH contract.
 USD_SHA256="4bccbb95cddda1dbeef2f74a08b9456352f2aa91bfd4578c0c613009c7950149"
-USD_URI="https://github.com/PixarAnimationStudios/OpenUSD/archive/v${USD_VERSION}.tar.gz"
+USD_URI="https://baku-upstream.anoma.ly/sha256/${USD_SHA256}.tar.gz"
 USD_NAMESPACE="pxrBlender_v$(printf '%s' "$USD_VERSION" | tr '.' '_')"   # pxrBlender_v26_08
 
 # Patches Blender 5.3 applies to USD 26.08, in this exact order.
@@ -299,9 +299,11 @@ resolve_tarball() {
     USD_TARBALL="$WORKDIR/usd-v$USD_VERSION.tar.gz"
     log "downloading $USD_URI"
     curl -fL --retry 3 -o "$USD_TARBALL.part" "$USD_URI"
+    verify_tarball "$USD_TARBALL.part"
     mv "$USD_TARBALL.part" "$USD_TARBALL"
+  else
+    verify_tarball "$USD_TARBALL"
   fi
-  verify_tarball "$USD_TARBALL"
 }
 
 reuse_prepared() {
@@ -467,7 +469,7 @@ if (( BASH_REMATCH[1] < 3 || (BASH_REMATCH[1] == 3 && BASH_REMATCH[2] < 27) )); 
       trap 'rm -rf "$tmp"' EXIT
       log "downloading $dist for OpenUSD"
       curl -fL --retry 3 -o "$tmp/cmake.tar.gz" \
-        "https://github.com/Kitware/CMake/releases/download/v3.31.6/$dist.tar.gz"
+        "https://baku-upstream.anoma.ly/sha256/${digest}.tar.gz"
       [ "$(sha256_of "$tmp/cmake.tar.gz")" = "$digest" ] || die "$dist SHA-256 mismatch"
       tar -xzf "$tmp/cmake.tar.gz" -C "$tmp"
       mv "$tmp/$dist" "$WORKDIR/cmake/"
