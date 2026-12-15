@@ -1,6 +1,7 @@
 // =============================================================================
 // liquid_g2p.wgsl (V3 — Centred Staggered MAC APIC/FLIP Gather, Substep-Invariant
-// Time-Rate Wall Adhesion, Per-Collider Sticky ABI, Distinct Stuck Count)
+// Time-Rate Wall Adhesion, Per-Collider Sticky ABI, Distinct Stuck Count,
+// Per-Second Hazard Foam/Spray/Bubble Spawn Metadata)
 //
 // Standalone portable WGSL 1.0 compute shader (Vulkan / Metal / DX12).
 // =============================================================================
@@ -28,7 +29,36 @@ struct GpuSimParams {
   extra:             vec4<f32>,   // time_s, spray_radius_min_m, adhesion_yield_stress, secondary_lifetime_s
   witness_min: vec4<f32>,
   witness_max: vec4<f32>,
+  // Foam birth parameters. Whitewater is the master switch; foam_b.w <= 0
+  // disables foam births too.
+  foam_a: vec4<f32>, // trapped_air_rate (s^-1), crest_threshold (dimensionless kappa*dx), edge_affinity (dimensionless), edge_shear_threshold (m/s)
+  foam_b: vec4<f32>, // vorticity_threshold (s^-1), clumping (0..1), dissolve_rate_s (s^-1, phase changes), bubble_radius_mm (mm; w<=0 disables foam)
+  densities: vec4<f32>,
+  viscosities: vec4<f32>,
+  exponents: vec4<f32>,
+  yields: vec4<f32>,
+  tensions: vec4<f32>,
+  mixing: vec4<f32>,
 };
+
+// c2_flags bit layout (u32 bitcast):
+//   bit 0      alive
+//   bit 1      stuck
+//   bit 2      spawn request ("wants" in whitewater spawn)
+//   bits 3..18 legacy 16-bit per-second hazard phase accumulator
+//   bits 19..20 spawn kind: 0 spray, 1 foam, 2 bubble
+//   bit 21     spawn edge flag (obstacle/closed-domain-wall edge birth)
+const FLAG_ALIVE: u32 = 1u;
+const FLAG_STUCK: u32 = 2u;
+const FLAG_SPAWN: u32 = 4u;
+const FLAG_PHASE_SHIFT: u32 = 3u;
+const FLAG_PHASE_MASK: u32 = 65535u;
+const FLAG_KIND_SHIFT: u32 = 19u;
+const FLAG_KIND_MASK: u32 = 3u;
+const FLAG_EDGE_BIT: u32 = 1u << 21u;
+const KIND_SPRAY: u32 = 0u;
+const KIND_FOAM: u32 = 1u;
+const KIND_BUBBLE: u32 = 2u;
 
 @group(0) @binding(0) var<uniform> params: GpuSimParams;
 @group(0) @binding(1) var<storage, read_write> particles: array<GpuParticle>;
@@ -36,6 +66,7 @@ struct GpuSimParams {
 @group(0) @binding(3) var<storage, read> grid_vel_prev: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> grid_obs_sdf: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> grid_obs_vel: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> grid_fixed: array<i32>;
 @group(0) @binding(7) var<storage, read_write> counters: array<atomic<u32>>;
 
 fn finite_f32(x: f32) -> bool {
@@ -206,6 +237,59 @@ fn liquid_mass(c: vec3<i32>) -> f32 {
   return grid_vel[face_index_clamped(c.x, c.y, c.z)].w;
 }
 
+// Convex free-surface curvature in grid-scaled units (kappa * dx). The color
+// field is 1 in liquid and 0 in air, so a convex crest has a negative
+// Laplacian of liquid mass. The gradient floor screens the flat-interface
+// turning-line singularity; no curvature is reported without a surface.
+fn free_surface_curvature_dx(c: vec3<i32>) -> f32 {
+  let m = liquid_mass(c);
+  let mxp = liquid_mass(c + vec3<i32>(1, 0, 0));
+  let mxm = liquid_mass(c - vec3<i32>(1, 0, 0));
+  let myp = liquid_mass(c + vec3<i32>(0, 1, 0));
+  let mym = liquid_mass(c - vec3<i32>(0, 1, 0));
+  let mzp = liquid_mass(c + vec3<i32>(0, 0, 1));
+  let mzm = liquid_mass(c - vec3<i32>(0, 0, 1));
+  let g = vec3<f32>(0.5 * (mxp - mxm), 0.5 * (myp - mym), 0.5 * (mzp - mzm));
+  let lap = mxp + mxm + myp + mym + mzp + mzm - 6.0 * m;
+  let convex = max(-lap, 0.0);
+  return min(convex / max(length(g), 0.05), 8.0);
+}
+
+// Contact-edge impingement shear stress [Pa]. The viscous estimate uses the
+// half-voxel gradient next to the wall; dx screens the turning-line
+// singularity. A baseline turbulent skin-friction term covers inertial
+// impingement at high tangential speed (Cheng, Sun & Gordillo 2022).
+fn wall_shear_tau_pa(u_t: f32, rho: f32, mu_eff: f32, dx: f32) -> f32 {
+  let d = max(dx, 1.0e-6);
+  let visc = mu_eff * u_t / max(0.5 * d, 1.0e-6);
+  let inertial = rho * 0.005 * u_t * u_t;
+  return max(visc, inertial);
+}
+
+// Edge foam birth hazard [s^-1] from relative tangential shear and normal
+// impact at an obstacle or closed domain wall. edge_shear_threshold and the
+// velocities are m/s; edge_affinity and proximity are dimensionless.
+fn edge_foam_rate_s(
+  trapped_air_rate: f32,
+  edge_affinity: f32,
+  edge_shear_threshold: f32,
+  u_t: f32,
+  u_n: f32,
+  proximity: f32,
+  rho: f32,
+  mu_eff: f32,
+  dx: f32
+) -> f32 {
+  let thr = max(edge_shear_threshold, 0.05);
+  let shear_excess = clamp((u_t - edge_shear_threshold) / thr, 0.0, 2.0);
+  let impact_excess = clamp((u_n - edge_shear_threshold) / thr, 0.0, 2.0);
+  let tau = max(wall_shear_tau_pa(u_t, rho, mu_eff, dx), 0.0);
+  let tau_ref = max(rho * 0.005 * thr * thr, 1.0e-9);
+  let stress_gain = 1.0 + min(tau / tau_ref, 1.0);
+  let term = clamp(shear_excess * stress_gain + impact_excess, 0.0, 3.0);
+  return max(trapped_air_rate, 0.0) * max(edge_affinity, 0.0) * term * clamp(proximity, 0.0, 1.0);
+}
+
 struct Fit {
   pic: f32,
   prev: f32,
@@ -340,12 +424,38 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
     }
   }
 
+  // Surface/interface fields are shared by the legacy spray test and the foam
+  // births below. Cell mass is 1 in liquid and near 0 in air.
+  let c = vec3<i32>(floor(rel));
+  var mass = 1.0;
+  var air = 1.0;
+  if (params.whitewater_cfg.w > 0.0) {
+    mass = liquid_mass(c);
+    air = min(min(liquid_mass(c + vec3<i32>(1, 0, 0)), liquid_mass(c - vec3<i32>(1, 0, 0))),
+                min(min(liquid_mass(c + vec3<i32>(0, 1, 0)), liquid_mass(c - vec3<i32>(0, 1, 0))),
+                    min(liquid_mass(c + vec3<i32>(0, 0, 1)), liquid_mass(c - vec3<i32>(0, 0, 1)))));
+  }
+  let legacy_surface = air < 0.24 && mass < 0.98;
+  let near_air_gate = clamp((0.24 - air) / 0.24, 0.0, 1.0);
+
+  // Foam parameter unpacking. Units match foam_a/foam_b comments above.
+  let foam_enabled = params.whitewater_cfg.w > 0.0 && params.foam_b.w > 0.0 && near_air_gate > 0.0;
+  let trapped_air_rate = max(params.foam_a.x, 0.0);
+  let crest_threshold = max(params.foam_a.y, 0.0);
+  let edge_affinity = max(params.foam_a.z, 0.0);
+  let edge_shear_threshold = max(params.foam_a.w, 0.0);
+  let vorticity_threshold = max(params.foam_b.x, 0.0);
+  let rho_phys = max(params.fluid_phys.x, 1.0e-6);
+  let mu_eff = max(params.fluid_phys.z, 0.0);
+  let sigma = max(params.fluid_phys.w, 1.0e-6);
+
   // At a closed domain face the pressure kick has already removed part of
   // the incoming normal momentum. Account for that impulse (not the speed
   // along a slip wall) in the Coulomb friction budget at impact.
   let end_mask = params.bounds_flags.x;
   let contact_band = 1.75 * dx;
   let mu = params.adhesion_a.z * params.adhesion_b.w;
+  var edge_wall_rate_raw_s = 0.0;
   for (var a = 0u; a < 3u; a++) {
     let upper = domain_max[a] - pos[a] < pos[a] - domain_min[a];
     let bit = select(1u, 2u, upper) << (2u * a);
@@ -356,18 +466,42 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
       let impulse = max(min(vn, 0.0) - dot(vel, n), 0.0);
       let rel_t = v_new - vn * n;
       let coverage = clamp((contact_band - d) / (0.75 * dx), 0.0, 1.0);
+      let wall_u_t = length(rel_t);
+      if (foam_enabled) {
+        let rate_here = edge_foam_rate_s(
+          trapped_air_rate, edge_affinity, edge_shear_threshold,
+          wall_u_t, max(-dot(vel,n), 0.0), coverage, rho_phys, mu_eff, dx
+        );
+        edge_wall_rate_raw_s = max(edge_wall_rate_raw_s, rate_here);
+      }
       // Unresolved rough-wall shear stress scales as rho C_f |u|u.
       // Integrate the quadratic term implicitly across the contact band;
       // no wall work in the bulk or when friction is zero.
-      let sliding = max(0.0, 1.0 - coverage * mu * impulse / max(length(rel_t), 1e-6));
-      let drag = coverage * 0.20 * mu * length(rel_t) * dt * inv_dx;
+      let sliding = max(0.0, 1.0 - coverage * mu * impulse / max(wall_u_t, 1e-6));
+      let drag = coverage * 0.20 * mu * wall_u_t * dt * inv_dx;
       v_new -= rel_t * (1.0 - sliding / (1.0 + drag));
     }
   }
 
-  // ---- Substep-Invariant Time-Rate Wall Adhesion & Per-Collider Sticky ABI ----
+  // Obstacle contact-edge relative shear/impact hazard and tangential slip.
   let sdf_now = sample_sdf_world(pos);
   let obs_vel_now = sample_obsvel_world(pos);
+  var edge_obs_rate_raw_s = 0.0;
+  if (foam_enabled && sdf_now < contact_band && sdf_now > -contact_band) {
+    let n_obs = sdf_normal_world(pos);
+    let rel_obs = v_new - obs_vel_now;
+    let vn_obs = dot(rel_obs, n_obs);
+    let vt_obs = rel_obs - n_obs * vn_obs;
+    let obs_u_t = length(vt_obs);
+    let obs_u_n = max(-dot(vel-obs_vel_now,n_obs), 0.0);
+    let coverage_obs = clamp((contact_band - max(sdf_now, 0.0)) / (0.75 * dx), 0.0, 1.0);
+    edge_obs_rate_raw_s = edge_foam_rate_s(
+        trapped_air_rate, edge_affinity, edge_shear_threshold,
+        obs_u_t, obs_u_n, coverage_obs, rho_phys, mu_eff, dx
+      );
+  }
+
+  // ---- Substep-Invariant Time-Rate Wall Adhesion & Per-Collider Sticky ABI ----
   let dom_adh = max(params.adhesion_a.x, 0.0);
   let dom_fric = clamp(params.adhesion_a.z, 0.0, 100.0);
   let wm = sample_wall_mat_world(pos, dom_adh, dom_fric);
@@ -419,31 +553,101 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
 
   // Mark birth candidates on actual liquid/air support. A moving solid
   // nearby is neither necessary nor sufficient, nor is a uniform boost.
-  // The per-second rate is independent of how many CFL steps were needed.
-  // A particle-local fixed-point phase follows Morton reordering.
-  var phase = select(flags >> 3u, hash_u32(pid + params.bounds_flags.z * 2891336453u) & 65535u, p.c1_age.w == 0.0);
-  flags &= 3u;
-  if (params.whitewater_cfg.w > 0.0 && length(v_new) > params.whitewater_cfg.x) {
-    let c = vec3<i32>(floor(rel));
-    let mass = liquid_mass(c);
-    let air = min(min(liquid_mass(c + vec3<i32>(1, 0, 0)), liquid_mass(c - vec3<i32>(1, 0, 0))),
-                  min(min(liquid_mass(c + vec3<i32>(0, 1, 0)), liquid_mass(c - vec3<i32>(0, 1, 0))),
-                      min(liquid_mass(c + vec3<i32>(0, 0, 1)), liquid_mass(c - vec3<i32>(0, 0, 1)))));
+  // Every channel is a hazard rate in s^-1 integrated with *dt into the
+  // particle-local 16-bit phase, so the rate is independent of CFL substeps
+  // and follows Morton reordering.
+  let phase_prev = (flags >> FLAG_PHASE_SHIFT) & FLAG_PHASE_MASK;
+  var phase = select(phase_prev, hash_u32(pid + params.bounds_flags.z * 2891336453u) & 65535u, p.c1_age.w == 0.0);
+  // Mask the legacy accumulator explicitly along with spawn/metadata bits.
+  flags &= FLAG_ALIVE | FLAG_STUCK;
+
+  let speed = length(v_new);
+
+  // ---- Legacy spray hazard (preserved verbatim) ----
+  var spray_rate_s = 0.0;
+  if (params.whitewater_cfg.w > 0.0 && speed > params.whitewater_cfg.x) {
     let strain = 0.25 * dx * sqrt(dot(c_row0, c_row0) + dot(c_row1, c_row1) + dot(c_row2, c_row2));
     let kick = length(v_pic - v_prev - (params.gravity_dt.xyz + params.force_field.xyz) * dt);
     let crest = max(strain, kick);
     let threshold = max(params.whitewater_cfg.y, 0.001);
     let weber = params.fluid_phys.x * crest * crest * dx / max(1e-6, params.fluid_phys.w);
-    if (air < 0.24 && mass < 0.98 && crest > threshold && weber > 12.0) {
-      let rate = min(12.0, 3.0 * (crest / threshold - 1.0));
-      phase += u32(round(rate * dt * 65536.0));
-      if (phase >= 65536u) {
-        flags |= 4u;
+    if (legacy_surface && crest > threshold && weber > 12.0) {
+      spray_rate_s = min(12.0, 3.0 * (crest / threshold - 1.0));
+    }
+  }
+
+  // ---- Foam hazards [s^-1], gated by whitewater and bubble_radius_mm (foam_b.w). ----
+  var trapped_rate_s = 0.0;
+  var crest_rate_s = 0.0;
+  var vort_rate_s = 0.0;
+  var edge_rate_s = 0.0;
+  if (foam_enabled) {
+    // MAC approximation of Ihmsen et al. (CGI 2012): relative motion
+    // and kinetic gate, not speed in the world frame. A uniform falling
+    // sheet must not entrain air until it impacts or folds.
+    let grad_norm = sqrt(dot(c_row0,c_row0)+dot(c_row1,c_row1)+dot(c_row2,c_row2));
+    let impact = length(v_pic-v_prev-(params.gravity_dt.xyz+params.force_field.xyz)*dt);
+    let disturbance = max(0.35*dx*grad_norm, impact);
+    let energy = smoothstep(0.12,0.65,disturbance);
+    let convergence = clamp(-(c_row0.x+c_row1.y+c_row2.z)/max(grad_norm,1.0),0.0,1.0);
+    trapped_rate_s = trapped_air_rate * energy * max(convergence,smoothstep(0.2,1.0,impact)) * near_air_gate;
+
+    // 2) Weber curvature crest: convex interface curvature (kappa*dx) plus
+    // capillary Weber number based on the local radius of curvature.
+    let curvature_dx = free_surface_curvature_dx(c);
+    let curvature_radius_m = min(dx / max(curvature_dx, 1.0e-3), 2.0 * dx);
+    let crest_weber = rho_phys * disturbance * disturbance * curvature_radius_m / sigma;
+    let crest_excess = clamp((curvature_dx - crest_threshold) / max(crest_threshold, 1.0e-3), 0.0, 1.0);
+    let weber_gate = smoothstep(12.0, 48.0, crest_weber);
+    crest_rate_s = trapped_air_rate * crest_excess * weber_gate * near_air_gate;
+
+    // 3) Vorticity magnitude from the APIC velocity-gradient rows (s^-1).
+    let omega = vec3<f32>(c_row2.y - c_row1.z, c_row0.z - c_row2.x, c_row1.x - c_row0.y);
+    let vorticity = length(omega);
+    let vort_scale = max(vorticity_threshold, 1.0);
+    let vort_excess = clamp((vorticity - vorticity_threshold) / vort_scale, 0.0, 1.0);
+    vort_rate_s = trapped_air_rate * energy * vort_excess * near_air_gate;
+
+    // 4) Obstacle + closed-domain-wall relative shear/impact edge births.
+    edge_rate_s = max(edge_wall_rate_raw_s, edge_obs_rate_raw_s) * near_air_gate;
+  }
+
+  // Rates are per occupied cell; splitting its particles must not
+  // multiply the number of bubbles or saturate the secondary pool.
+  let share = min(1.0,p.vel_vol.w*inv_dx*inv_dx*inv_dx);
+  trapped_rate_s *= share;
+  crest_rate_s *= share;
+  vort_rate_s *= share;
+  edge_rate_s *= share;
+  let sum_rate_s = spray_rate_s + trapped_rate_s + crest_rate_s + vort_rate_s + edge_rate_s;
+  let total_rate_s = min(sum_rate_s, 64.0);
+  var wants_spawn = false;
+  var spawn_kind = KIND_SPRAY;
+  var spawn_edge = false;
+  if (total_rate_s > 0.0) {
+    phase += u32(clamp(round(total_rate_s * dt * 65536.0), 0.0, 4.0e9));
+    if (phase >= 65536u && sum_rate_s > 0.0) {
+      wants_spawn = true;
+      // Mark the event proportionally to the competing per-second hazards.
+      let mark_seed = hash_u32(pid ^ (params.bounds_flags.z * 2891336453u) ^ (phase * 747796405u));
+      let mark = f32(mark_seed & 65535u) * (1.0 / 65536.0);
+      let pick = mark * sum_rate_s;
+      if (pick >= spray_rate_s) {
+        spawn_edge = pick >= sum_rate_s - edge_rate_s;
+        let entrained = !spawn_edge && pick >= spray_rate_s + crest_rate_s && mass > 0.52;
+        spawn_kind = select(KIND_FOAM, KIND_BUBBLE, entrained);
       }
     }
   }
-  flags |= (phase & 65535u) << 3u;
-  flags = select(flags & ~2u, flags | 2u, stuck);
+  flags |= (phase & FLAG_PHASE_MASK) << FLAG_PHASE_SHIFT;
+  flags &= ~((FLAG_KIND_MASK << FLAG_KIND_SHIFT) | FLAG_EDGE_BIT);
+  if (wants_spawn) {
+    flags |= FLAG_SPAWN | ((spawn_kind & FLAG_KIND_MASK) << FLAG_KIND_SHIFT);
+    if (spawn_edge) {
+      flags |= FLAG_EDGE_BIT;
+    }
+  }
+  flags = select(flags & ~FLAG_STUCK, flags | FLAG_STUCK, stuck);
 
   let c_lim = vec3<f32>(200.0);
   p.pos_mass = vec4<f32>(pos, p.pos_mass.w);
@@ -451,5 +655,63 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   p.c0_wet = vec4<f32>(clamp(c_row0, -c_lim, c_lim), clamp(wetness, 0.0, 1.0));
   p.c1_age = vec4<f32>(clamp(c_row1, -c_lim, c_lim), max(p.c1_age.w, 0.0) + dt);
   p.c2_flags = vec4<f32>(clamp(c_row2, -c_lim, c_lim), bitcast<f32>(flags));
+  if (params.densities.x > 0.0) {
+    let old = particles[pid].c1_age.w;
+    if (old < 0.0) { p.c1_age.w = old; }
+    if (any(params.mixing > vec4<f32>(0.0))) {
+      let bits = exchange(rel, old, pid);
+      if (bits != 0u) { p.c1_age.w = bitcast<f32>(0x80800000u + bits); }
+      else { p.c1_age.w = max(dt, p.c1_age.w); }
+      let x = composition(p.c1_age.w);
+      p.pos_mass.w = p.vel_vol.w * dot(params.densities, vec4<f32>(1.0-dot(x,vec3<f32>(1.0)),x));
+    }
+  }
   particles[pid] = p;
+}
+
+// Optional tail of the fixed-point MAC buffer: deposited marker volume
+// and the three non-carrier partial volumes (carrier is the remainder).
+fn material_offset(fi: u32) -> u32 {
+  let d = params.grid_dims.xyz + vec3<u32>(1u);
+  return 8u * d.x * d.y * d.z + 4u * fi;
+}
+
+fn composition(age: f32) -> vec3<f32> {
+  if (age >= 0.0) { return vec3<f32>(0.0); }
+  let bits = bitcast<u32>(age) - 0x80800000u;
+  return vec3<f32>(vec3<u32>(bits, bits >> 10u, bits >> 20u) & vec3<u32>(1023u)) / 1023.0;
+}
+
+// Applying the same cell-local exponential relaxation to every contributor
+// makes the volume-weighted sum of exchanges zero before quantization.
+// The transpose stencil excludes solid cells and grid-owned carrier volume.
+fn exchange(rel: vec3<f32>, age: f32, pid: u32) -> u32 {
+  let x = composition(age);
+  let gp = rel - vec3<f32>(0.5);
+  let base = clamp(floor(gp-vec3<f32>(0.5)),vec3<f32>(0.0),vec3<f32>(params.grid_dims.xyz)-vec3<f32>(3.0));
+  let f = gp-base;
+  let wx = bspline_weights(f.x);
+  let wy = bspline_weights(f.y);
+  let wz = bspline_weights(f.z);
+  var sum = 0.0;
+  var delta = vec3<f32>(0.0);
+  let d = params.grid_dims.xyz + vec3<u32>(1u);
+  for (var k=0u; k<27u; k++) {
+    let o = vec3<u32>(k%3u,k/3u%3u,k/9u);
+    let q = vec3<u32>(base)+o;
+    let j = material_offset(q.x+d.x*(q.y+d.y*q.z));
+    if (grid_fixed[j] <= 0) { continue; }
+    let w = wx[o.x]*wy[o.y]*wz[o.z];
+    let y = vec3<f32>(f32(grid_fixed[j+1u]),f32(grid_fixed[j+2u]),f32(grid_fixed[j+3u])) / f32(grid_fixed[j]);
+    let rate = dot(params.mixing,vec4<f32>(max(0.0,1.0-dot(y,vec3<f32>(1.0))),y));
+    delta += w*(1.0-exp(-params.gravity_dt.w*rate))*(y-x);
+    sum += w;
+  }
+  let y = max(vec3<f32>(0.0),x+delta/max(sum,1e-8));
+  // Correlated stochastic rounding of the CDF preserves the simplex
+  // and allows sub-quantum exchange even at high CFL substep counts.
+  let seed = hash_u32(pid ^ (params.bounds_flags.z*7919u) ^ (params.bounds_flags.y*31013u));
+  let r = f32(seed & 65535u)/65536.0;
+  let cdf = min(vec3<u32>(1023u),vec3<u32>(vec3<f32>(y.x,y.x+y.y,y.x+y.y+y.z)*1023.0+vec3<f32>(r)));
+  return cdf.x | ((cdf.y-cdf.x)<<10u) | ((cdf.z-cdf.y)<<20u);
 }

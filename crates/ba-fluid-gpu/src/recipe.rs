@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 impl LiquidPreset {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Water,
         Self::ArterialBlood,
         Self::ThickBlood,
@@ -18,6 +18,7 @@ impl LiquidPreset {
         Self::Honey,
         Self::Oil,
         Self::Milk,
+        Self::Mercury,
         Self::Custom,
     ];
 
@@ -44,6 +45,7 @@ impl LiquidPreset {
             "honey" => Some(Self::Honey),
             "oil" => Some(Self::Oil),
             "milk" => Some(Self::Milk),
+            "mercury" => Some(Self::Mercury),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -103,7 +105,7 @@ macro_rules! liquid_fields {
     ($($field:ident),+ $(,)?) => {
         impl LiquidRecipe {
             pub const PHYSICAL_FIELDS: &'static [&'static str] = &[
-                $(stringify!($field),)+ "whitewater", "adhesion", "meshing", "physics", "optics",
+                $(stringify!($field),)+ "whitewater", "adhesion", "foam", "meshing", "physics", "optics",
             ];
         }
 
@@ -114,6 +116,7 @@ macro_rules! liquid_fields {
                         $(stringify!($field) => self.$field = decode(&key, value)?,)+
                         "whitewater" => self.whitewater = overlay(&self.whitewater, &key, value)?,
                         "adhesion" => self.adhesion = overlay(&self.adhesion, &key, value)?,
+                        "foam" => self.foam = overlay(&self.foam, &key, value)?,
                         _ => return Err(invalid(format!("unknown liquid field '{key}'"))),
                     }
                 }
@@ -138,6 +141,7 @@ liquid_fields!(
     narrow_band,
     surface_particles_per_cell,
     enable_morton_sort,
+    mixing_rate,
 );
 
 fn take_preset(map: &mut Map<String, Value>) -> FluidResult<Option<LiquidPreset>> {
@@ -212,7 +216,7 @@ impl LiquidRecipe {
     }
 
     /// Accept raw physics fields flat or in `physics`, plus nested
-    /// `adhesion`, `whitewater`, `meshing` and `optics` patches.
+    /// `adhesion`, `whitewater`, `foam`, `meshing` and `optics` patches.
     pub fn resolve(base: Option<Self>, value: Value) -> FluidResult<Self> {
         let mut map = object(value, "recipe")?;
         let mut physics = map
@@ -258,6 +262,7 @@ impl LiquidRecipe {
 
     pub const OPTICAL_FIELDS: &'static [&'static str] = &[
         "ior",
+        "metallic",
         "roughness",
         "specular",
         "subsurface",
@@ -302,7 +307,14 @@ impl LiquidRecipe {
                 serde_json::json!(rgb.map(|c| 1. - c / density.max(1e-12))),
             );
         }
-        let out = overlay(base, "optics", Value::Object(fields))?;
+        let metallic = fields
+            .remove("metallic")
+            .map(|v| decode("metallic", v))
+            .transpose()?;
+        let mut out = overlay(base, "optics", Value::Object(fields))?;
+        if let Some(value) = metallic {
+            out.metallic = value;
+        }
         out.validate()?;
         Ok(out)
     }
@@ -381,5 +393,97 @@ mod tests {
         assert_eq!(LiquidPreset::parse("ooze"), LiquidPreset::parse("goo"));
         assert_ne!(LiquidPreset::parse("slime"), LiquidPreset::parse("goo"));
         assert!(LiquidRecipe::resolve(None, json!({"optics":{"roughnes":0.3}})).is_err());
+    }
+
+    #[test]
+    fn foam_partial_inheritance_and_bool_patch_preserve_other_fields() {
+        for preset in [
+            LiquidPreset::Water,
+            LiquidPreset::ArterialBlood,
+            LiquidPreset::Oil,
+            LiquidPreset::Mercury,
+        ] {
+            let base = LiquidRecipe::from_preset(preset);
+            let mut expected = base.clone();
+            expected.physics.foam.clumping = 0.21;
+            let parsed: LiquidRecipe = serde_json::from_value(json!({
+                "preset": preset,
+                "foam": {"clumping": 0.21}
+            }))
+            .unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.physics.foam.tint, base.physics.foam.tint);
+            assert_eq!(
+                parsed.physics.foam.trapped_air_rate,
+                base.physics.foam.trapped_air_rate
+            );
+            assert_eq!(
+                parsed.physics.foam.bubble_radius_mm,
+                base.physics.foam.bubble_radius_mm
+            );
+
+            let mut toggled = base.clone();
+            toggled.physics.foam.enabled = !base.physics.foam.enabled;
+            let parsed: LiquidRecipe = serde_json::from_value(json!({
+                "preset": preset,
+                "foam": toggled.physics.foam.enabled
+            }))
+            .unwrap();
+            assert_eq!(parsed, toggled);
+            assert_eq!(parsed.physics.foam.clumping, base.physics.foam.clumping);
+        }
+    }
+
+    #[test]
+    fn foam_defaults_follow_preset_and_whitewater_master() {
+        for preset in [
+            LiquidPreset::Water,
+            LiquidPreset::ArterialBlood,
+            LiquidPreset::ThickBlood,
+            LiquidPreset::Milk,
+        ] {
+            let cfg = LiquidConfig::from_preset(preset);
+            assert!(cfg.foam.enabled);
+            assert_eq!(cfg.foam.enabled, cfg.whitewater.enabled);
+        }
+        for preset in [
+            LiquidPreset::Oil,
+            LiquidPreset::Honey,
+            LiquidPreset::Ooze,
+            LiquidPreset::Slime,
+        ] {
+            let cfg = LiquidConfig::from_preset(preset);
+            assert!(!cfg.foam.enabled);
+            assert_eq!(cfg.foam.enabled, cfg.whitewater.enabled);
+        }
+    }
+
+    #[test]
+    fn mixing_rate_inherits_and_validates() {
+        let mut expected = LiquidRecipe::from_preset(LiquidPreset::Water);
+        expected.physics.mixing_rate = 2.5;
+        let flat: LiquidRecipe = serde_json::from_value(json!({
+            "preset": "water",
+            "mixing_rate": 2.5
+        }))
+        .unwrap();
+        assert_eq!(flat, expected);
+        let nested: LiquidRecipe = serde_json::from_value(json!({
+            "preset": "water",
+            "physics": {"mixing_rate": 2.5}
+        }))
+        .unwrap();
+        assert_eq!(nested, expected);
+        assert_eq!(
+            LiquidRecipe::from_preset(LiquidPreset::Water)
+                .physics
+                .mixing_rate,
+            0.0
+        );
+        assert!(LiquidRecipe::resolve(None, json!({"mixing_rate": -0.1})).is_err());
+        assert!(LiquidRecipe::resolve(None, json!({"foam": {"clumping": 1.5}})).is_err());
+        assert!(LiquidRecipe::resolve(None, json!({"foam": {"bubble_radius_mm": 0.0}})).is_err());
+        assert!(LiquidRecipe::resolve(None, json!({"foam": {"dissolve_rate_s": 0.0}})).is_err());
+        assert!(LiquidRecipe::resolve(None, json!({"foam": {"unknown": 1.0}})).is_err());
     }
 }

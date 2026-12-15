@@ -2,7 +2,7 @@
 
 ## Start with a recipe or raw values
 
-`ba fluid presets` and `ba.fluid.presets()` return the physical configuration, surface settings and optics for each recipe. Available: `water`, `blood` (`arterial_blood`), `thick_blood`, `slime`, `goo` (`ooze`), `honey`, `oil`, `milk`, `custom`. Staging a scene and choosing a liquid are independent.
+`ba fluid presets` and `ba.fluid.presets()` return the physical configuration, surface settings and optics for each recipe. Available: `water`, `blood` (`arterial_blood`), `thick_blood`, `slime`, `goo` (`ooze`), `honey`, `oil`, `milk`, `mercury`, `custom`. Staging a scene and choosing a liquid are independent.
 
 ```sh
 ba fluid solve --scene blood_spray --preset blood --frames 48 \
@@ -21,7 +21,40 @@ return ba.fluid.load_sequence_frame({
 })
 ```
 
-`optics.absorption` is an RGB coefficient in m⁻¹. Alternatively use Cycles' `volume_absorption_density` and `volume_absorption_color` pair (`σₐ = density × (1 − color)`). Velocity and local bending modulate two noise octaves, advected in staggered phases. `foam_strength` controls a separate crest sheen. `materials` still takes an existing material per layer; `auto_material:false` skips automatic assignment.
+`optics.absorption` is an RGB coefficient in m⁻¹. Alternatively use Cycles' `volume_absorption_density` and `volume_absorption_color` pair (`σₐ = density × (1 − color)`). Velocity and local bending modulate two noise octaves, advected in staggered phases. `foam_strength` scales the surface froth. `materials` still takes an existing material per layer; `auto_material:false` skips automatic assignment.
+
+## Foam and miscible liquids (V5)
+
+```js
+return ba.fluid.solve({
+  preset:"water", fps:96, frames:48, sequence_dir:"pour",
+  domain_min:[-.32,-.16,0], domain_max:[.32,.16,.4], resolution:[128,64,80],
+  mixing_rate:0.4, viscosity_iters:6,
+  foam:{edge_affinity:1.8, edge_shear_threshold:0.45, dissolve_rate_s:1.2},
+  emitters:[
+    {id:"pool",shape:{Box:{min:[-.31,-.15,.005],max:[.31,.15,.054]}}},
+    {id:"stream",shape:{Jet:{origin:[-.08,0,.32],direction:[.3,0,-1],radius:.02}},
+     initial_velocity:[.6,0,-2], continuous:true, end_frame:20,
+     phase:{preset:"blood",viscosity:.04,color:[.55,.008,.02],absorption:[2,65,47]}},
+    {id:"ribbon",shape:{Jet:{origin:[.09,0,.3],direction:[-.3,0,-1],radius:.023}},
+     initial_velocity:[-.5,0,-1.6], continuous:true, end_frame:20,
+     phase:{preset:"honey",viscosity:1.2,roughness:.08,transmission_weight:.45}}
+  ]
+})
+```
+
+**Composition.** An emitter without `phase` uses the carrier. A name (`phase:"milk"` or `preset:"milk"` on the emitter) selects a recipe. A phase object can patch that recipe, or patch the carrier if `preset` is absent. Physical keys are `rest_density` (kg/m³), `viscosity` (Pa·s), `shear_thinning_index`, `yield_stress` (Pa), `surface_tension` (N/m), and `mixing_rate` (s⁻¹). Optical keys are linear RGB `color`, RGB `absorption` (m⁻¹), `ior`, `roughness`, and `transmission_weight`. The domain mixing rate also applies to named phases unless overridden. Register phases before stepping.
+
+The model is a single incompressible velocity field with advected composition, not independent immiscible interfaces. A palette holds the carrier and up to three additional recipes. Densities must fit the packed pressure representation and be within 0.2–5× the carrier. Mixed markers reuse the age lane for three 10-bit volume fractions; the fourth is implicit. Read `GpuParticle::phase_fractions()` in first-use order. Morton reorders and marker splits move the payload with the particle. Pure carrier can retire to the grid; non-carrier markers remain resident even at depth. Allow enough slots for them. Only mixed runs allocate the extra 16 bytes per MAC site.
+
+Quadratic P2G deposits mass, volume and partial volumes. Pressure uses volume occupancy and the same face mobility (reciprocal harmonic density) for the stencil and velocity correction. The frozen-RHS implicit viscosity sweeps use mass-weighted local rheology, regularized shear and harmonic coupling. More sweeps improve convergence for thick liquids at small pitches. For each cell the exchange fraction is `1 − exp(−rate Δt)`; the transpose scatter stencil returns the change to the participating markers. Zero rate retains sharp interfaces. The exchange conserves dye volume before stochastic quantization. A rate in s⁻¹ is a grid-scale relaxation control, not a grid-independent molecular diffusivity.
+
+**Whitewater.** `whitewater:false` disables the pool; `foam:false` keeps ballistic spray. Water, milk and blood have different foam defaults. Oil and mercury disable both by default. The whitewater lifetime caps all particle lifetimes. `trapped_air_rate` (s⁻¹) scales the source potentials, `crest_threshold` sets the grid-scaled convexity threshold, `edge_affinity` scales wall production, `edge_shear_threshold` is a relative speed (m/s), and `vorticity_threshold` is in s⁻¹. `clumping` (0–1) attracts floating records toward nearby clusters. `dissolve_rate_s` is inverse film lifetime, `bubble_radius_mm` controls buoyant radius and shader scale, and `tint` is linear RGB. The rendered 3D particle radius is limited by the grid pitch and `whitewater.radius_max_m`. Check `rejected_births` before increasing emission.
+
+The solver adapts [Ihmsen et al. (CGI 2012)](https://doi.org/10.1007/s00371-012-0697-9) and [Takahashi et al. (2003)](https://doi.org/10.1111/1467-8659.00686) to a MAC grid. It uses local compression, gravity-subtracted impulse, strain Weber number, curvature and curl rather than an SPH neighbor search. Relative wall shear/impact and occupancy hysteresis are subgrid approximations. Thresholds and surfactant lifetime are tunable, not measured chemical constants. The three states are spray (0), surface foam (1), and entrained bubbles (2).
+
+**Playback.** Keep `frame_XXXX.scalars` alongside the unchanged `.bfluid` geometry and the signed index. A final GPU splat samples phase and foam fields at welded mesh vertices. Blender gets `mix_color`, `mix_absorption`, `mix_roughness`, `mix_ior`, `mix_transmission`, `mix_metallic`, `foam_density` (`foam`), `foam_edge` (`edge_foam`), and `foam_age` (s) when applicable. Cycles mixes two advected cellular webs over this film. Mixed absorption uses the exit-surface coefficient and traveled ray length; this approximates heterogeneous optical paths without a 3D extinction volume. Scatter is uniform. Earlier manifests keep their original material path.
+
 
 ## Choosing the spatial budget
 

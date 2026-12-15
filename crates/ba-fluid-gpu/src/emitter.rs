@@ -318,6 +318,14 @@ impl LiquidEmitterShape {
 /// A liquid (APIC/MLS-MPM) particle source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiquidEmitter {
+    /// Optional per-emitter recipe. A bare preset name is also accepted.
+    #[serde(
+        default,
+        alias = "preset",
+        deserialize_with = "crate::phase::parse_phase",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub phase: Option<crate::PhaseConfig>,
     /// Stable, non-empty identifier used in logs, presets, and serialized sessions.
     pub id: String,
     /// Sampling volume or surface.
@@ -1437,6 +1445,7 @@ mod tests {
 
     fn emitter(shape: LiquidEmitterShape) -> LiquidEmitter {
         LiquidEmitter {
+            phase: None,
             id: "test-emitter".to_string(),
             shape,
             initial_velocity: [0.0; 3],

@@ -202,7 +202,7 @@ impl ScenePlan {
 /// One liquid preset name (snake_case, as "ba fluid presets" reports it).
 fn parse_liquid_preset(name: &str) -> Result<LiquidPreset, CliError> {
     LiquidPreset::parse(name).ok_or_else(||CliError::parse(format!("unknown liquid preset '{name}' for a liquid scene"))
-        .with_hint("Use water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk or custom (ba fluid presets)."))
+        .with_hint("Use water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk, mercury or custom (ba fluid presets)."))
 }
 
 /// One gas preset name (snake_case, as "ba fluid presets" reports it).

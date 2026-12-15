@@ -253,8 +253,8 @@ physics
   Fluid: bake.physics {kind:"FLUID", solver:"GPU", gpu_fluid:{...}} runs Baku's pure-Rust +
   standalone WGSL 3D MAC liquid + 2D thin-film/shallow-water + sparse gas/fire solver; omit solver for Mantaflow.
   Psychoscript: ba.fluid.solve(cfg), ba.fluid.presets(). CLI, no Blender: ba fluid solve|bench|presets.
-  V4 preset = editable raw physics + meshing + Cycles optics. Choose water, blood (alias
-  arterial_blood), thick_blood, slime, goo (alias ooze), honey, oil, milk or custom.
+  V5 preset = editable raw physics + meshing + Cycles optics. Choose water, blood (alias
+  arterial_blood), thick_blood, slime, goo (alias ooze), honey, oil, milk, mercury or custom.
   ba.fluid.solve({scenario:"blood_spray",preset:"blood",viscosity:.012,surface_tension:.045,
     optics:{roughness:.031,micro_ripple_scale:.0065},frames:48,sequence_dir:"take"})
   Only specified fields change. Raw: omit scenario and preset or use preset:"custom".
@@ -262,6 +262,14 @@ physics
   flip_ratio, adhesion and whitewater. optics: absorption:[r,g,b] (m⁻¹), ior, roughness,
   specular, subsurface, micro_ripple_scale (m), micro_ripple_strength, foam_strength.
   CLI: --preset blood --recipe '{"viscosity":0.012,"optics":{"ior":1.38}}'.
+  V5: each liquid emitter may bind phase:"milk" or phase:{preset:"blood",viscosity:0.04,
+    color:[0.65,0.01,0.015],absorption:[1,62,48],roughness:0.08,mixing_rate:0.6}.
+  Up to three additional recipes plus the carrier. Without a phase preset inherit the carrier.
+  mixing_rate in s⁻¹ (0 keeps sharp ribbons). Mixing uses one shared velocity field.
+  whitewater is the master. foam:false leaves spray; foam:{edge_affinity:2,edge_shear_threshold:0.4,
+    trapped_air_rate:18,crest_threshold:0.3,vorticity_threshold:30,dissolve_rate_s:0.8,
+    clumping:0.55,bubble_radius_mm:0.6,tint:[1,0.94,0.88]} tunes cellular froth.
+  Keep .scalars files with the liquid cache; auto materials read mix_color and foam_density.
   Narrow-Band FLIP keeps a 3–4-cell collar at ≥1M slots (default 4M, up to 10M for
   large shots); set narrow_band:true|false or surface_particles_per_cell:12. Check
   liquid.narrow_band, liquid.reserved_bytes and surface_scale (2 by default; 1 on tight budgets).

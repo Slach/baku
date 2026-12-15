@@ -29,6 +29,14 @@ struct GpuSimParams {
   extra: vec4<f32>,              // time_s, spray_radius_min_m, adhesion_yield_stress, secondary_lifetime_s
   witness_min: vec4<f32>,
   witness_max: vec4<f32>,
+  foam_a: vec4<f32>,
+  foam_b: vec4<f32>,
+  densities: vec4<f32>,
+  viscosities: vec4<f32>,
+  exponents: vec4<f32>,
+  yields: vec4<f32>,
+  tensions: vec4<f32>,
+  mixing: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: GpuSimParams;
@@ -130,7 +138,7 @@ fn fetch_color(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32, fx: u32, fy
     return 0.0;
   }
   let fi = face_idx(u32(ix), u32(iy), u32(iz), fx, fy);
-  let m = f32(grid_fixed[fi * 8u + 6u]) / P2G_MASS_SCALE;
+  let m = f32(grid_fixed[fi * 8u + select(6u,7u,params.densities.x > 0.0)]) / P2G_MASS_SCALE;
   return clamp(m, 0.0, 1.0);
 }
 
@@ -220,7 +228,8 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   let dx = max(params.domain_min_dx.w, 1e-6);
   let inv_dx = 1.0 / dx;
   let dt = max(params.gravity_dt.w, 0.0);
-  let rho = max(params.fluid_phys.x, 1.0);
+  var rho = max(params.fluid_phys.x, 1.0);
+  var sigma = params.fluid_phys.w;
   let max_speed = params.rheology.w;
 
   let inx = i32(nx);
@@ -234,7 +243,7 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   let mmx = f32(grid_fixed[base + 1u]) / P2G_MASS_SCALE;
   let mmy = f32(grid_fixed[base + 3u]) / P2G_MASS_SCALE;
   let mmz = f32(grid_fixed[base + 5u]) / P2G_MASS_SCALE;
-  let m_cell = select(0.0, f32(grid_fixed[base + 6u]) / P2G_MASS_SCALE, gid.x < nx && gid.y < ny && gid.z < nz);
+  let m_cell = select(0.0, f32(grid_fixed[base + select(6u,7u,params.densities.x > 0.0)]) / P2G_MASS_SCALE, gid.x < nx && gid.y < ny && gid.z < nz);
 
   let u_valid = (gid.y < ny && gid.z < nz) && (mmx > MASS_EPS);
   let v_valid = (gid.x < nx && gid.z < nz) && (mmy > MASS_EPS);
@@ -291,7 +300,10 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Face force density: F_f = sigma * kappa_f * (C_hi - C_lo) / dx  [N/m^3]
   // Convex drop (kappa > 0, C_lo = 1, C_hi = 0) => F_f < 0 (pulls INWARD!).
   // Flat profile => kappa === 0 => F_f === 0!
-  let sigma = params.fluid_phys.w;
+  if (params.densities.x > 0.0) {
+    rho = material_rho(fidx);
+    sigma = dot(mass_fractions(fidx), params.tensions);
+  }
   if (sigma > 0.0 && dt > 0.0) {
     // Capillary acceleration safety limit (keeps explicit CSF stable at any dx)
     let dv_cap = min(max_speed * 0.15, sqrt(max(sigma / (rho * dx), 0.0)) * 2.0);
@@ -448,7 +460,9 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   let out_v = vec4<f32>(u, v, w, m_cell);
   grid_vel[fidx] = out_v;
   // FROZEN post-force, pre-viscosity RHS for backward-Euler Red-Black viscosity!
-  grid_vel_rhs[fidx] = out_v;
+  var source = out_v;
+  if (params.densities.x > 0.0) { source.w = bitcast<f32>(pack2x16float(vec2<f32>(m_cell,rho))); }
+  grid_vel_rhs[fidx] = source;
 
 }
 
@@ -469,7 +483,7 @@ fn solve_face_visc_axis(
   axis: u32,
   rhs_val: f32,
   self_val: f32,
-  alpha: f32,
+  alpha: f32, local_mu: f32,
   nx: i32, ny: i32, nz: i32,
   fx: u32, fy: u32, fz: u32,
 ) -> f32 {
@@ -518,8 +532,15 @@ fn solve_face_visc_axis(
     if (face_valid_bit(nfi, valid_bit)) {
       let nv = grid_vel[nfi];
       let val = select(select(nv.z, nv.y, axis == 1u), nv.x, axis == 0u);
-      sum_nb = sum_nb + val;
-      diag_nb = diag_nb + 1.0;
+      // Shared harmonic viscosity: a thin carrier does not inherit
+      // the full shear resistance of an adjacent viscous inclusion.
+      var weight = 1.0;
+      if (params.densities.x > 0.0 && grid_fixed[8u*nfi+7u] > 0) {
+        let other = dot(mass_fractions(nfi), params.viscosities);
+        weight = 2.0 * other / max(local_mu + other, 1e-12);
+      }
+      sum_nb += weight * val;
+      diag_nb += weight;
     }
     // Air neighbour: zero-traction Neumann (contributes 0 to sum_nb and diag_nb)
   }
@@ -554,16 +575,24 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let mu = max(params.fluid_phys.z, 0.0);
+  var mu = max(params.fluid_phys.z, 0.0);
+  var rho = max(params.fluid_phys.x, 1.0);
+  var shear_n = params.rheology.x;
+  var yield_stress = params.rheology.y;
+  if (params.densities.x > 0.0) {
+    let weights = mass_fractions(fidx);
+    mu = dot(weights, params.viscosities);
+    shear_n = dot(weights, params.exponents);
+    yield_stress = dot(weights, params.yields);
+    rho = material_rho(fidx);
+  }
   if (mu <= 1e-12) {
     return;
   }
 
   let dx = max(params.domain_min_dx.w, 1e-6);
   let dt = max(params.gravity_dt.w, 0.0);
-  let rho = max(params.fluid_phys.x, 1.0);
-  let shear_n = params.rheology.x;
-  let yield_stress = params.rheology.y;
+
   let max_speed = params.rheology.w;
 
   let cur = grid_vel[fidx];
@@ -620,13 +649,13 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
   var w_new = cur.z;
 
   if ((vbits & 1u) != 0u && gid.y < ny && gid.z < nz && !is_cell_solid(ix - 1, iy, iz, inx, iny, inz) && !is_cell_solid(ix, iy, iz, inx, iny, inz)) {
-    u_new = solve_face_visc_axis(ix, iy, iz, 0u, rhs.x, cur.x, alpha, inx, iny, inz, fx, fy, fz);
+    u_new = solve_face_visc_axis(ix, iy, iz, 0u, rhs.x, cur.x, alpha, mu, inx, iny, inz, fx, fy, fz);
   }
   if ((vbits & 2u) != 0u && gid.x < nx && gid.z < nz && !is_cell_solid(ix, iy - 1, iz, inx, iny, inz) && !is_cell_solid(ix, iy, iz, inx, iny, inz)) {
-    v_new = solve_face_visc_axis(ix, iy, iz, 1u, rhs.y, cur.y, alpha, inx, iny, inz, fx, fy, fz);
+    v_new = solve_face_visc_axis(ix, iy, iz, 1u, rhs.y, cur.y, alpha, mu, inx, iny, inz, fx, fy, fz);
   }
   if ((vbits & 4u) != 0u && gid.x < nx && gid.y < ny && !is_cell_solid(ix, iy, iz - 1, inx, iny, inz) && !is_cell_solid(ix, iy, iz, inx, iny, inz)) {
-    w_new = solve_face_visc_axis(ix, iy, iz, 2u, rhs.z, cur.z, alpha, inx, iny, inz, fx, fy, fz);
+    w_new = solve_face_visc_axis(ix, iy, iz, 2u, rhs.z, cur.z, alpha, mu, inx, iny, inz, fx, fy, fz);
   }
 
   if (max_speed > 0.0) {
@@ -636,4 +665,30 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   grid_vel[fidx] = vec4<f32>(u_new, v_new, w_new, cur.w);
+}
+
+// Optional tail of the fixed-point MAC buffer: deposited marker volume
+// and the three non-carrier partial volumes (carrier is the remainder).
+fn material_offset(fi: u32) -> u32 {
+  let d = params.grid_dims.xyz + vec3<u32>(1u);
+  return 8u * d.x * d.y * d.z + 4u * fi;
+}
+
+// The material basis is linear: all mass-weighted fields use the same
+// normalized coordinates, without depositing twelve independent channels.
+fn mass_fractions(fi: u32) -> vec4<f32> {
+  let j = material_offset(fi);
+  let v = vec3<f32>(f32(grid_fixed[j+1u]), f32(grid_fixed[j+2u]), f32(grid_fixed[j+3u]));
+  let carrier = max(0.0, f32(grid_fixed[fi*8u+7u]) - dot(v,vec3<f32>(1.0)));
+  let m = vec4<f32>(carrier,v) * params.densities;
+  let sum = dot(m,vec4<f32>(1.0));
+  if (sum == 0.0) { return vec4<f32>(1.0,0.0,0.0,0.0); }
+  return m/sum;
+}
+fn material_rho(fi: u32) -> f32 {
+  let vol = grid_fixed[fi*8u+7u];
+  if (vol <= 0) { return params.fluid_phys.x; }
+  let m = f32(grid_fixed[fi*8u+6u]);
+  let d = params.densities;
+  return clamp(params.fluid_phys.x*m/f32(vol), min(min(d.x,d.y),min(d.z,d.w)), max(max(d.x,d.y),max(d.z,d.w)));
 }

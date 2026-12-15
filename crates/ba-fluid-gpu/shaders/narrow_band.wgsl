@@ -176,6 +176,7 @@ fn depth_even(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
 fn depth_odd(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {erode(at(gid,ng),false);}
 
 fn quanta(p: Particle)->u32 {
+  if (p.c1_age.w < 0.0) { return u32(round(p.vel_vol.w * UNIT / pow(params.origin.w, 3.0))); }
   return u32(round(p.pos_mass.w*(UNIT/params.step.y)));
 }
 fn add_volume(slot:u32,value:u32) {
@@ -209,7 +210,7 @@ fn merge_candidates(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_w
   if((bitcast<u32>(p.c2_flags.w)&1u)==0u){return;}
   let j=home(p.pos_mass.xyz);
   let v=atomicLoad(&cells[j].volume);
-  if(cells[j].depth_a<=3u && v>0u && f32(v)*params.step.z<0.62*UNIT){
+  if(p.c1_age.w>=0.0 && cells[j].depth_a<=3u && v>0u && f32(v)*params.step.z<0.62*UNIT){
     atomicMax(&cells[j].incoming,i+1u);
   }
 }
@@ -232,7 +233,9 @@ fn classify_markers(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_w
         p=parcel(p,units,1u,0u);
         particles[i]=p;
       }
-      if (cells[j].depth_a>4u) {
+      // Only pure carrier may retire: a material front is an internal
+      // free surface and retains its own Lagrangian markers.
+      if (cells[j].depth_a>4u && p.c1_age.w>=0.0) {
         atomicAdd(&cells[j].volume,units);
         particles[i].c2_flags.w=0.;
         retired=1u;
@@ -349,6 +352,7 @@ fn parcel(p:Particle,units:u32,n:u32,k:u32)->Particle{
   let v=f32(units/n+select(0u,1u,k<units%n))/UNIT;
   a.pos_mass.w=v*params.step.y;
   a.vel_vol.w=v*params.origin.w*params.origin.w*params.origin.w;
+  if (p.c1_age.w<0.0) { a.pos_mass.w=a.vel_vol.w*(p.pos_mass.w/p.vel_vol.w); }
   return a;
 }
 

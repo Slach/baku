@@ -53,6 +53,14 @@ struct GpuSimParams {
   extra:              vec4<f32>,  // time_s, spray_radius_min_m, adhesion_yield_stress, secondary_lifetime_s
   witness_min: vec4<f32>,
   witness_max: vec4<f32>,
+  foam_a: vec4<f32>,
+  foam_b: vec4<f32>,
+  densities: vec4<f32>,
+  viscosities: vec4<f32>,
+  exponents: vec4<f32>,
+  yields: vec4<f32>,
+  tensions: vec4<f32>,
+  mixing: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: GpuSimParams;
@@ -161,6 +169,10 @@ fn clear_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
     return;
   }
 
+  if (params.densities.x > 0.0) {
+    let j = material_offset(idx);
+    for (var k = 0u; k < 4u; k++) { atomicStore(&grid_fixed[j+k], 0); }
+  }
   let b = idx * 8u;
   atomicStore(&grid_fixed[b + 0u], 0);
   atomicStore(&grid_fixed[b + 1u], 0);
@@ -228,6 +240,7 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   let rest_rho = max(finite_or(params.fluid_phys.x, 1.0), 1.0e-6);
   let cell_vol = max(dx * dx * dx, 1.0e-15);
   let cell_rest_mass = max(rest_rho * cell_vol, 1.0e-12);
+  let fractions = composition(p.c1_age.w);
   let m_norm = pmass / cell_rest_mass;
   let v_norm = clamp(pvol / cell_vol, 0.0, 8.0);
 
@@ -295,7 +308,16 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
           let fi = face_idx(u32(xc), u32(yc), u32(zc), fx_dim, fy_dim);
           let b = fi * 8u;
           atomicAdd(&grid_fixed[b + 6u], i32(clamp(round(m_norm * w3 * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT)));
-          atomicAdd(&grid_fixed[b + 7u], i32(clamp(round(v_norm * w3 * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT)));
+          let vol = i32(clamp(round(v_norm * w3 * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT));
+          atomicAdd(&grid_fixed[b + 7u], vol);
+          if (params.densities.x > 0.0 && vol > 0) {
+            let j = material_offset(fi);
+            atomicAdd(&grid_fixed[j], vol);
+            let partial = vec3<i32>(round(fractions * f32(vol)));
+            if (partial.x > 0) { atomicAdd(&grid_fixed[j+1u], partial.x); }
+            if (partial.y > 0) { atomicAdd(&grid_fixed[j+2u], partial.y); }
+            if (partial.z > 0) { atomicAdd(&grid_fixed[j+3u], partial.z); }
+          }
         }
       }
     }
@@ -307,4 +329,17 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   scatter_face(0u, vec3<i32>(base_f.x, base_c.y, base_c.z), vec3<f32>(frac_f.x, frac_c.y, frac_c.z), vel.x, c0, m_norm, dx, ms);
   scatter_face(1u, vec3<i32>(base_c.x, base_f.y, base_c.z), vec3<f32>(frac_c.x, frac_f.y, frac_c.z), vel.y, c1, m_norm, dx, ms);
   scatter_face(2u, vec3<i32>(base_c.x, base_c.y, base_f.z), vec3<f32>(frac_c.x, frac_c.y, frac_f.z), vel.z, c2, m_norm, dx, ms);
+}
+
+// Optional tail of the fixed-point MAC buffer: deposited marker volume
+// and the three non-carrier partial volumes (carrier is the remainder).
+fn material_offset(fi: u32) -> u32 {
+  let d = params.grid_dims.xyz + vec3<u32>(1u);
+  return 8u * d.x * d.y * d.z + 4u * fi;
+}
+
+fn composition(age: f32) -> vec3<f32> {
+  if (age >= 0.0) { return vec3<f32>(0.0); }
+  let bits = bitcast<u32>(age) - 0x80800000u;
+  return vec3<f32>(vec3<u32>(bits, bits >> 10u, bits >> 20u) & vec3<u32>(1023u)) / 1023.0;
 }

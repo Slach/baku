@@ -177,6 +177,10 @@ fn rest_density_from_params() -> f32 {
 // Physical particle volume ratio V_p / dx^3 (e.g. 1/ppc for physical emitters).
 fn particle_vol_ratio(p: GpuParticle, dx: f32) -> f32 {
   let cell_vol = max(dx * dx * dx, 1e-12);
+  // Phase markers carry physical volume independently of their mass.
+  if (p.c1_age.w < 0.0) {
+    return clamp(p.vel_vol.w / cell_vol, 0.0001, select(1.0, 8.0, params.band.z != 0u));
+  }
   let rest_rho = max(rest_density_from_params(), 1.0);
   // Prefer physical m / (rho * dx^3), clamped safely for synthetic unit-mass test particles.
   let v_from_mass = p.pos_mass.w / (rest_rho * cell_vol);

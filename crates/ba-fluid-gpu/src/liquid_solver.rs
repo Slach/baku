@@ -48,6 +48,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod band;
+mod optics;
 pub use band::BandStats;
 use bytemuck::{bytes_of, cast_slice};
 
@@ -142,7 +143,7 @@ struct LiquidLayouts {
     grid: wgpu::BindGroupLayout,
     /// APIC gather and marking spray candidates.
     g2p: wgpu::BindGroupLayout,
-    /// Five bindings of `whitewater.wgsl`.
+    /// Whitewater, including the aliased clump-density scratch.
     whitewater: wgpu::BindGroupLayout,
     /// Seven bindings of `pressure_solve.wgsl`.
     pressure: wgpu::BindGroupLayout,
@@ -166,6 +167,8 @@ struct LiquidPipelines {
     subtract_gradient: wgpu::ComputePipeline,
     g2p_advect: wgpu::ComputePipeline,
     whitewater: wgpu::ComputePipeline,
+    cluster_clear: wgpu::ComputePipeline,
+    cluster_deposit: wgpu::ComputePipeline,
     spawn: wgpu::ComputePipeline,
     morton_keys: wgpu::ComputePipeline,
     morton_step: wgpu::ComputePipeline,
@@ -191,7 +194,7 @@ struct LiquidUniforms {
 
 /// Dense per-cell & MAC face fields of the liquid grid.
 struct GridBuffers {
-    /// Fixed-point MAC face momentum + mass + cell mass (`8 x atomic<i32>` per face-cell).
+    /// Fixed-point MAC momentum, mass and volume; optional four-lane mixture tail.
     fixed: wgpu::Buffer,
     /// MAC staggered velocity `(u, v, w, cell_mass)` on `(nx+1, ny+1, nz+1)`.
     vel: wgpu::Buffer,
@@ -244,6 +247,8 @@ struct LiquidBindings {
 /// [`GpuLiquidSolver::step_frame`] once per rendered frame. The device is owned
 /// by the shared [`GpuContext`], so several solvers can run on one GPU.
 pub struct GpuLiquidSolver {
+    pub(crate) palette: crate::phase::Palette,
+    optics: Option<optics::Optics>,
     band: Option<band::Band>,
     ctx: Arc<GpuContext>,
     domain: DomainConfig,
@@ -319,13 +324,15 @@ impl GpuLiquidSolver {
     /// * [`FluidError::GpuExecution`] when a shader or pipeline is rejected by
     ///   the device.
     pub fn new(ctx: Arc<GpuContext>, domain: DomainConfig) -> FluidResult<Self> {
-        Self::with_receivers(ctx, domain, &[])
+        let palette = crate::phase::Palette::new(&domain, &[])?;
+        Self::with_receivers(ctx, domain, &[], palette)
     }
 
     pub(crate) fn with_receivers(
         ctx: Arc<GpuContext>,
         domain: DomainConfig,
         charts: &[Chart],
+        palette: crate::phase::Palette,
     ) -> FluidResult<Self> {
         domain.validate()?;
         let texels = wetting::validate(charts)?.max(1) as u64;
@@ -464,7 +471,7 @@ impl GpuLiquidSolver {
         let cell_vec_bytes = cells_u64 * 16;
         let cell_scalar_bytes = cells_u64 * 4;
         let face_vec_bytes = face_cells_u64 * 16;
-        let face_fixed_bytes = face_cells_u64 * 32;
+        let face_fixed_bytes = face_cells_u64 * if palette.mixed() { 48 } else { 32 };
 
         let uniform_bytes = u64::from(max_substeps)
             .saturating_mul(3)
@@ -623,6 +630,14 @@ impl GpuLiquidSolver {
         };
         let resident_bytes = live + band.as_ref().map_or(0, |b| b.allocated_bytes);
         let mut solver = Self {
+            optics: if palette.mixed()
+                || (domain.liquid.foam.enabled && domain.liquid.whitewater.enabled)
+            {
+                Some(optics::Optics::new(&ctx)?)
+            } else {
+                None
+            },
+            palette,
             band,
             ctx,
             liquid: domain.liquid,
@@ -1128,7 +1143,35 @@ impl GpuLiquidSolver {
             .domain
             .dry_witness
             .filter(|region| frame_index < region.through);
+        let foam = self.liquid.foam;
+        let palette = &self.palette;
         GpuSimParams {
+            foam_a: [
+                foam.trapped_air_rate,
+                foam.crest_threshold,
+                foam.edge_affinity,
+                foam.edge_shear_threshold,
+            ],
+            foam_b: [
+                foam.vorticity_threshold,
+                foam.clumping,
+                foam.dissolve_rate_s,
+                if foam.enabled {
+                    foam.bubble_radius_mm
+                } else {
+                    0.
+                },
+            ],
+            densities: if palette.mixed() {
+                palette.column(|r| r.physics.rest_density)
+            } else {
+                [0.; 4]
+            },
+            viscosities: palette.column(|r| r.physics.viscosity),
+            exponents: palette.column(|r| r.physics.shear_thinning_index),
+            yields: palette.column(|r| r.physics.yield_stress),
+            tensions: palette.column(|r| r.physics.surface_tension),
+            mixing: palette.column(|r| r.physics.mixing_rate),
             witness_min: witness.map_or([0.0; 4], |w| [w.min[0], w.min[1], w.min[2], 1.0]),
             witness_max: witness.map_or([0.0, 0.0, 0.0, whitewater.radius_max_m], |w| {
                 [w.max[0], w.max[1], w.max[2], whitewater.radius_max_m]
@@ -1246,7 +1289,15 @@ impl GpuLiquidSolver {
                 self.liquid.sor_omega,
                 self.domain.max_speed,
                 -(-dt / 0.04).exp_m1() / dt,
-                0.0,
+                if self.palette.mixed() {
+                    self.palette
+                        .recipes
+                        .iter()
+                        .map(|p| p.physics.rest_density)
+                        .fold(f32::INFINITY, f32::min)
+                } else {
+                    0.
+                },
             ],
             flags: [
                 self.open_mask,
@@ -1514,6 +1565,23 @@ impl GpuLiquidSolver {
             );
 
             if self.whitewater_capacity > 0 {
+                if self.liquid.foam.enabled && self.liquid.foam.clumping > 0. {
+                    let bind = &self.binds.whitewater[sim_index];
+                    dispatch(
+                        &mut pass,
+                        "clear foam population",
+                        &self.pipelines.cluster_clear,
+                        bind,
+                        flat_groups(self.cells, 128),
+                    );
+                    dispatch(
+                        &mut pass,
+                        "deposit foam population",
+                        &self.pipelines.cluster_deposit,
+                        bind,
+                        whitewater,
+                    );
+                }
                 dispatch(
                     &mut pass,
                     "liquid-whitewater",
@@ -1875,7 +1943,7 @@ fn check_workgroups_2d(
 /// Slot stride of a uniform slab, aligned to the device requirement.
 fn uniform_slot_stride(limits: &wgpu::Limits) -> u64 {
     let align = u64::from(limits.min_uniform_buffer_offset_alignment.max(1));
-    let floor = 256u64.max(align);
+    let floor = (size_of::<GpuSimParams>() as u64).max(align);
     floor.div_ceil(align) * align
 }
 
@@ -2093,7 +2161,7 @@ fn normalize_particle(mut particle: GpuParticle, default_volume: f32) -> GpuPart
         0.0
     };
     let age = particle.c1_age[3];
-    particle.c1_age[3] = if age.is_finite() { age.max(0.0) } else { 0.0 };
+    particle.c1_age[3] = if age.is_finite() { age } else { 0.0 };
 
     // All shaders consistently test bit 0 of `bitcast<u32>(c2_flags.w)`; keep c2_flags[0..3] for APIC C row 2.
     let flags = particle.c2_flags[3].to_bits();
@@ -2161,6 +2229,7 @@ fn create_layouts(device: &wgpu::Device) -> LiquidLayouts {
             storage_entry(3, true),
             storage_entry(4, true),
             storage_entry(5, true),
+            storage_entry(6, true),
             storage_entry(7, false),
         ],
     });
@@ -2172,6 +2241,7 @@ fn create_layouts(device: &wgpu::Device) -> LiquidLayouts {
             storage_entry(2, true),
             storage_entry(3, true),
             storage_entry(4, false),
+            storage_entry(5, false),
         ],
     });
     let pressure = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2399,6 +2469,20 @@ fn create_pipelines(
             &whitewater_module,
             "spawn_whitewater",
         )?,
+        cluster_clear: build_pipeline(
+            device,
+            "clear clusters",
+            &whitewater_layout,
+            &whitewater_module,
+            "clear_clusters",
+        )?,
+        cluster_deposit: build_pipeline(
+            device,
+            "deposit clusters",
+            &whitewater_layout,
+            &whitewater_module,
+            "deposit_clusters",
+        )?,
         whitewater: build_pipeline(
             device,
             "liquid-step-whitewater",
@@ -2504,6 +2588,7 @@ fn create_bindings(
                         storage_binding(3, &buffers.grid.vel_prev),
                         storage_binding(4, &buffers.grid.obs_sdf),
                         storage_binding(5, &buffers.grid.obs_vel),
+                        storage_binding(6, &buffers.grid.fixed),
                         storage_binding(7, buffers.counters),
                     ],
                 }));
@@ -2516,6 +2601,7 @@ fn create_bindings(
                         storage_binding(2, &buffers.grid.vel),
                         storage_binding(3, buffers.particles),
                         storage_binding(4, buffers.counters),
+                        storage_binding(5, &buffers.grid.fixed),
                     ],
                 }));
             }

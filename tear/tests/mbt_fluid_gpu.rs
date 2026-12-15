@@ -260,6 +260,7 @@ fn invalid_domain() -> DomainConfig {
 
 fn valid_liquid_emitter() -> LiquidEmitter {
     LiquidEmitter {
+        phase: None,
         id: "drop".into(),
         shape: LiquidEmitterShape::Sphere {
             center: [0.0, 0.0, 0.0],

@@ -27,7 +27,7 @@
 struct PressureParams {
   grid_dims: vec4<u32>,   // nx, ny, nz, mode (0=liquid MAC, 1=gas collocated, 2=all-fluid MAC)
   domain_dx: vec4<f32>,   // dx, inv_dx, dt, rest_density
-  solver: vec4<f32>,      // sor_omega, max_speed, expansion_scale, pad
+  solver: vec4<f32>,      // sor_omega, max_speed, expansion_scale, min_phase_rest_density (0 = single phase)
   flags: vec4<u32>,       // open_boundary_mask, parity (0=red, 1=black), warm_start (0/1), pad
 };
 
@@ -105,10 +105,47 @@ fn is_solid(cidx: u32) -> bool {
   return grid_obs_sdf[cidx].w <= 0.0;
 }
 
-fn cell_mass_mac(x: u32, y: u32, z: u32, d: Dims) -> f32 {
+fn pressure_scale_density() -> f32 {
+  if (params.solver.w > 0.0) {
+    return max(params.solver.w, MIN_DENSITY);
+  }
+  return params.domain_dx.w;
+}
+
+fn cell_source_mac(x: u32, y: u32, z: u32, d: Dims) -> vec2<f32> {
   // Binding 6: liquid uses the immutable viscosity RHS (w = occupancy),
   // gas uses scalar expansion. The gradient pass writes grid_vel in place!
-  return frozen_source[4u * face_idx(x, y, z, d) + 3u];
+  // When mixing, w is bitcast<f32>(pack2x16float(vec2(occupancy, density))).
+  let raw = frozen_source[4u * face_idx(x, y, z, d) + 3u];
+  if (params.solver.w > 0.0) {
+    let unpacked = unpack2x16float(bitcast<u32>(raw));
+    return vec2<f32>(unpacked.x, max(unpacked.y, MIN_DENSITY));
+  }
+  return vec2<f32>(raw, max(params.domain_dx.w, MIN_DENSITY));
+}
+
+fn cell_mass_mac(x: u32, y: u32, z: u32, d: Dims) -> f32 {
+  return cell_source_mac(x, y, z, d).x;
+}
+
+fn cell_density_mac(x: u32, y: u32, z: u32, d: Dims) -> f32 {
+  return cell_source_mac(x, y, z, d).y;
+}
+
+// Harmonic inverse face density scaled by the minimum phase rest density.
+// The scale keeps weights <= 1 and matches the stencil, RHS and gradient.
+fn pressure_weight_air(rho_self: f32) -> f32 {
+  if (params.solver.w <= 0.0) { return 1.0; }
+  let rho_min = max(params.solver.w, MIN_DENSITY);
+  return min(rho_min / max(rho_self, MIN_DENSITY), 1.0);
+}
+
+fn pressure_weight_pair(rho_self: f32, rho_nb: f32) -> f32 {
+  if (params.solver.w <= 0.0) { return 1.0; }
+  let rho_min = max(params.solver.w, MIN_DENSITY);
+  let a = max(rho_self, MIN_DENSITY);
+  let b = max(rho_nb, MIN_DENSITY);
+  return min(0.5 * rho_min * (1.0 / a + 1.0 / b), 1.0);
 }
 
 fn is_air_coord(x: u32, y: u32, z: u32, d: Dims) -> bool {
@@ -150,6 +187,7 @@ fn vel_comp(v: vec4<f32>, axis: u32) -> f32 {
 // ---------------------------------------------------------------------------
 struct Pnb {
   value: f32,
+  weight: f32,
   contributes: bool,
 };
 
@@ -158,11 +196,13 @@ fn sample_p_nb(
   d: Dims,
   axis: u32,
   high_side: bool,
+  self_density: f32,
 ) -> Pnb {
   var s: Pnb;
   if (!in_bounds(x, y, z, d)) {
     let open = select(face_open_low(axis), face_open_high(axis), high_side);
     s.value = 0.0;
+    s.weight = select(0.0, pressure_weight_air(self_density), open);
     s.contributes = open;
     return s;
   }
@@ -172,15 +212,19 @@ fn sample_p_nb(
   let nidx = cell_idx(ux, uy, uz, d);
   if (is_solid(nidx)) {
     s.value = 0.0;
+    s.weight = 0.0;
     s.contributes = false;
     return s;
   }
   if (is_air_coord(ux, uy, uz, d)) {
     s.value = 0.0;
+    s.weight = pressure_weight_air(self_density);
     s.contributes = true;
     return s;
   }
   s.value = grid_pressure[nidx];
+  s.weight = 1.0;
+  if (params.solver.w > 0.0) { s.weight = pressure_weight_pair(self_density, cell_density_mac(ux, uy, uz, d)); }
   s.contributes = true;
   return s;
 }
@@ -364,41 +408,44 @@ fn sor_update(cidx: u32, ux: u32, uy: u32, uz: u32, d: Dims) {
   let dx = params.domain_dx.x;
   let omega = params.solver.x;
   let dt = params.domain_dx.z;
-  let rest_density = params.domain_dx.w;
+  let scale_density = pressure_scale_density();
+  var self_density = 0.0;
+  if (params.solver.w > 0.0) { self_density = cell_density_mac(ux, uy, uz, d); }
 
   var rhs = 0.0;
   if (dt > 0.0) {
-    rhs = grid_div[cidx] * rest_density / dt;
+    rhs = grid_div[cidx] * scale_density / dt;
   }
 
   var sum_p = 0.0;
   var diag = 0.0;
 
-  var s = sample_p_nb(ix - 1, iy, iz, d, 0u, false);
-  sum_p = sum_p + s.value;
-  diag = diag + select(0.0, 1.0, s.contributes);
+  var s = sample_p_nb(ix - 1, iy, iz, d, 0u, false, self_density);
+  sum_p = sum_p + s.weight * s.value;
+  diag = diag + select(0.0, s.weight, s.contributes);
 
-  s = sample_p_nb(ix + 1, iy, iz, d, 0u, true);
-  sum_p = sum_p + s.value;
-  diag = diag + select(0.0, 1.0, s.contributes);
+  s = sample_p_nb(ix + 1, iy, iz, d, 0u, true, self_density);
+  sum_p = sum_p + s.weight * s.value;
+  diag = diag + select(0.0, s.weight, s.contributes);
 
-  s = sample_p_nb(ix, iy - 1, iz, d, 1u, false);
-  sum_p = sum_p + s.value;
-  diag = diag + select(0.0, 1.0, s.contributes);
+  s = sample_p_nb(ix, iy - 1, iz, d, 1u, false, self_density);
+  sum_p = sum_p + s.weight * s.value;
+  diag = diag + select(0.0, s.weight, s.contributes);
 
-  s = sample_p_nb(ix, iy + 1, iz, d, 1u, true);
-  sum_p = sum_p + s.value;
-  diag = diag + select(0.0, 1.0, s.contributes);
+  s = sample_p_nb(ix, iy + 1, iz, d, 1u, true, self_density);
+  sum_p = sum_p + s.weight * s.value;
+  diag = diag + select(0.0, s.weight, s.contributes);
 
-  s = sample_p_nb(ix, iy, iz - 1, d, 2u, false);
-  sum_p = sum_p + s.value;
-  diag = diag + select(0.0, 1.0, s.contributes);
+  s = sample_p_nb(ix, iy, iz - 1, d, 2u, false, self_density);
+  sum_p = sum_p + s.weight * s.value;
+  diag = diag + select(0.0, s.weight, s.contributes);
 
-  s = sample_p_nb(ix, iy, iz + 1, d, 2u, true);
-  sum_p = sum_p + s.value;
-  diag = diag + select(0.0, 1.0, s.contributes);
+  s = sample_p_nb(ix, iy, iz + 1, d, 2u, true, self_density);
+  sum_p = sum_p + s.weight * s.value;
+  diag = diag + select(0.0, s.weight, s.contributes);
 
-  if (diag < 0.5) {
+  let diagonal_invalid = select((diag < 0.5), (diag <= 0.0), params.solver.w > 0.0);
+  if (diagonal_invalid) {
     grid_pressure[cidx] = 0.0;
     return;
   }
@@ -480,6 +527,10 @@ fn mac_face_update(
     if (d.mode == 0u && cell_mass_mac(u32(hi_x), u32(hi_y), u32(hi_z), d) <= AIR_EPS) {
       return u_old;
     }
+    if (params.solver.w > 0.0) {
+      let w = pressure_weight_air(cell_density_mac(u32(hi_x), u32(hi_y), u32(hi_z), d));
+      return u_old - (grid_pressure[hi_ci] - 0.0) * scale_inv_dx * w;
+    }
     return u_old - (grid_pressure[hi_ci] - 0.0) * scale_inv_dx;
   }
 
@@ -493,6 +544,10 @@ fn mac_face_update(
     }
     if (d.mode == 0u && cell_mass_mac(u32(lo_x), u32(lo_y), u32(lo_z), d) <= AIR_EPS) {
       return u_old;
+    }
+    if (params.solver.w > 0.0) {
+      let w = pressure_weight_air(cell_density_mac(u32(lo_x), u32(lo_y), u32(lo_z), d));
+      return u_old - (0.0 - grid_pressure[lo_ci]) * scale_inv_dx * w;
     }
     return u_old - (0.0 - grid_pressure[lo_ci]) * scale_inv_dx;
   }
@@ -521,6 +576,19 @@ fn mac_face_update(
 
   let p_lo = select(grid_pressure[lo_ci], 0.0, lo_air);
   let p_hi = select(grid_pressure[hi_ci], 0.0, hi_air);
+  if (params.solver.w > 0.0) {
+    let lx = u32(lo_x); let ly = u32(lo_y); let lz = u32(lo_z);
+    let hx = u32(hi_x); let hy = u32(hi_y); let hz = u32(hi_z);
+    var w = 1.0;
+    if (lo_air) {
+      w = pressure_weight_air(cell_density_mac(hx, hy, hz, d));
+    } else if (hi_air) {
+      w = pressure_weight_air(cell_density_mac(lx, ly, lz, d));
+    } else {
+      w = pressure_weight_pair(cell_density_mac(lx, ly, lz, d), cell_density_mac(hx, hy, hz, d));
+    }
+    return u_old - (p_hi - p_lo) * scale_inv_dx * w;
+  }
   return u_old - (p_hi - p_lo) * scale_inv_dx;
 }
 
@@ -587,10 +655,10 @@ fn subtract_pressure_gradient(@builtin(global_invocation_id) gid: vec3<u32>, @bu
   let idx = gid.x + gid.y * (nwg.x * 128u);
 
   let dt = params.domain_dx.z;
-  let rest_density = max(params.domain_dx.w, MIN_DENSITY);
+  let gas_rest_density = max(params.domain_dx.w, MIN_DENSITY);
   let inv_dx = params.domain_dx.y;
   let max_speed = params.solver.y;
-  let scale = dt / rest_density;
+  let gas_scale = dt / gas_rest_density;
 
   if (is_mac(d)) {
     if (idx >= d.fcount) {
@@ -603,7 +671,9 @@ fn subtract_pressure_gradient(@builtin(global_invocation_id) gid: vec3<u32>, @bu
     let ix = i32(ux);
     let iy = i32(uy);
     let iz = i32(uz);
-    let scale_inv_dx = scale * inv_dx;
+    let mac_rest_density = max(pressure_scale_density(), MIN_DENSITY);
+    let mac_scale = dt / mac_rest_density;
+    let scale_inv_dx = mac_scale * inv_dx;
 
     var v = grid_vel[idx];
 
@@ -644,9 +714,9 @@ fn subtract_pressure_gradient(@builtin(global_invocation_id) gid: vec3<u32>, @bu
   let gpz = gas_grad_component(ix, iy, iz, d, p_self, 2u);
 
   var v = grid_vel[idx];
-  var vx = gas_enforce_face_bc(ix, iy, iz, d, 0u, v.x - gpx * scale);
-  var vy = gas_enforce_face_bc(ix, iy, iz, d, 1u, v.y - gpy * scale);
-  var vz = gas_enforce_face_bc(ix, iy, iz, d, 2u, v.z - gpz * scale);
+  var vx = gas_enforce_face_bc(ix, iy, iz, d, 0u, v.x - gpx * gas_scale);
+  var vy = gas_enforce_face_bc(ix, iy, iz, d, 1u, v.y - gpy * gas_scale);
+  var vz = gas_enforce_face_bc(ix, iy, iz, d, 2u, v.z - gpz * gas_scale);
 
   let spd2 = vx * vx + vy * vy + vz * vz;
   if (max_speed > 0.0 && spd2 > max_speed * max_speed) {
@@ -728,24 +798,58 @@ fn assemble_cell(q: vec3<u32>, d: Dims) {
   atomicStore(&any_liquid, 1u);
   let c = vec3<i32>(q);
   let fi = face_idx(q.x, q.y, q.z, d);
+  let mixing = params.solver.w > 0.0;
+  let self_density = select(0.0, cell_density_mac(q.x, q.y, q.z, d), mixing);
+  let scale_density = pressure_scale_density();
   var minus = vec3<f32>();
   var plus = vec3<f32>();
   var div = 0.0;
   var interior = true;
+  var area_diagonal = 0.0;
   for (var axis = 0u; axis < 3u; axis++) {
     let e = vec3<i32>(vec3<u32>(0u, 1u, 2u) == vec3<u32>(axis));
+    let eu = vec3<u32>(e);
     let low = cut_face(c - e, c, axis, d);
     let high = cut_face(c, c + e, axis, d);
-    minus[axis] = low.area;
-    plus[axis] = high.area;
-    let upper = q + vec3<u32>(e);
+    let upper = q + eu;
+    var low_weight = 1.0;
+    var high_weight = 1.0;
+    if (mixing) {
+      low_weight = pressure_weight_air(self_density);
+      high_weight = pressure_weight_air(self_density);
+      if (c[axis] > 0) {
+        let lower = q - eu;
+        if (!is_air_coord(lower.x, lower.y, lower.z, d)) {
+          low_weight = pressure_weight_pair(self_density, cell_density_mac(lower.x, lower.y, lower.z, d));
+        }
+      }
+      if (upper[axis] < params.grid_dims[axis] && !is_air_coord(upper.x, upper.y, upper.z, d)) {
+        high_weight = pressure_weight_pair(self_density, cell_density_mac(upper.x, upper.y, upper.z, d));
+      }
+    }
+    minus[axis] = low.area * low_weight;
+    plus[axis] = high.area * high_weight;
     let fp = face_idx(upper.x, upper.y, upper.z, d);
     // Variational flux through open area plus the swept wall flux on the
     // complement. The pressure gradient acts on fluid velocity, NOT on
     // wall velocity (applying this weight twice would break D*G).
     div += mix(high.wall, grid_vel[fp][axis], high.area) - mix(low.wall, grid_vel[fi][axis], low.area);
-    if (low.area > 0.0 && (c[axis] == 0 || frozen_source[4u * (fi - (fp - fi)) + 3u] <= AIR_EPS)) { interior = false; }
-    if (high.area > 0.0 && (upper[axis] == params.grid_dims[axis] || frozen_source[4u * fp + 3u] <= AIR_EPS)) { interior = false; }
+    if (low.area > 0.0) {
+      if (c[axis] == 0) {
+        interior = false;
+      } else {
+        let lower = q - eu;
+        if (cell_mass_mac(lower.x, lower.y, lower.z, d) <= AIR_EPS) { interior = false; }
+      }
+    }
+    if (high.area > 0.0) {
+      if (upper[axis] == params.grid_dims[axis]) {
+        interior = false;
+      } else if (cell_mass_mac(upper.x, upper.y, upper.z, d) <= AIR_EPS) {
+        interior = false;
+      }
+    }
+    area_diagonal += low.area + high.area;
   }
   // Implicit density projection: drive the supported interior back toward
   // rest over a physical time scale. A dead band ignores sampling noise.
@@ -753,9 +857,17 @@ fn assemble_cell(q: vec3<u32>, d: Dims) {
     let error = mass - clamp(mass, 0.92, 1.08);
     div -= params.domain_dx.x * clamp(error * params.solver.z, -3.0, 8.0);
   }
+  // Use the stored coefficients for the diagonal as well, so the
+  // quantized operator preserves the constant-pressure null space.
+  if (mixing) {
+    minus = round(minus*255.0)/255.0;
+    plus = round(plus*255.0)/255.0;
+  }
   let diagonal = dot(minus + plus, vec3<f32>(1.0));
-  let inv = select(0.0, 1.0 / max(diagonal, 0.1), diagonal >= 0.1);
-  let rhs = div * params.domain_dx.w * params.domain_dx.x / params.domain_dx.z;
+  let diagonal_ok = select(diagonal >= 0.1, area_diagonal >= 0.1 && diagonal > 0.0, mixing);
+  let diagonal_denom = select(max(diagonal, 0.1), max(diagonal, MIN_DENSITY), mixing);
+  let inv = select(0.0, 1.0 / diagonal_denom, diagonal_ok);
+  let rhs = div * scale_density * params.domain_dx.x / params.domain_dx.z;
   stencil[i] = vec4<u32>(pack4x8unorm(vec4<f32>(minus, 0.0)), pack4x8unorm(vec4<f32>(plus, 0.0)), bitcast<u32>(inv), bitcast<u32>(rhs));
   grid_pressure[i] = select(0.0, grid_pressure[i] * WARM_DAMP, params.flags.z != 0u && inv > 0.0);
 }

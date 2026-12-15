@@ -26,6 +26,7 @@ fn wall(id: &str, center: [f32; 3], half: [f32; 3], travel: f32) -> Collider {
 
 fn source(shape: LiquidEmitterShape, velocity: [f32; 3]) -> LiquidEmitter {
     LiquidEmitter {
+        phase: None,
         id: "breach".into(),
         shape,
         initial_velocity: velocity,

@@ -68,7 +68,7 @@ const COLLIDER_SHAPES: [&str; 6] = [
 ];
 
 /// Hint for an unknown liquid preset.
-const LIQUID_PRESET_HINT: &str = "Liquid presets: water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk, custom (gpu_fluid.preset).";
+const LIQUID_PRESET_HINT: &str = "Liquid presets: water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk, mercury, custom (gpu_fluid.preset).";
 /// Hint for an unknown gas preset.
 const GAS_PRESET_HINT: &str = "Gas presets: fire, smoke, explosion, steam (gpu_fluid.preset).";
 
@@ -91,7 +91,7 @@ pub fn shader_preset_json(name: &str) -> Result<Value, CommandError> {
     let preset = ba_fluid_gpu::materials::material_preset_by_name(name).ok_or_else(|| {
         validation(
             format!("Unknown fluid material preset '{name}'"),
-            "Use water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk, custom, fire, smoke, explosion or steam.",
+            "Use water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk, mercury, custom, fire, smoke, explosion or steam.",
         )
     })?;
     serde_json::to_value(&preset).map_err(|error| {
@@ -1878,7 +1878,7 @@ mod tests {
         assert!(!ba_fluid_gpu::gpu_context::is_gpu_initialized());
         let presets = presets_json();
         assert_eq!(presets["crate"], "ba-fluid-gpu");
-        assert_eq!(presets["liquid_presets"].as_array().map(Vec::len), Some(9));
+        assert_eq!(presets["liquid_presets"].as_array().map(Vec::len), Some(10));
         assert_eq!(presets["gas_presets"].as_array().map(Vec::len), Some(5));
         assert_eq!(
             presets["adhesion_presets"].as_array().map(Vec::len),

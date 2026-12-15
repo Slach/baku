@@ -389,6 +389,16 @@ impl FluidSession {
     /// Add a validated liquid particle emitter.
     pub fn add_emitter(&mut self, emitter: LiquidEmitter) -> FluidResult<()> {
         emitter.validate()?;
+        if emitter.phase.is_some() && self.liquid.is_some() {
+            return Err(FluidError::InvalidState(
+                "bind phases before the first step".into(),
+            ));
+        }
+        if let Some(phase) = &emitter.phase
+            && let Some(domain) = &self.domain
+        {
+            phase.resolve(domain)?;
+        }
         if self.liquid_emitters.len() >= MAX_LIQUID_EMITTERS {
             return Err(FluidError::InvalidConfig(format!(
                 "liquid emitter limit ({MAX_LIQUID_EMITTERS}) reached"
@@ -525,6 +535,27 @@ impl FluidSession {
                     .is_some_and(|cfg| cfg.capillary.is_some()))
     }
 
+    /// Sample the current frame on its final welded mesh. This temporarily
+    /// borrows solver scratch between substeps, without advancing the fluid.
+    pub fn surface_attributes(
+        &mut self,
+        mesh: &FluidMesh,
+    ) -> FluidResult<crate::sequence::PointFields> {
+        match &mut self.liquid {
+            Some(s) => s.attributes(mesh),
+            None => Ok(vec![]),
+        }
+    }
+
+    pub fn is_mixed(&self) -> bool {
+        if let Some(solver) = &self.liquid {
+            return solver.palette.mixed();
+        }
+        self.domain.as_ref().is_some_and(|d| {
+            crate::phase::Palette::new(d, &self.liquid_emitters).is_ok_and(|p| p.mixed())
+        })
+    }
+
     fn ensure_solvers(&mut self) -> FluidResult<()> {
         let domain = self.require_domain()?.clone();
         let ctx = self.ensure_gpu()?;
@@ -537,6 +568,7 @@ impl FluidSession {
                 Arc::clone(&ctx),
                 domain.clone(),
                 self.receiver_charts()?,
+                crate::phase::Palette::new(&domain, &self.liquid_emitters)?,
             )?;
             self.liquid = Some(solver);
             self.colliders_dirty = true;
@@ -626,6 +658,9 @@ impl FluidSession {
                     });
                 }
                 if !batch.is_empty() {
+                    if emitter.phase.is_some() {
+                        solver.palette.bind(ei, &mut batch);
+                    }
                     let new_total = solver.append_particles(&batch)?;
                     remaining = max_particles.saturating_sub(new_total as usize);
                 }
@@ -1042,6 +1077,7 @@ mod tests {
         })
         .unwrap();
         s.add_emitter(LiquidEmitter {
+            phase: None,
             id: "drop".into(),
             shape: LiquidEmitterShape::Sphere {
                 center: [0.0, 0.0, 1.0],

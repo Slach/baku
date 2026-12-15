@@ -56,6 +56,7 @@ pub enum LiquidPreset {
     Honey,
     Oil,
     Milk,
+    Mercury,
     Custom,
 }
 
@@ -270,6 +271,130 @@ impl AdhesionConfig {
     }
 }
 
+/// Surface foam generated from trapped air, crests, edges and vorticity.
+///
+/// Foam is subordinate to `WhitewaterConfig.enabled`: whitewater is the master
+/// switch for all secondary spray/foam/bubble particles.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FoamConfig {
+    pub enabled: bool,
+    pub tint: [f32; 3],
+    /// Rate at which crest/edge air is trapped into foam (s^-1).
+    pub trapped_air_rate: f32,
+    /// Dimensionless crest curvature/height threshold for foam generation.
+    pub crest_threshold: f32,
+    /// Affinity of foam particles for wet edges/sheets.
+    pub edge_affinity: f32,
+    /// Minimum edge shear speed for foam detachment (m/s).
+    pub edge_shear_threshold: f32,
+    /// Vorticity threshold above which turbulent foam is generated (s^-1).
+    pub vorticity_threshold: f32,
+    /// Bubble clumping/coalescence strength in 0..=1.
+    pub clumping: f32,
+    /// Foam dissolve rate (s^-1), the inverse of nominal foam lifetime.
+    pub dissolve_rate_s: f32,
+    /// Characteristic bubble radius in millimetres.
+    pub bubble_radius_mm: f32,
+}
+
+impl Default for FoamConfig {
+    fn default() -> Self {
+        Self::from_preset(LiquidPreset::Water)
+    }
+}
+
+impl FoamConfig {
+    pub fn from_preset(preset: LiquidPreset) -> Self {
+        let water = Self {
+            enabled: true,
+            tint: [0.93, 0.96, 0.98],
+            trapped_air_rate: 18.0,
+            crest_threshold: 0.3,
+            edge_affinity: 1.5,
+            edge_shear_threshold: 0.4,
+            vorticity_threshold: 30.0,
+            clumping: 0.55,
+            dissolve_rate_s: 0.8,
+            bubble_radius_mm: 0.6,
+        };
+        match preset {
+            LiquidPreset::Water => water,
+            LiquidPreset::ArterialBlood => Self {
+                tint: [0.82, 0.68, 0.68],
+                trapped_air_rate: 14.0,
+                crest_threshold: 0.26,
+                edge_affinity: 1.8,
+                edge_shear_threshold: 0.52,
+                vorticity_threshold: 40.0,
+                clumping: 0.65,
+                dissolve_rate_s: 0.65,
+                bubble_radius_mm: 0.45,
+                ..water
+            },
+            LiquidPreset::ThickBlood => Self {
+                tint: [0.72, 0.56, 0.56],
+                trapped_air_rate: 10.0,
+                crest_threshold: 0.32,
+                edge_affinity: 2.0,
+                edge_shear_threshold: 0.62,
+                vorticity_threshold: 45.0,
+                clumping: 0.75,
+                dissolve_rate_s: 0.5,
+                bubble_radius_mm: 0.38,
+                ..water
+            },
+            LiquidPreset::Milk => Self {
+                tint: [0.98, 0.96, 0.91],
+                trapped_air_rate: 20.0,
+                crest_threshold: 0.28,
+                edge_affinity: 1.6,
+                edge_shear_threshold: 0.42,
+                vorticity_threshold: 32.0,
+                clumping: 0.7,
+                dissolve_rate_s: 0.72,
+                bubble_radius_mm: 0.52,
+                ..water
+            },
+            LiquidPreset::Slime
+            | LiquidPreset::Ooze
+            | LiquidPreset::Honey
+            | LiquidPreset::Oil
+            | LiquidPreset::Mercury => {
+                let mut foam = water;
+                foam.enabled = false;
+                foam
+            }
+            LiquidPreset::Custom => water,
+        }
+    }
+
+    pub fn validate(&self) -> FluidResult<()> {
+        for (i, &c) in self.tint.iter().enumerate() {
+            check_finite_range(&format!("foam.tint[{i}]"), c, 0.0, 1.0)?;
+        }
+        check_finite_range("foam.trapped_air_rate", self.trapped_air_rate, 0.0, 1e4)?;
+        check_finite_range("foam.crest_threshold", self.crest_threshold, 0.0, 100.0)?;
+        check_finite_range("foam.edge_affinity", self.edge_affinity, 0.0, 1e3)?;
+        check_finite_range(
+            "foam.edge_shear_threshold",
+            self.edge_shear_threshold,
+            0.0,
+            1e4,
+        )?;
+        check_finite_range(
+            "foam.vorticity_threshold",
+            self.vorticity_threshold,
+            0.0,
+            1e5,
+        )?;
+        check_finite_range("foam.clumping", self.clumping, 0.0, 1.0)?;
+        check_finite_range("foam.dissolve_rate_s", self.dissolve_rate_s, 1e-5, 1e5)?;
+        check_finite_range("foam.bubble_radius_mm", self.bubble_radius_mm, 1e-4, 1e3)?;
+        Ok(())
+    }
+}
+
 /// Liquid rheology, surface tension, and APIC/FLIP solver settings.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct LiquidConfig {
@@ -307,6 +432,10 @@ pub struct LiquidConfig {
     pub adhesion: AdhesionConfig,
     /// Secondary whitewater (spray, foam, bubbles) configuration.
     pub whitewater: WhitewaterConfig,
+    /// Foam generation/dissolve configuration. Whitewater is the master switch.
+    pub foam: FoamConfig,
+    /// Surfactant/mixing rate (s^-1, 0 disables component mixing).
+    pub mixing_rate: f32,
 }
 
 /// Default capacity, independent of the number emitted or actually resident.
@@ -343,6 +472,8 @@ impl LiquidConfig {
                 enable_morton_sort: true,
                 adhesion: AdhesionConfig::water(),
                 whitewater: WhitewaterConfig::default(),
+                foam: FoamConfig::from_preset(preset),
+                mixing_rate: 0.0,
             },
             LiquidPreset::ArterialBlood => Self {
                 preset,
@@ -367,6 +498,8 @@ impl LiquidConfig {
                     crest_threshold: 0.085,
                     ..WhitewaterConfig::blood_splatter()
                 },
+                foam: FoamConfig::from_preset(preset),
+                mixing_rate: 0.0,
             },
             LiquidPreset::ThickBlood => Self {
                 preset,
@@ -386,6 +519,8 @@ impl LiquidConfig {
                 enable_morton_sort: true,
                 adhesion: AdhesionConfig::thick_blood(),
                 whitewater: WhitewaterConfig::blood_splatter(),
+                foam: FoamConfig::from_preset(preset),
+                mixing_rate: 0.0,
             },
             LiquidPreset::Ooze => Self {
                 preset,
@@ -408,6 +543,8 @@ impl LiquidConfig {
                     enabled: false,
                     ..WhitewaterConfig::default()
                 },
+                foam: FoamConfig::from_preset(preset),
+                mixing_rate: 0.0,
             },
             LiquidPreset::Honey => Self {
                 preset,
@@ -430,6 +567,8 @@ impl LiquidConfig {
                     enabled: false,
                     ..WhitewaterConfig::default()
                 },
+                foam: FoamConfig::from_preset(preset),
+                mixing_rate: 0.0,
             },
             LiquidPreset::Slime => Self {
                 preset,
@@ -461,6 +600,7 @@ impl LiquidConfig {
                     contact_angle_deg: 18.,
                     ..AdhesionConfig::water()
                 },
+                foam: FoamConfig::from_preset(preset),
                 whitewater: WhitewaterConfig {
                     enabled: false,
                     ..Default::default()
@@ -484,6 +624,24 @@ impl LiquidConfig {
                 whitewater: WhitewaterConfig {
                     velocity_threshold: 1.4,
                     crest_threshold: 0.19,
+                    ..Default::default()
+                },
+                foam: FoamConfig::from_preset(preset),
+                ..Self::from_preset(LiquidPreset::Water)
+            },
+            LiquidPreset::Mercury => Self {
+                preset,
+                rest_density: 13534.,
+                viscosity: 0.00153,
+                surface_tension: 0.485,
+                adhesion: AdhesionConfig {
+                    enabled: false,
+                    contact_angle_deg: 140.,
+                    ..AdhesionConfig::water()
+                },
+                foam: FoamConfig::from_preset(preset),
+                whitewater: WhitewaterConfig {
+                    enabled: false,
                     ..Default::default()
                 },
                 ..Self::from_preset(LiquidPreset::Water)
@@ -531,6 +689,8 @@ impl LiquidConfig {
         }
         self.adhesion.validate()?;
         self.whitewater.validate()?;
+        self.foam.validate()?;
+        check_finite_range("liquid.mixing_rate", self.mixing_rate, 0.0, 1e5)?;
         Ok(())
     }
 }

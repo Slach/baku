@@ -30,13 +30,216 @@ use zlib_rs::{Inflate, InflateFlush, Status};
 pub const MANIFEST: &str = "sequence.json";
 // V4 derives cut-cell contour topology from the same TF01 / WT01
 // samples. Older manifests have counts for the previous tessellator.
-const VERSION: u32 = 4;
+// V5 adds a checked adjacent liquid scalar sidecar and mixing/foam settings.
+const VERSION: u32 = 5;
+const SCALAR_MAGIC: [u8; 4] = *b"BSAT";
+const SCALAR_VERSION: u32 = 1;
+const MAX_SCALAR_COLUMNS: usize = 32;
+
+/// Liquid point attributes whose names are also part of the persisted
+/// sidecar format. Aliases are accepted when reading existing takes.
+const LIQUID_SCALARS: [&str; 15] = [
+    "mix_color_r",
+    "mix_color_g",
+    "mix_color_b",
+    "mix_absorption_r",
+    "mix_absorption_g",
+    "mix_absorption_b",
+    "mix_roughness",
+    "mix_ior",
+    "mix_transmission",
+    "mix_metallic",
+    "foam_density",
+    "foam_edge",
+    "foam_age",
+    "foam",
+    "edge_foam",
+];
+
+fn liquid_scalar_name(name: &str) -> Option<&'static str> {
+    LIQUID_SCALARS.iter().copied().find(|known| *known == name)
+}
+
+fn scalar_file(frame: u32) -> String {
+    format!("frame_{frame:04}.scalars")
+}
+
+fn validate_scalar_columns(
+    vertex_count: usize,
+    scalars: &[(&'static str, Vec<f32>)],
+) -> FluidResult<()> {
+    if scalars.len() > MAX_SCALAR_COLUMNS {
+        return Err(invalid("too many liquid scalar columns"));
+    }
+    let mut seen = BTreeMap::new();
+    for (name, values) in scalars {
+        if liquid_scalar_name(name).is_none() {
+            return Err(invalid(format!("unknown liquid scalar '{name}'")));
+        }
+        if seen.insert(*name, ()).is_some() {
+            return Err(invalid(format!("duplicate liquid scalar '{name}'")));
+        }
+        if values.len() != vertex_count {
+            return Err(invalid(format!(
+                "liquid scalar '{name}' has {} values for {vertex_count} vertices",
+                values.len()
+            )));
+        }
+        if !export::all_finite(values) {
+            return Err(invalid(format!(
+                "liquid scalar '{name}' contains a non-finite value"
+            )));
+        }
+    }
+    for (group, channels) in [
+        ("mix_color", ["mix_color_r", "mix_color_g", "mix_color_b"]),
+        (
+            "mix_absorption",
+            ["mix_absorption_r", "mix_absorption_g", "mix_absorption_b"],
+        ),
+    ] {
+        let mut present = 0;
+        for channel in channels {
+            if scalars.iter().any(|(name, _)| *name == channel) {
+                present += 1;
+            }
+        }
+        if present != 0 && present != 3 {
+            return Err(invalid(format!(
+                "liquid scalar '{group}' needs r, g and b channels"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn encode_scalars(
+    frame: u32,
+    vertex_count: usize,
+    scalars: &[(&'static str, Vec<f32>)],
+) -> FluidResult<Vec<u8>> {
+    validate_scalar_columns(vertex_count, scalars)?;
+    let vertices = u32::try_from(vertex_count)
+        .map_err(|_| invalid("too many liquid vertices for scalar cache"))?;
+    let columns =
+        u32::try_from(scalars.len()).map_err(|_| invalid("too many liquid scalar columns"))?;
+    let mut out = Vec::with_capacity(20 + scalars.len() * (vertex_count * 4 + 24));
+    out.extend_from_slice(&SCALAR_MAGIC);
+    out.extend_from_slice(&SCALAR_VERSION.to_le_bytes());
+    out.extend_from_slice(&frame.to_le_bytes());
+    out.extend_from_slice(&vertices.to_le_bytes());
+    out.extend_from_slice(&columns.to_le_bytes());
+    for (name, values) in scalars {
+        let len =
+            u32::try_from(name.len()).map_err(|_| invalid("liquid scalar name is too long"))?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        #[cfg(target_endian = "little")]
+        out.extend_from_slice(bytemuck::cast_slice(values));
+        #[cfg(target_endian = "big")]
+        for &value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
+fn read_u32(bytes: &[u8], offset: &mut usize) -> FluidResult<u32> {
+    let end = (*offset)
+        .checked_add(4)
+        .ok_or_else(|| invalid("liquid scalar offset overflow"))?;
+    let slice = bytes
+        .get(*offset..end)
+        .ok_or_else(|| invalid("truncated liquid scalar cache"))?;
+    *offset = end;
+    Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+}
+
+fn decode_scalars(
+    bytes: &[u8],
+    frame: u32,
+    vertex_count: usize,
+) -> FluidResult<Vec<(&'static str, Vec<f32>)>> {
+    if bytes.len() < 20 || &bytes[..4] != SCALAR_MAGIC.as_slice() {
+        return Err(invalid("not a liquid scalar cache"));
+    }
+    let mut offset = 4;
+    let version = read_u32(bytes, &mut offset)?;
+    let stored_frame = read_u32(bytes, &mut offset)?;
+    let vertices = read_u32(bytes, &mut offset)? as usize;
+    let columns = read_u32(bytes, &mut offset)? as usize;
+    if version != SCALAR_VERSION {
+        return Err(invalid(format!(
+            "unsupported liquid scalar cache version {version}"
+        )));
+    }
+    if stored_frame != frame {
+        return Err(invalid(format!(
+            "wrong liquid scalar frame {stored_frame}, expected {frame}"
+        )));
+    }
+    if vertices != vertex_count {
+        return Err(invalid(format!(
+            "liquid scalar cache has {vertices} vertices, mesh has {vertex_count}"
+        )));
+    }
+    if columns > MAX_SCALAR_COLUMNS {
+        return Err(invalid("too many liquid scalar columns"));
+    }
+    let mut scalars = Vec::with_capacity(columns);
+    let mut seen = BTreeMap::new();
+    for _ in 0..columns {
+        let name_len = read_u32(bytes, &mut offset)? as usize;
+        let name_end = offset
+            .checked_add(name_len)
+            .ok_or_else(|| invalid("liquid scalar name length overflow"))?;
+        let raw_name = bytes
+            .get(offset..name_end)
+            .ok_or_else(|| invalid("truncated liquid scalar name"))?;
+        offset = name_end;
+        let raw_name = std::str::from_utf8(raw_name)
+            .map_err(|_| invalid("liquid scalar name is not UTF-8"))?;
+        let name = liquid_scalar_name(raw_name)
+            .ok_or_else(|| invalid(format!("unknown liquid scalar '{raw_name}'")))?;
+        if seen.insert(name, ()).is_some() {
+            return Err(invalid(format!("duplicate liquid scalar '{name}'")));
+        }
+        let value_bytes = vertex_count
+            .checked_mul(4)
+            .ok_or_else(|| invalid("liquid scalar value size overflow"))?;
+        let value_end = offset
+            .checked_add(value_bytes)
+            .ok_or_else(|| invalid("liquid scalar value offset overflow"))?;
+        let raw_values = bytes
+            .get(offset..value_end)
+            .ok_or_else(|| invalid("truncated liquid scalar values"))?;
+        offset = value_end;
+        let mut values = Vec::with_capacity(vertex_count);
+        for chunk in raw_values.as_chunks::<4>().0 {
+            let value = f32::from_le_bytes(*chunk);
+            if !value.is_finite() {
+                return Err(invalid(format!(
+                    "liquid scalar '{name}' contains a non-finite value"
+                )));
+            }
+            values.push(value);
+        }
+        scalars.push((name, values));
+    }
+    if offset != bytes.len() {
+        return Err(invalid("trailing bytes in liquid scalar cache"));
+    }
+    validate_scalar_columns(vertex_count, &scalars)?;
+    Ok(scalars)
+}
+
+pub type PointFields = Vec<(&'static str, Vec<f32>)>;
 
 /// A playable surface, with the layer's scalar POINT attributes in vertex order.
 #[derive(Debug, Default)]
 pub struct Surface {
     pub mesh: FluidMesh,
-    pub scalars: Vec<(&'static str, Vec<f32>)>,
+    pub scalars: PointFields,
 }
 
 impl Surface {
@@ -157,6 +360,12 @@ impl Default for Output {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+struct ScalarCache {
+    bytes: usize,
+    blake3: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Sample {
     pub frame: u32,
     pub vertices: usize,
@@ -165,6 +374,8 @@ pub struct Sample {
     blake3: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     sidecar: Option<(usize, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scalars: Option<ScalarCache>,
 }
 
 /// Scene binding at bake time. Importers choose their own target rather than
@@ -202,6 +413,12 @@ pub struct Sequence {
     pub auto_material: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     receivers: Vec<Chart>,
+    /// Surface component mixing is active for this solve.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mixed: bool,
+    /// Frozen foam generator settings when foam is enabled under whitewater.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foam: Option<crate::FoamConfig>,
     pub layers: BTreeMap<Layer, Vec<Sample>>,
 }
 
@@ -255,6 +472,9 @@ impl Sequence {
             .ok_or_else(|| FluidError::InvalidState("missing fluid domain".into()))?;
         let film = session.film_config();
         let water = session.water_config();
+        let mixed = crate::phase::Palette::new(domain, session.liquid_emitters())?.mixed();
+        let foam = (domain.liquid.foam.enabled && domain.liquid.whitewater.enabled)
+            .then_some(domain.liquid.foam);
         let receivers = if session.sheet_only() {
             &[][..]
         } else {
@@ -320,6 +540,8 @@ impl Sequence {
                 start,
                 end,
                 &output,
+                mixed,
+                foam,
             ),
         )
         .map_err(|e| invalid(e.to_string()))?;
@@ -342,6 +564,8 @@ impl Sequence {
             optics,
             auto_material: Some(true),
             receivers: receivers.to_vec(),
+            mixed,
+            foam,
             layers,
         };
         seq.steps()?;
@@ -356,6 +580,21 @@ impl Sequence {
 
     pub fn attributes(&self, layer: Layer) -> Vec<&'static str> {
         let mut attrs = layer.attributes().to_vec();
+        if layer == Layer::Liquid {
+            if self.mixed {
+                attrs.extend([
+                    "mix_color",
+                    "mix_absorption",
+                    "mix_roughness",
+                    "mix_ior",
+                    "mix_transmission",
+                    "mix_metallic",
+                ]);
+            }
+            if self.foam.is_some() {
+                attrs.extend(["foam_density", "foam_edge", "foam_age", "foam", "edge_foam"]);
+            }
+        }
         if !matches!(layer, Layer::Vdb | Layer::Spray) {
             attrs.extend(["flow_a", "flow_b", "flow_mix", "ripple"]);
             if !attrs.contains(&"foam") {
@@ -425,6 +664,11 @@ impl Sequence {
                         "MC_OUTPUT_TRUNCATED F{frame}: increase meshing.max_vertices and meshing.max_triangles before publishing"
                     )));
                 }
+                let scalars = if self.output.no_mesh {
+                    vec![]
+                } else {
+                    session.surface_attributes(&mesh)?
+                };
                 let cache = BfluidFrame {
                     frame,
                     mesh,
@@ -442,7 +686,7 @@ impl Sequence {
                 (
                     Some(Surface {
                         mesh: cache.mesh,
-                        scalars: vec![],
+                        scalars,
                     }),
                     bytes,
                 )
@@ -502,7 +746,23 @@ impl Sequence {
         bytes: &[u8],
     ) -> FluidResult<()> {
         let name = layer.file(frame);
+        let scalar_cache = if layer == Layer::Liquid && self.version >= VERSION {
+            let surface = surface.ok_or_else(|| invalid("missing liquid surface"))?;
+            let encoded = encode_scalars(frame, surface.mesh.vertex_count(), &surface.scalars)?;
+            Some((scalar_file(frame), encoded))
+        } else {
+            None
+        };
         publish(dir, &name, bytes)?;
+        let scalars = if let Some((scalar_name, encoded)) = scalar_cache {
+            publish(dir, &scalar_name, &encoded)?;
+            Some(ScalarCache {
+                bytes: encoded.len(),
+                blake3: digest(&encoded),
+            })
+        } else {
+            None
+        };
         let sidecar = if let (Some(kind), Some(surface)) = (self.output.sidecar, surface) {
             let temp = NamedTempFile::new_in(dir)?;
             let len = match kind {
@@ -528,6 +788,7 @@ impl Sequence {
                 bytes: bytes.len(),
                 blake3: digest(bytes),
                 sidecar,
+                scalars,
             });
         Ok(())
     }
@@ -596,8 +857,11 @@ impl Sequence {
     }
 
     fn validate(&self) -> FluidResult<()> {
-        if !matches!(self.version, 1 | 3 | VERSION) || self.layers.is_empty() {
+        if !matches!(self.version, 1 | 3 | 4 | VERSION) || self.layers.is_empty() {
             return Err(invalid("unknown or empty fluid sequence"));
+        }
+        if let Some(cfg) = &self.foam {
+            cfg.validate()?;
         }
         self.steps()?;
         if let Some(look) = &self.optics {
@@ -628,6 +892,22 @@ impl Sequence {
                     "incomplete {} track: expected {count} samples",
                     layer.name()
                 )));
+            }
+            for sample in samples {
+                if let Some(cache) = &sample.scalars
+                    && (cache.bytes < 20 || cache.blake3.len() != 64)
+                {
+                    return Err(invalid(format!(
+                        "invalid liquid scalar cache metadata for frame {}",
+                        sample.frame
+                    )));
+                }
+            }
+            if self.version >= VERSION
+                && *layer == Layer::Liquid
+                && samples.iter().any(|sample| sample.scalars.is_none())
+            {
+                return Err(invalid("missing liquid scalar track"));
             }
         }
         Ok(())
@@ -662,6 +942,30 @@ impl Sequence {
         Ok(bytes)
     }
 
+    fn checked_scalar_bytes(
+        &self,
+        dir: &Path,
+        layer: Layer,
+        sample: &Sample,
+    ) -> FluidResult<Option<Vec<u8>>> {
+        let required = self.version >= VERSION && layer == Layer::Liquid;
+        let Some(cache) = &sample.scalars else {
+            if required {
+                return Err(invalid(format!(
+                    "missing liquid scalar cache for frame {}",
+                    sample.frame
+                )));
+            }
+            return Ok(None);
+        };
+        let name = scalar_file(sample.frame);
+        let bytes = read(dir, &name, cache.bytes)?;
+        if bytes.len() != cache.bytes || digest(&bytes) != cache.blake3 {
+            return Err(invalid(format!("liquid scalar {name} checksum mismatch")));
+        }
+        Ok(Some(bytes))
+    }
+
     /// Before skipping a bake or binding a whole sequence, check every file.
     /// A coupled solve may keep volumes in a different directory from meshes.
     pub fn verify(&self, dir: &Path, vdb_dir: Option<&Path>) -> FluidResult<()> {
@@ -673,6 +977,11 @@ impl Sequence {
             };
             for sample in samples {
                 Self::checked_bytes(root, layer, sample)?;
+                if layer == Layer::Liquid
+                    && let Some(bytes) = self.checked_scalar_bytes(root, layer, sample)?
+                {
+                    decode_scalars(&bytes, sample.frame, sample.vertices)?;
+                }
                 if let (Some((size, hash)), Some(kind)) = (&sample.sidecar, self.output.sidecar) {
                     let name = layer.file(sample.frame);
                     let path = Path::new(&name).with_extension(kind.extension());
@@ -720,9 +1029,13 @@ impl Sequence {
             if layer == Layer::Spray {
                 Surface::droplets(&cache.whitewater)?
             } else {
+                let scalars = match self.checked_scalar_bytes(dir, Layer::Liquid, sample)? {
+                    Some(bytes) => decode_scalars(&bytes, sample.frame, cache.mesh.vertex_count())?,
+                    None => vec![],
+                };
                 Surface {
                     mesh: cache.mesh,
-                    scalars: vec![],
+                    scalars,
                 }
             }
         } else {
@@ -731,7 +1044,7 @@ impl Sequence {
         };
         // A legacy grid is still fully authenticated and checked above.
         // Counts on those samples describe whole quads, not the new isoline.
-        let old_grid = self.version < VERSION && matches!(layer, Layer::ThinFilm | Layer::Wetting);
+        let old_grid = self.version < 4 && matches!(layer, Layer::ThinFilm | Layer::Wetting);
         if !embedded
             && !old_grid
             && (surface.mesh.vertex_count(), surface.mesh.triangle_count())
@@ -751,9 +1064,13 @@ impl Sequence {
             .values()
             .flatten()
             .fold((0, 0), |(files, bytes), sample| {
-                let extra = sample.sidecar.as_ref().map_or(0, |s| s.0);
+                let extra = sample.sidecar.as_ref().map_or(0, |s| s.0)
+                    + sample.scalars.as_ref().map_or(0, |s| s.bytes);
                 (
-                    files + 1 + usize::from(sample.sidecar.is_some()),
+                    files
+                        + 1
+                        + usize::from(sample.sidecar.is_some())
+                        + usize::from(sample.scalars.is_some()),
                     bytes + sample.bytes + extra,
                 )
             })

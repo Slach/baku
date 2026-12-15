@@ -199,6 +199,7 @@ fn fault_is_matched(err: &FluidError, fault: ConfigFault) -> bool {
 
 fn valid_liquid_emitter() -> LiquidEmitter {
     LiquidEmitter {
+        phase: None,
         id: "probe-drop".into(),
         shape: LiquidEmitterShape::Sphere {
             center: [0.0, 0.0, 0.0],
@@ -744,6 +745,7 @@ impl EmitterCase {
 
     fn emitter(&self) -> LiquidEmitter {
         LiquidEmitter {
+            phase: None,
             id: format!("emitter-{}", self.shape_index),
             shape: self.shape(),
             initial_velocity: self.velocity,
@@ -895,6 +897,7 @@ fn p_fluid_emitter_conservation_and_determinism() {
 
         // A shape that overfills the domain hits the budget exactly.
         let giant = LiquidEmitter {
+            phase: None,
             id: "giant".into(),
             shape: LiquidEmitterShape::Sphere {
                 center: [0.0, 0.0, 0.0],
@@ -2188,6 +2191,7 @@ fn p_fluid_v2_physics_and_ergonomics_regressions() {
         let mut s = FluidSession::new();
         s.init_domain(valid_domain(32, SolverMode::Liquid)).unwrap();
         s.add_emitter(LiquidEmitter {
+            phase: None,
             id: "inside_wall_core".into(),
             shape: LiquidEmitterShape::Sphere {
                 center: [0.35, 0.0, 0.5],
@@ -2232,6 +2236,7 @@ fn p_fluid_v2_physics_and_ergonomics_regressions() {
         s.init_domain(valid_domain(32, SolverMode::Liquid)).unwrap();
         for i in 0..8 {
             s.add_emitter(LiquidEmitter {
+                phase: None,
                 id: format!("overlap_{i}"),
                 shape: LiquidEmitterShape::Sphere {
                     center: [0.02 * i as f32, 0.0, 0.5],
@@ -2408,6 +2413,7 @@ fn moving_seal(band: bool) {
     let mut s = FluidSession::new();
     s.init_domain(cfg).unwrap();
     s.add_emitter(LiquidEmitter {
+        phase: None,
         id: "head".into(),
         shape: LiquidEmitterShape::Box {
             min: [-0.33, 0.065, 0.04],
@@ -2632,6 +2638,7 @@ fn p_fluid_auto_receivers_cover_both_returns_and_back_not_polished_faces() {
             })
             .unwrap();
             s.add_emitter(LiquidEmitter {
+                phase: None,
                 id: format!("splash-{id}"),
                 shape: LiquidEmitterShape::Sphere {
                     center: n.map(|x| x * 0.15),
@@ -2775,6 +2782,7 @@ fn settled_patch(jitter: f32, filtered: bool) -> f64 {
     let mut s = FluidSession::new();
     s.init_domain(d).unwrap();
     s.add_emitter(LiquidEmitter {
+        phase: None,
         id: "level".into(),
         shape: LiquidEmitterShape::Box {
             min: [-0.196, -0.196, 0.01],
@@ -2972,6 +2980,109 @@ fn p_fluid_v4_capillary_wake_and_grout() {
     .title("512² capillary wake leaves a keyed blade; recessed channels lead pinned flats")
     .seed(0xBAF1_0011)
     .runs(3)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .check();
+}
+
+/// Replaying a sealed take must not lose phase identity or change its color,
+/// even when marker splitting and grid handoff are active.
+#[tear_pbt::test]
+fn p_fluid_v5_palette_conservation_and_cache() {
+    use ba_fluid_gpu::{
+        LiquidRecipe, PhaseConfig,
+        sequence::{Layer, Output, Sequence},
+    };
+    if !gpu_available() {
+        return;
+    }
+    let _ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    property(
+        r#gen::tuple((f32_in(1.2..=5.), f32_in(0.1..=6.))),
+        |_, (contrast, rate)| {
+            let mut d = valid_domain(24, SolverMode::Liquid);
+            let recipe = LiquidRecipe::resolve(
+                None,
+                serde_json::json!({
+                    "preset":"water","mixing_rate":rate,"narrow_band":true,"max_particles":90000,
+                    "surface_particles_per_cell":4,"whitewater":{"max_particles":4096},
+                    "foam":{"edge_affinity":contrast}
+                }),
+            )
+            .unwrap();
+            prop_assert_eq!(recipe.physics.foam.edge_affinity, contrast);
+            prop_assert_eq!(
+                recipe.physics.foam.tint,
+                ba_fluid_gpu::FoamConfig::from_preset(LiquidPreset::Water).tint
+            );
+            recipe.apply(&mut d);
+            d.fps = 96.;
+            let phase = PhaseConfig {
+                rest_density: Some(1000. * contrast),
+                viscosity: Some(1.5),
+                color: Some([0.8, 0., 0.]),
+                ..Default::default()
+            };
+            prop_assert_eq!(phase.resolve(&d).unwrap().physics.mixing_rate, rate);
+            let mut s = FluidSession::new();
+            s.init_domain(d).unwrap();
+            for (i, x) in [-0.8, 0.].into_iter().enumerate() {
+                let mut e = valid_liquid_emitter();
+                e.id = format!("source{i}");
+                e.shape = LiquidEmitterShape::Box {
+                    min: [x, -0.6, -0.9],
+                    max: [x + 0.8, 0.6, 0.1],
+                };
+                e.initial_velocity = [if i == 0 { 0.6 } else { -0.6 }, 0., 0.];
+                e.phase = (i == 1).then(|| phase.clone());
+                e.continuous = false;
+                e.start_frame = 0;
+                e.particles_per_cell = 3;
+                s.add_emitter(e).unwrap();
+            }
+            let mut initial = None;
+            for _ in 0..8 {
+                let step = s.step_frame().unwrap().liquid.unwrap();
+                prop_assert_eq!(step.primary_speed_clamps, 0);
+                let particles = s.read_particles().unwrap();
+                let dye = particles
+                    .iter()
+                    .map(|p| f64::from(p.vel_vol[3] * p.phase_fractions()[1]))
+                    .sum::<f64>();
+                let reference = *initial.get_or_insert(dye);
+                prop_assert!(reference > 0. && (dye / reference - 1.).abs() < 0.002);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mut seq = Sequence::new(
+                &s,
+                8,
+                8,
+                Output {
+                    layers: Some(vec![Layer::Liquid]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let live = seq
+                .capture(&mut s, Layer::Liquid, 8, Some(dir.path()))
+                .unwrap()
+                .unwrap();
+            seq.seal(dir.path()).unwrap();
+            let saved = Sequence::open(dir.path()).unwrap();
+            let cached = saved.load(dir.path(), Layer::Liquid, 8).unwrap();
+            let green = &cached
+                .scalars
+                .iter()
+                .find(|c| c.0 == "mix_color_g")
+                .unwrap()
+                .1;
+            prop_assert!(green.iter().any(|&c| c < 0.1) && green.iter().any(|&c| c > 0.9));
+            prop_assert_eq!(live.scalars, cached.scalars);
+        },
+    )
+    .property_id("P-FLUID-GPU-13")
+    .title("V5: dye volume and optical coordinates survive band handoff and random access")
+    .seed(0xBAF1_0013)
+    .runs(5)
     .suppress_health_check(HealthCheck::TooSlow)
     .check();
 }

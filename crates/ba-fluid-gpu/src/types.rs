@@ -15,7 +15,7 @@ pub struct GpuParticle {
     pub vel_vol: [f32; 4],
     /// `xyz` = APIC matrix `C` row 0, `w` = wall-wetness / adhesion state [0..1].
     pub c0_wet: [f32; 4],
-    /// `xyz` = APIC matrix `C` row 1, `w` = particle age (seconds).
+    /// `xyz` = APIC matrix `C` row 1, `w` = particle age (seconds), or negative packed phase coordinates.
     pub c1_age: [f32; 4],
     /// `xyz` = APIC matrix `C` row 2, `w` = flags bitcast (`u32`: bit0=active, bit1=stuck, bit2=spawn, 3..18=emission phase).
     pub c2_flags: [f32; 4],
@@ -33,7 +33,7 @@ pub struct GpuWhitewater {
     pub meta: [f32; 4],
 }
 
-/// Uniform parameters for Liquid P2G, Grid Update, Pressure, G2P, and Whitewater (224 bytes).
+/// Uniform parameters for Liquid P2G, Grid Update, Pressure, G2P, and Whitewater (352 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct GpuSimParams {
@@ -65,6 +65,15 @@ pub struct GpuSimParams {
     pub witness_min: [f32; 4],
     /// xyz: witness maximum; w: maximum spray radius in metres.
     pub witness_max: [f32; 4],
+    pub foam_a: [f32; 4],
+    pub foam_b: [f32; 4],
+    /// One column per phase. A zero base density selects the V4 fast path.
+    pub densities: [f32; 4],
+    pub viscosities: [f32; 4],
+    pub exponents: [f32; 4],
+    pub yields: [f32; 4],
+    pub tensions: [f32; 4],
+    pub mixing: [f32; 4],
 }
 
 /// Uniform parameters for EmberGen-class Gas/Smoke/Fire compute passes (160 bytes).
@@ -246,7 +255,7 @@ pub const FIXED_POINT_VEL_SCALE: f32 = 4_096.0;
 // Compile-time WGSL 16-byte alignment & exact size assertions.
 const _: () = assert!(std::mem::size_of::<GpuParticle>() == 80);
 const _: () = assert!(std::mem::size_of::<GpuWhitewater>() == 48);
-const _: () = assert!(std::mem::size_of::<GpuSimParams>() == 224);
+const _: () = assert!(std::mem::size_of::<GpuSimParams>() == 352);
 const _: () = assert!(std::mem::size_of::<GpuGasParams>() == 160);
 const _: () = assert!(std::mem::size_of::<GpuGasEmitter>() == 64);
 const _: () = assert!(std::mem::size_of::<GpuColliderPrim>() == 128);

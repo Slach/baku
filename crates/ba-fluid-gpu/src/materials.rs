@@ -47,6 +47,9 @@ pub struct BeerLambertLiquidShader {
     pub name: String,
     /// Principled BSDF `Base Color` (linear RGB + alpha).
     pub base_color: [f32; 4],
+    /// Omit the default so legacy manifest checksums are unchanged.
+    #[serde(skip_serializing_if = "zero_metallic")]
+    pub metallic: f32,
     /// Index of refraction of the liquid at the sodium D line (1.333 water .. 1.49 honey).
     pub ior: f32,
     /// Principled BSDF `Roughness` of the free surface.
@@ -74,6 +77,10 @@ pub struct BeerLambertLiquidShader {
     pub micro_ripple_scale: f32,
     pub micro_ripple_strength: f32,
     pub foam_strength: f32,
+}
+
+fn zero_metallic(m: &f32) -> bool {
+    *m == 0.
 }
 
 impl Default for BeerLambertLiquidShader {
@@ -143,6 +150,7 @@ impl BeerLambertLiquidShader {
         check_finite_range("liquid.base_color[1]", self.base_color[1], 0.0, 1.0)?;
         check_finite_range("liquid.base_color[2]", self.base_color[2], 0.0, 1.0)?;
         check_finite_range("liquid.base_color[3]", self.base_color[3], 0.0, 1.0)?;
+        check_finite_range("liquid.metallic", self.metallic, 0., 1.)?;
         check_finite_range("liquid.ior", self.ior, 1.0, 2.5)?;
         check_finite_range("liquid.roughness", self.roughness, 0.0, 1.0)?;
         check_finite_range(
@@ -360,6 +368,7 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
         LiquidPreset::Water => BeerLambertLiquidShader {
             name: "water".to_string(),
             base_color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 0.,
             ior: 1.333,
             roughness: 0.02,
             transmission_weight: 1.0,
@@ -399,6 +408,7 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
                 }
                 .into(),
                 base_color: [1.0; 4],
+                metallic: 0.,
                 ior: 1.37,
                 roughness: if thick { 0.028 } else { 0.023 },
                 transmission_weight: 1.0,
@@ -423,6 +433,7 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
         LiquidPreset::Ooze => BeerLambertLiquidShader {
             name: "ooze".to_string(),
             base_color: [0.10, 0.20, 0.045, 1.0],
+            metallic: 0.,
             ior: 1.420,
             roughness: 0.32,
             transmission_weight: 0.95,
@@ -443,6 +454,7 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
         LiquidPreset::Honey => BeerLambertLiquidShader {
             name: "honey".to_string(),
             base_color: [0.86, 0.42, 0.06, 1.0],
+            metallic: 0.,
             ior: 1.490,
             roughness: 0.06,
             transmission_weight: 1.0,
@@ -483,7 +495,7 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
             volume_absorption_density: 8.6,
             volume_scatter_density: 0.01,
             micro_ripple_strength: 0.042,
-            foam_strength: 0.015,
+            foam_strength: 0.,
             ..liquid_material_preset(LiquidPreset::Water)
         },
         LiquidPreset::Milk => BeerLambertLiquidShader {
@@ -500,6 +512,17 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
             subsurface: 0.25,
             micro_ripple_strength: 0.055,
             foam_strength: 0.32,
+            ..liquid_material_preset(LiquidPreset::Water)
+        },
+        LiquidPreset::Mercury => BeerLambertLiquidShader {
+            name: "mercury".into(),
+            base_color: [0.78, 0.79, 0.81, 1.],
+            metallic: 1.,
+            roughness: 0.036,
+            transmission_weight: 0.,
+            volume_absorption_density: 0.,
+            volume_scatter_density: 0.,
+            foam_strength: 0.,
             ..liquid_material_preset(LiquidPreset::Water)
         },
         LiquidPreset::Custom => BeerLambertLiquidShader {
@@ -585,6 +608,7 @@ pub fn list_material_presets() -> Vec<MaterialPreset> {
         LiquidPreset::Slime,
         LiquidPreset::Oil,
         LiquidPreset::Milk,
+        LiquidPreset::Mercury,
     ];
     let gases = [
         GasPreset::Fire,
@@ -683,6 +707,7 @@ fn resolve_preset_key(key: &str) -> Option<MaterialPreset> {
         "thick_blood" | "coagulated_blood" | "viscous_blood" => liquid(LiquidPreset::ThickBlood),
         "slime" => liquid(LiquidPreset::Slime),
         "milk" => liquid(LiquidPreset::Milk),
+        "mercury" => liquid(LiquidPreset::Mercury),
         "oil" => liquid(LiquidPreset::Oil),
         "custom" => liquid(LiquidPreset::Custom),
         "ooze" | "goo" | "mud" => liquid(LiquidPreset::Ooze),
@@ -1034,8 +1059,8 @@ mod tests {
     #[test]
     fn preset_catalog_is_unique_and_complete() {
         let presets = list_material_presets();
-        assert_eq!(presets.len(), 12);
-        assert_eq!(presets.iter().filter(|p| p.is_liquid()).count(), 8);
+        assert_eq!(presets.len(), 13);
+        assert_eq!(presets.iter().filter(|p| p.is_liquid()).count(), 9);
         assert_eq!(presets.iter().filter(|p| p.is_volume()).count(), 4);
 
         let mut names: Vec<&str> = presets.iter().map(|p| p.name()).collect();
