@@ -93,7 +93,7 @@ fn volume(tree: R, kind: &str, color: [f32; 3], density: f32, y: f32) -> Result<
 /// texture by velocity * time forever. The two noise octaves are in metres,
 /// independent of the domain and of each frame's changing bounding box.
 ///
-/// Surface optics and three radii of advected spherical films.
+/// Surface optics and the integrated, unresolved fraction of the film.
 fn surface_detail(
     tree: R,
     bsdf: R,
@@ -118,7 +118,6 @@ fn surface_detail(
     };
     let connect =
         |from: R, slot, to: R, index| link(tree, from, slot, to.ptr("inputs")?.at(index)?);
-    let mut ripple_normal = None;
     if look.micro_ripple_strength > 0. {
         let octave = |coord: &str, y: f32| -> Result<R, String> {
             let flow = attribute(coord, y)?;
@@ -156,7 +155,6 @@ fn surface_detail(
             "default_value",
             Arg::Num((0.23 * look.micro_ripple_scale / scale).into()),
         )?;
-        ripple_normal = Some(bump);
         link(tree, bump, 0, input(bsdf, "Normal")?)?;
         link(tree, bump, 0, input(bsdf, "Coat Normal")?)?;
     }
@@ -225,161 +223,26 @@ fn surface_detail(
     }
 
     if let Some(foam) = variant.foam.as_ref() {
-        // Three sections through 3-D spheres, not cell boundaries. A
-        // low-frequency warp breaks up the rafts. Limit the backtrace in
-        // high shear so round menisci stay round at an overturning crest.
-        let map = |source: R, lo: f32, hi: f32, x: f32, y: f32| -> Result<R, String> {
-            let n = node(tree, "ShaderNodeMapRange", x, y)?;
-            n.set_bool("clamp", true)?;
-            n.set_str("interpolation_type", "SMOOTHERSTEP")?;
-            connect(source, 0, n, 0)?;
-            constant(n, 1, lo)?;
-            constant(n, 2, hi)?;
-            Ok(n)
-        };
-        let product = |a: R, b: R, x: f32, y: f32| -> Result<R, String> {
-            let n = math("MULTIPLY", x, y)?;
-            connect(a, 0, n, 0)?;
-            connect(b, 0, n, 1)?;
-            Ok(n)
-        };
-        let affine = |a: R, slot, scale: f32, bias: f32, x: f32, y: f32| -> Result<R, String> {
-            let n = math("MULTIPLY_ADD", x, y)?;
-            connect(a, slot, n, 0)?;
-            constant(n, 1, scale)?;
-            constant(n, 2, bias)?;
-            Ok(n)
-        };
-        let geometry = node(tree, "ShaderNodeNewGeometry", -3950., -780.)?;
-        let phase = attribute("flow_mix", -1170.)?;
-        let radius = (foam.bubble_radius_mm * 0.001 / scale).max(1e-6);
-        let raft = |coord: &str, y: f32| -> Result<(R, R, R), String> {
-            let advect = node(tree, "ShaderNodeMixRGB", -3550., y)?;
-            constant(advect, 0, 0.085)?;
-            connect(geometry, 0, advect, 1)?;
-            connect(attribute(coord, y)?, 1, advect, 2)?;
-            let warp = node(tree, "ShaderNodeTexNoise", -3350., y)?;
-            link(tree, advect, 0, input(warp, "Vector")?)?;
-            input(warp, "Scale")?.write("default_value", Arg::Num((0.16 / radius).into()))?;
-            input(warp, "Detail")?.write("default_value", Arg::Num(2.0))?;
-            let shift = node(tree, "ShaderNodeVectorMath", -3100., y)?;
-            shift.set_str("operation", "SCALE")?;
-            connect(warp, 1, shift, 0)?;
-            input(shift, "Scale")?.write("default_value", Arg::Num((radius * 1.35).into()))?;
-            let uv = node(tree, "ShaderNodeVectorMath", -2880., y)?;
-            uv.set_str("operation", "ADD")?;
-            connect(advect, 0, uv, 0)?;
-            connect(shift, 0, uv, 1)?;
-            let mut rings = None;
-            let mut pores = None;
-            for (i, ratio) in [1.45, 0.55, 0.16].into_iter().enumerate() {
-                let row = y - i as f32 * 310.;
-                let cell = node(tree, "ShaderNodeTexVoronoi", -2640., row)?;
-                cell.set_str("feature", "F1")?;
-                cell.set_str("distance", "EUCLIDEAN")?;
-                input(cell, "Scale")?
-                    .write("default_value", Arg::Num((0.31 / (ratio * radius)).into()))?;
-                link(tree, uv, 0, input(cell, "Vector")?)?;
-                // A soft annulus around each local maximum. The hollow
-                // interior transmits light until multiple films overlap.
-                let d = affine(cell, 0, 1., -0.31, -2420., row)?;
-                // Keep a hollow wet lens inside the large rings even in
-                // deep foam. Small pores only modulate the creamy core.
-                let pit = map(cell, 0.305, 0.075, -2120., row - 160.)?;
-                let shade = affine(pit, 0, [0.58, 0.38, 0.24][i], 0., -1880., row - 160.)?;
-                pores = Some(if let Some(prev) = pores {
-                    let union = math("MAXIMUM", -1640., row - 160.)?;
-                    connect(prev, 0, union, 0)?;
-                    connect(shade, 0, union, 1)?;
-                    union
-                } else {
-                    shade
-                });
-                let absolute = math("ABSOLUTE", -2250., row)?;
-                connect(d, 0, absolute, 0)?;
-                let section = map(absolute, 0.065 + 0.023 * i as f32, 0.002, -2050., row)?;
-                let pore = affine(section, 0, [1., 0.81, 0.56][i], 0., -1850., row)?;
-                rings = Some(if let Some(old) = rings {
-                    let union = math("MAXIMUM", -1680., row)?;
-                    connect(old, 0, union, 0)?;
-                    connect(pore, 0, union, 1)?;
-                    union
-                } else {
-                    pore
-                });
-            }
-            Ok((rings.unwrap(), warp, pores.unwrap()))
-        };
-        let (a, na, pa) = raft("flow_a", -1500.)?;
-        let (b, nb, pb) = raft("flow_b", -2700.)?;
-        let cross = |a: R, b: R, y: f32| -> Result<R, String> {
-            let n = node(tree, "ShaderNodeMixRGB", -1390., y)?;
-            connect(phase, 2, n, 0)?;
-            connect(a, 0, n, 1)?;
-            connect(b, 0, n, 2)?;
-            Ok(n)
-        };
-        let rings = cross(a, b, -1600.)?;
-        let grain = cross(na, nb, -2070.)?;
-        let pores = cross(pa, pb, -2470.)?;
-        let edge = affine(attribute("foam_edge", 760.)?, 2, 0.24, 0.86, -1650., 840.)?;
-        let age = affine(
-            attribute("foam_age", 620.)?,
-            2,
-            -0.52 * foam.dissolve_rate_s,
-            0.,
-            -1650.,
-            620.,
-        )?;
-        let drainage = math("EXPONENT", -1410., 620.)?;
-        connect(age, 0, drainage, 0)?;
-        let density = affine(
-            attribute("foam_density", 920.)?,
-            2,
-            look.foam_strength.sqrt() * 1.12,
-            0.,
-            -1650.,
-            1060.,
-        )?;
-        let aerated = product(density, edge, -1400., 900.)?;
-        let aged = product(aerated, drainage, -1170., 800.)?;
-        let breakup = affine(grain, 0, 2.0, 0.025, -1140., 510.)?;
-        let thickness = product(aged, breakup, -960., 800.)?;
-        let depth = map(thickness, 0.29, 1.18, -760., 980.)?;
-        let core = product(
-            depth,
-            affine(pores, 0, -1., 1., -1120., -2450.)?,
-            -660.,
-            920.,
-        )?;
-        let raft_mask = map(thickness, 0.02, 0.48, -760., 620.)?;
-        let film = product(raft_mask, rings, -540., 620.)?;
-        let opacity = affine(core, 0, -0.49, 0.89, -540., 980.)?;
-        let froth = math("MULTIPLY_ADD", -340., 750.)?;
-        froth.set_bool("use_clamp", true)?;
-        connect(opacity, 0, froth, 0)?;
-        connect(film, 0, froth, 1)?;
-        connect(affine(core, 0, 0.78, 0., -540., 1230.)?, 0, froth, 2)?;
-        let bump = node(tree, "ShaderNodeBump", -320., -1460.)?;
-        input(bump, "Distance")?.write("default_value", Arg::Num((0.24 * radius).into()))?;
-        input(bump, "Strength")?.write("default_value", Arg::Num(0.59))?;
-        if let Some(normal) = ripple_normal {
-            link(tree, normal, 0, input(bump, "Normal")?)?;
-        }
-        link(tree, film, 0, input(bump, "Height")?)?;
-        link(tree, bump, 0, input(bsdf, "Normal")?)?;
-        link(tree, bump, 0, input(bsdf, "Coat Normal")?)?;
-        let scatter = affine(
-            core,
-            0,
-            0.11 - look.subsurface,
-            look.subsurface,
-            -360.,
-            1060.,
-        )?;
-        link(tree, scatter, 0, input(bsdf, "Subsurface Weight")?)?;
-        input(bsdf, "Subsurface Scale")?
-            .write("default_value", Arg::Num((radius * 0.21).into()))?;
+        // Resolve only the low-frequency, optically thick part here. The
+        // menisci are geometry in the spray layer, not texture features.
+        let coverage = math("MULTIPLY", -1530., 920.)?;
+        connect(attribute("foam_density", 920.)?, 2, coverage, 0)?;
+        constant(coverage, 1, look.foam_strength.sqrt())?;
+        let decay = math("MULTIPLY", -1530., 660.)?;
+        connect(attribute("foam_age", 660.)?, 2, decay, 0)?;
+        constant(decay, 1, -0.65 * foam.dissolve_rate_s)?;
+        let drainage = math("EXPONENT", -1340., 660.)?;
+        connect(decay, 0, drainage, 0)?;
+        let depth = math("MULTIPLY", -1120., 920.)?;
+        connect(coverage, 0, depth, 0)?;
+        connect(drainage, 0, depth, 1)?;
+        let froth = node(tree, "ShaderNodeMapRange", -880., 920.)?;
+        froth.set_str("interpolation_type", "SMOOTHERSTEP")?;
+        froth.set_bool("clamp", true)?;
+        connect(depth, 0, froth, 0)?;
+        constant(froth, 1, 0.16)?;
+        constant(froth, 2, 0.94)?;
+        constant(froth, 4, 0.17)?;
         let foam_mix = node(tree, "ShaderNodeMixRGB", -520., 520.)?;
         foam_mix.set_str("blend_type", "MIX")?;
         connect(froth, 0, foam_mix, 0)?;
@@ -456,7 +319,13 @@ fn dielectric(look: &BeerLambertLiquidShader, variant: &Variant) -> Result<R, St
         )
         .to_hex()
     };
-    let revision = if variant.is_legacy() { "v4" } else { "v6" };
+    let revision = if variant.is_legacy() {
+        "v4"
+    } else if variant.foam.is_some() {
+        "v7"
+    } else {
+        "v6"
+    };
     let name = format!(
         "BA Fluid {revision} · {:.22} · {}",
         look.name,
@@ -557,7 +426,7 @@ fn droplet_material(look: &BeerLambertLiquidShader, variant: &Variant) -> Result
         &serde_json::to_vec(&(look, scale, variant.mixed, foam_key)).map_err(|e| e.to_string())?,
     )
     .to_hex();
-    let name = format!("BA V6 drops · {:.16} · {}", look.name, &digest[..16]);
+    let name = format!("BA V7 drops · {:.16} · {}", look.name, &digest[..16]);
     if let Some(mat) = materials.named(&name)?
         && tagged(mat, &name)
     {
@@ -627,8 +496,8 @@ fn droplet_material(look: &BeerLambertLiquidShader, variant: &Variant) -> Result
     input(clear, "Color2")?.write("default_value", Arg::Array(&[1.; 4]))?;
     link(tree, clear, 0, input(bsdf, "Base Color")?)?;
     for (key, lo, hi, y) in [
-        ("Transmission Weight", 0.985, 0.64, 440.),
-        ("Roughness", 0.036, 0.145, 180.),
+        ("Transmission Weight", 0.995, 0.76, 440.),
+        ("Roughness", 0.032, 0.085, 180.),
     ] {
         let v = math("MULTIPLY_ADD", -820., y)?;
         connect(foam_fac, 0, v, 0)?;
@@ -661,7 +530,118 @@ pub(super) fn resolved_look(seq: &Sequence) -> Result<BeerLambertLiquidShader, S
         .ok_or_else(|| "a gas shader cannot shade a liquid".to_string())
 }
 
+/// Cycles points have a front hit but no exit interface. Model a soap
+/// film with clear throughput at normal incidence and a wet reflective
+/// rim at grazing incidence. Only closed instances refract a ray twice.
+fn film_material(foam: ba_fluid_gpu::FoamConfig) -> Result<R, String> {
+    let materials = R::data()?.ptr("materials")?;
+    let digest = blake3::hash(&serde_json::to_vec(&foam.tint).map_err(|e| e.to_string())?).to_hex();
+    let name = format!("BA V7 film · {}", &digest[..16]);
+    if let Some(mat) = materials.named(&name)?
+        && tagged(mat, &name)
+    {
+        return Ok(mat);
+    }
+    let mat = materials.make("new", &[Arg::Str(&name)])?;
+    mat.set_bool("use_nodes", true)?;
+    let tree = mat.ptr("node_tree")?;
+    tree.ptr("nodes")?.exec("clear", &[])?;
+    let output = node(tree, "ShaderNodeOutputMaterial", 220., 0.)?;
+    let clear = node(tree, "ShaderNodeBsdfTransparent", -380., 240.)?;
+    let film = node(tree, "ShaderNodeBsdfPrincipled", -380., -40.)?;
+    let [r, g, b] = foam.tint;
+    input(film, "Base Color")?.write("default_value", Arg::Array(&[r, g, b, 1.]))?;
+    for (key, value) in [
+        ("Roughness", 0.062),
+        ("Specular IOR Level", 1.),
+        ("IOR", 1.333),
+        ("Coat Weight", 0.92),
+        ("Coat Roughness", 0.04),
+        ("Thin Film IOR", 1.38),
+    ] {
+        input(film, key)?.write("default_value", Arg::Num(value))?;
+    }
+    let radius = node(tree, "ShaderNodePointInfo", -950., -180.)?;
+    let thickness = node(tree, "ShaderNodeMath", -700., -180.)?;
+    thickness.set_str("operation", "MULTIPLY")?;
+    link_raw(
+        tree,
+        socket_output(radius, "Radius")?,
+        thickness.ptr("inputs")?.at(0)?,
+    )?;
+    thickness
+        .ptr("inputs")?
+        .at(1)?
+        .write("default_value", Arg::Num(285_000.))?;
+    link(tree, thickness, 0, input(film, "Thin Film Thickness")?)?;
+    let fresnel = node(tree, "ShaderNodeFresnel", -960., 340.)?;
+    input(fresnel, "IOR")?.write("default_value", Arg::Num(1.333))?;
+    let weight = node(tree, "ShaderNodeMath", -710., 340.)?;
+    weight.set_str("operation", "MULTIPLY_ADD")?;
+    weight.set_bool("use_clamp", true)?;
+    link(tree, fresnel, 0, weight.ptr("inputs")?.at(0)?)?;
+    weight
+        .ptr("inputs")?
+        .at(1)?
+        .write("default_value", Arg::Num(1.85))?;
+    weight
+        .ptr("inputs")?
+        .at(2)?
+        .write("default_value", Arg::Num(0.018))?;
+    let mix = node(tree, "ShaderNodeMixShader", 0., 160.)?;
+    for (i, src) in [weight, clear, film].into_iter().enumerate() {
+        link(tree, src, 0, mix.ptr("inputs")?.at(i)?)?;
+    }
+    link(tree, mix, 0, input(output, "Surface")?)?;
+    mat.custom(GRAPH, Arg::Str(&name))?;
+    Ok(mat)
+}
+
+#[derive(Clone, Copy)]
+struct Raft {
+    film: R,
+    fog: R,
+    pitch: f32,
+}
+/// A second, independent material for the VDB component. A point sphere
+/// itself has no volume interior in Cycles. Scale extinction with voxel
+/// pitch so changing the physical scene scale does not change opacity.
+fn froth_volume(foam: ba_fluid_gpu::FoamConfig, pitch: f32) -> Result<R, String> {
+    let materials = R::data()?.ptr("materials")?;
+    let digest =
+        blake3::hash(&serde_json::to_vec(&(foam.tint, pitch)).map_err(|e| e.to_string())?).to_hex();
+    let name = format!("BA V7 mist · {}", &digest[..16]);
+    if let Some(mat) = materials.named(&name)?
+        && tagged(mat, &name)
+    {
+        return Ok(mat);
+    }
+    let mat = materials.make("new", &[Arg::Str(&name)])?;
+    mat.set_bool("use_nodes", true)?;
+    let tree = mat.ptr("node_tree")?;
+    tree.ptr("nodes")?.exec("clear", &[])?;
+    let output = node(tree, "ShaderNodeOutputMaterial", 100., 0.)?;
+    let scatter = volume(tree, "ShaderNodeVolumeScatter", foam.tint, 1., 0.)?;
+    let info = node(tree, "ShaderNodeVolumeInfo", -1000., 0.)?;
+    let gain = node(tree, "ShaderNodeMath", -780., 0.)?;
+    gain.set_str("operation", "MULTIPLY")?;
+    link_raw(
+        tree,
+        socket_output(info, "Density")?,
+        gain.ptr("inputs")?.at(0)?,
+    )?;
+    gain.ptr("inputs")?
+        .at(1)?
+        .write("default_value", Arg::Num((0.085 / pitch).into()))?;
+    link(tree, gain, 0, input(scatter, "Density")?)?;
+    input(scatter, "Anisotropy")?.write("default_value", Arg::Num(0.36))?;
+    link(tree, scatter, 0, input(output, "Volume")?)?;
+    mat.custom(GRAPH, Arg::Str(&name))?;
+    Ok(mat)
+}
+
 pub(super) struct Materials {
+    core: Option<Raft>,
     custom: BTreeMap<Layer, R>,
     default: Option<R>,
     liquid: Option<R>,
@@ -690,6 +670,7 @@ impl Materials {
         let mut default = None;
         let mut liquid = None;
         let mut droplets = None;
+        let mut core = None;
         if has_liquid || has_spray || has_other {
             let look = resolved_look(seq)?;
             if variant.is_legacy() {
@@ -705,6 +686,18 @@ impl Materials {
                 }
                 if has_spray {
                     droplets = Some(droplet_material(&look, &variant)?);
+                    if let Some(foam) = variant.foam {
+                        let dx = (seq.domain_max[0] - seq.domain_min[0]) / seq.resolution[0] as f32;
+                        if !dx.is_finite() || dx <= 0.0 {
+                            return Err("invalid foam grid pitch".into());
+                        }
+                        let pitch = (0.28 * dx).max(0.00075 * foam.bubble_radius_mm);
+                        core = Some(Raft {
+                            film: film_material(foam)?,
+                            fog: froth_volume(foam, pitch)?,
+                            pitch,
+                        });
+                    }
                 }
             }
         }
@@ -713,6 +706,7 @@ impl Materials {
             default,
             liquid,
             droplets,
+            core,
             instances: None,
         })
     }
@@ -748,7 +742,8 @@ impl Materials {
         let tree = match &self.instances {
             Some((name, group)) if name == &key => *group,
             _ => {
-                let group = droplet_instances(mat)?;
+                let core = if user.is_none() { self.core } else { None };
+                let group = droplet_instances(mat, core)?;
                 self.instances = Some((key, group));
                 group
             }
@@ -770,14 +765,14 @@ impl Materials {
 
 /// Loose mesh vertices are compact to store and preserve arbitrary named
 /// attributes. Instances are closed, smooth, refractive spheres to Cycles.
-fn droplet_instances(mat: Option<R>) -> Result<R, String> {
+fn droplet_instances(mat: Option<R>, core: Option<Raft>) -> Result<R, String> {
     let groups = R::data()?.ptr("node_groups")?;
-    let name = format!(
-        "{DROPLETS} · {}",
-        mat.map(|m| m.string("name"))
-            .transpose()?
-            .unwrap_or_default()
+    let key = (
+        mat.map(|m| m.string("name")).transpose()?,
+        core.map(|raft| raft.fog.string("name")).transpose()?,
     );
+    let digest = blake3::hash(&serde_json::to_vec(&key).map_err(|e| e.to_string())?).to_hex();
+    let name = format!("{DROPLETS} · {}", &digest[..16]);
     if let Some(tree) = groups.named(&name)?
         && tagged(tree, DROPLETS)
     {
@@ -821,10 +816,82 @@ fn droplet_instances(mat: Option<R>) -> Result<R, String> {
     } else {
         smooth
     };
-    link(tree, source, 0, input(points, "Points")?)?;
     link(tree, geometry, 0, input(points, "Instance")?)?;
     link(tree, radius, 0, input(points, "Scale")?)?;
-    link(tree, points, 0, out.ptr("inputs")?.at(0)?)?;
+    if let Some(Raft {
+        film: film_mat,
+        fog,
+        pitch,
+    }) = core
+    {
+        // Convert the binary cache's loose vertex columns to a real POINTCLOUD
+        // at evaluation time. Named POINT attributes (including velocity)
+        // follow the points. Keep closed instances for
+        // ballistic spray and refractive underwater air cavities.
+        let kind = node(tree, "GeometryNodeInputNamedAttribute", -1050., 720.)?;
+        kind.set_str("data_type", "FLOAT")?;
+        input(kind, "Name")?.set_str("default_value", "kind")?;
+        let split = node(tree, "GeometryNodeSeparateGeometry", -800., 720.)?;
+        split.set_str("domain", "POINT")?;
+        link(tree, source, 0, input(split, "Geometry")?)?;
+        let floating = node(tree, "ShaderNodeMath", -1020., 960.)?;
+        floating.set_str("operation", "COMPARE")?;
+        link(tree, kind, 0, floating.ptr("inputs")?.at(0)?)?;
+        floating
+            .ptr("inputs")?
+            .at(1)?
+            .write("default_value", Arg::Num(1.))?;
+        floating
+            .ptr("inputs")?
+            .at(2)?
+            .write("default_value", Arg::Num(0.5))?;
+        link(tree, floating, 0, input(split, "Selection")?)?;
+        link(tree, split, 1, input(points, "Points")?)?;
+        let size = node(tree, "GeometryNodeInputNamedAttribute", -800., 460.)?;
+        size.set_str("data_type", "FLOAT")?;
+        input(size, "Name")?.set_str("default_value", "radius")?;
+        let cloud = node(tree, "GeometryNodeMeshToPoints", -520., 720.)?;
+        cloud.set_str("mode", "VERTICES")?;
+        link(tree, split, 0, input(cloud, "Mesh")?)?;
+        link(tree, size, 0, input(cloud, "Radius")?)?;
+        let film = node(tree, "GeometryNodeSetMaterial", -260., 720.)?;
+        input(film, "Material")?.set_ptr("default_value", Some(film_mat))?;
+        link(tree, cloud, 0, input(film, "Geometry")?)?;
+
+        // Sparse OpenVDB density, generated only from floating films. The density grid remains local to the evaluated geometry set.
+        let fog_grid = node(tree, "GeometryNodePointsToVolume", -260., 1150.)?;
+        input(fog_grid, "Resolution Mode")?.set_str("default_value", "Size")?;
+        input(fog_grid, "Voxel Size")?.write("default_value", Arg::Num(pitch.into()))?;
+        input(fog_grid, "Density")?.write("default_value", Arg::Num(1.0))?;
+        let support = node(tree, "ShaderNodeMath", -520., 1080.)?;
+        support.set_str("operation", "MULTIPLY")?;
+        link(tree, size, 0, support.ptr("inputs")?.at(0)?)?;
+        support
+            .ptr("inputs")?
+            .at(1)?
+            .write("default_value", Arg::Num(1.85))?;
+        // Bound voxel work even when importing external point radii.
+        let limit = node(tree, "ShaderNodeMath", -460., 1300.)?;
+        limit.set_str("operation", "MINIMUM")?;
+        link(tree, support, 0, limit.ptr("inputs")?.at(0)?)?;
+        limit
+            .ptr("inputs")?
+            .at(1)?
+            .write("default_value", Arg::Num((3. * pitch).into()))?;
+        link(tree, limit, 0, input(fog_grid, "Radius")?)?;
+        link(tree, cloud, 0, input(fog_grid, "Points")?)?;
+        let veil = node(tree, "GeometryNodeSetMaterial", 0., 1150.)?;
+        input(veil, "Material")?.set_ptr("default_value", Some(fog))?;
+        link(tree, fog_grid, 0, input(veil, "Geometry")?)?;
+        let join = node(tree, "GeometryNodeJoinGeometry", 240., 620.)?;
+        for component in [veil, film, points] {
+            link(tree, component, 0, input(join, "Geometry")?)?;
+        }
+        link(tree, join, 0, out.ptr("inputs")?.at(0)?)?;
+    } else {
+        link(tree, source, 0, input(points, "Points")?)?;
+        link(tree, points, 0, out.ptr("inputs")?.at(0)?)?;
+    }
     tree.custom(GRAPH, Arg::Str(DROPLETS))?;
     Ok(tree)
 }

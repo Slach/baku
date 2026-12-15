@@ -412,6 +412,17 @@ fn disabled_secondary_has_no_track_fields_or_resident_pool() {
         let mut seq = Sequence::new(&s, 1, 1, Output::default()).unwrap();
         assert!(!seq.layers.contains_key(&Layer::Spray));
         assert!(seq.foam.is_none());
+        let unmeshed = Sequence::new(
+            &s,
+            1,
+            1,
+            Output {
+                no_mesh: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!unmeshed.embedded_spray());
         assert!(
             !seq.attributes(Layer::Liquid)
                 .iter()
@@ -434,4 +445,52 @@ fn disabled_secondary_has_no_track_fields_or_resident_pool() {
         sizes.push(s.liquid_live_bytes());
     }
     assert_eq!(sizes[0], sizes[1]);
+}
+
+#[test]
+fn capillary_drift_moves_live_films_without_resizing_the_pool() {
+    let run = |clumping| {
+        let mut d = domain(0.01);
+        d.liquid.whitewater.enabled = true;
+        d.liquid.whitewater.max_particles = 30_000;
+        d.liquid.whitewater.radius_max_m = 0.0018;
+        d.liquid.foam.bubble_radius_mm = 1.8;
+        d.liquid.foam.clumping = clumping;
+        d.liquid.foam.trapped_air_rate = 60.;
+        let mut session = FluidSession::new();
+        session.init_domain(d).unwrap();
+        session
+            .add_emitter(block("pool", [0.001; 3], [0.319, 0.239, 0.078], None))
+            .unwrap();
+        let mut jet = block("breaker", [0.05, 0.045, 0.16], [0.12, 0.145, 0.26], None);
+        jet.initial_velocity = [-1.5, -0.8, -3.4];
+        session.add_emitter(jet).unwrap();
+        for _ in 0..16 {
+            session.step_frame().unwrap();
+        }
+        let mut films = std::collections::HashMap::new();
+        for p in session.read_whitewater().unwrap() {
+            if p.vel_kind[3] != 1. {
+                continue;
+            }
+            assert!((0.000149..=0.001801).contains(&p.meta[0]));
+            assert!(p.pos_life.iter().all(|v| v.is_finite()));
+            films.insert((p.meta[3] as u32, p.meta[2].to_bits()), p);
+        }
+        (films, session.liquid_live_bytes())
+    };
+    let (free, bytes) = run(0.);
+    let (raft, clustered_bytes) = run(1.);
+    assert_eq!(bytes, clustered_bytes);
+    // Compare surviving identities rather than array offsets after compaction.
+    let displaced = raft
+        .iter()
+        .filter(|(id, p)| {
+            free.get(id)
+                .is_some_and(|q| (0..3).any(|a| (p.pos_life[a] - q.pos_life[a]).abs() > 1e-5))
+        })
+        .count();
+    assert!(displaced > 100, "only {displaced} films shifted by >10 µm");
+    assert!(raft.values().any(|p| p.meta[0] > 0.0015));
+    assert!(raft.values().any(|p| p.meta[0] < 0.0002));
 }

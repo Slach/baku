@@ -70,7 +70,7 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
   // One record stands for an unresolved raft. Drainage reduces coverage
   // before the film disappears. Age and wall fraction use the same weights.
   let r = w.metadata.x / params.origin.w;
-  let footprint = min(4.0, 285.0 * r * r);
+  let footprint = min(4.0, 24.0 * r * r);
   let strength = footprint*smoothstep(0.0,0.35,w.pos.w/max(w.metadata.y,1e-6));
   for (var k=0u;k<8u;k++) {
     let o = offset(k);
@@ -105,6 +105,6 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
   vertices[span()*i] = select(vec4<f32>(1.0,0.0,0.0,0.0),f/max(sum,1e-6),sum>0.0);
   }
   if(params.counts.x==0u){return;}
-  let density = 1.0-exp(-foam.x*(1.85/16384.0));
+  let density = 1.0-exp(-foam.x*(1.1/16384.0));
   vertices[span()*i+params.counts.w] = vec4<f32>(density,density*foam.y/max(foam.x,1e-6),foam.z/max(foam.x,1e-6),0.0);
 }

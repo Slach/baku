@@ -1007,7 +1007,7 @@ impl Sequence {
     /// `v1` stored spray at the end of each liquid frame; expose it to
     /// native playback without rewriting an old signed manifest.
     pub fn embedded_spray(&self) -> bool {
-        (self.version == 1 || self.output.no_mesh)
+        (self.version == 1 || (self.output.no_mesh && (self.version < 6 || self.foam.is_some())))
             && self.layers.contains_key(&Layer::Liquid)
             && !self.layers.contains_key(&Layer::Spray)
     }
