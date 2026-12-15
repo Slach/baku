@@ -568,6 +568,8 @@ fn mac_face_update(
     return obs_face_vel(hi_ci, axis);
   }
 
+  let cut = cut_face(vec3<i32>(lo_x,lo_y,lo_z),vec3<i32>(hi_x,hi_y,hi_z),axis,d);
+  if (cut.area==0.0) {return cut.wall;}
   let lo_air = (d.mode == 0u) && (cell_mass_mac(u32(lo_x), u32(lo_y), u32(lo_z), d) <= AIR_EPS);
   let hi_air = (d.mode == 0u) && (cell_mass_mac(u32(hi_x), u32(hi_y), u32(hi_z), d) <= AIR_EPS);
   if (lo_air && hi_air) {
@@ -590,7 +592,7 @@ fn mac_face_update(
     // Cut areas have already been rounded to 8 bits. Apply exactly
     // the assembled conductance divided by the geometric flux area.
     if (min(grid_obs_sdf[lo_ci].w,grid_obs_sdf[hi_ci].w) <= 1.25*params.domain_dx.x) {
-      let area = cut_face(vec3<i32>(lo_x,lo_y,lo_z),vec3<i32>(hi_x,hi_y,hi_z),axis,d).area;
+      let area = cut.area;
       if (area>0.0) { w=round(1023.0*area*w)/(1023.0*area); }
     }
     return u_old - (p_hi - p_lo) * scale_inv_dx * w;
@@ -751,22 +753,6 @@ fn subtract_pressure_gradient(@builtin(global_invocation_id) gid: vec3<u32>, @bu
 var<workgroup> any_liquid: atomic<u32>;
 var<workgroup> tile_pressure: array<f32, 1000>; // 8^3 interior + one-cell apron
 
-// Exact open area of a square cut by the local tangent plane. Projecting
-// the unit square on its normal gives the sum of two uniform variables;
-// integrate the resulting trapezoid analytically (linear limit for b=0).
-fn open_area(sd: f32, n: vec2<f32>) -> f32 {
-  let a = max(abs(n.x), abs(n.y));
-  let b = min(abs(n.x), abs(n.y));
-  let t = sd + 0.5 * (a + b);
-  if (t <= 0.0) { return 0.0; }
-  if (t >= a + b) { return 1.0; }
-  if (b < 1e-5) { return clamp(t / max(a, 1e-5), 0.0, 1.0); }
-  if (t < b) { return t * t / (2.0 * a * b); }
-  if (t < a) { return (t - 0.5 * b) / a; }
-  let h = a + b - t;
-  return 1.0 - h * h / (2.0 * a * b);
-}
-
 struct Face {
   area: f32,
   wall: f32,
@@ -781,15 +767,8 @@ fn cut_face(lo: vec3<i32>, hi: vec3<i32>, axis: u32, d: Dims) -> Face {
   let b = grid_obs_sdf[h];
   if (min(a.w, b.w) > 1.25 * params.domain_dx.x) { return Face(1.0, 0.0); }
   let lower = a.w <= b.w;
-  let sd = select(b, a, lower);
   let wall = grid_obs_vel[select(h, l, lower)][axis];
-  // Eliminate solid-centred pressure unknowns (homogeneous Neumann).
-  if (sd.w <= 0.0) { return Face(0.0, wall); }
-  let tangent = vec2<f32>(sd[(axis + 1u) % 3u], sd[(axis + 2u) % 3u]);
-  let centre = sd.w * params.domain_dx.y + select(-0.5, 0.5, lower) * sd[axis];
-  // The matrix uses this same rounded face weight on both sides.
-  let area = round(255.0 * open_area(centre, tangent)) / 255.0;
-  return Face(select(area, 0.0, area < 0.02), wall);
+  return Face(aperture(a,b,axis,params.domain_dx.y),wall);
 }
 
 fn pack_weights(w: vec3<f32>) -> u32 {
