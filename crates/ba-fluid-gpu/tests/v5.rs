@@ -262,3 +262,136 @@ fn calm_then_impact_records_and_replays_foam() {
     std::fs::write(dir.path().join("frame_0001.scalars"), [0; 20]).unwrap();
     assert!(replay.verify(dir.path(), None).is_err());
 }
+
+#[test]
+fn hydrostatic_two_layers() {
+    let mut d = domain(0.01);
+    d.resolution = [16, 16, 40];
+    d.domain_max = [0.16, 0.16, 0.4];
+    d.liquid.surface_tension = 0.;
+    let mut s = FluidSession::new();
+    s.init_domain(d).unwrap();
+    for i in 0..2 {
+        let z = i as f32 * 0.16;
+        let phase = (i == 0).then_some(PhaseConfig {
+            rest_density: Some(5000.),
+            ..Default::default()
+        });
+        let mut e = block(
+            &format!("layer{i}"),
+            [0., 0., z],
+            [0.16, 0.16, z + 0.16],
+            phase,
+        );
+        e.particles_per_cell = 1;
+        e.jitter = 0.;
+        s.add_emitter(e).unwrap();
+    }
+    let mut high = 0_f32;
+    for _ in 0..120 {
+        s.step_frame().unwrap();
+        let p = s.read_particles().unwrap();
+        let speed = p
+            .iter()
+            .map(|m| m.vel_vol[..3].iter().map(|v| v * v).sum::<f32>().sqrt())
+            .fold(0_f32, f32::max);
+        high = high.max(speed);
+    }
+    eprintln!("120-frame hydrostatic peak={high:e} m/s");
+    assert!(high < 1e-5);
+}
+
+#[test]
+fn symmetric_shear_mirrors_the_phase_interface() {
+    let mut results = vec![];
+    for mirror in [false, true] {
+        let mut d = domain(0.004);
+        d.gravity = [0.; 3];
+        d.liquid.pressure_iters = 0;
+        d.liquid.surface_tension = 0.;
+        d.liquid.viscosity_iters = 18;
+        d.liquid.flip_ratio = 0.;
+        let mut s = FluidSession::new();
+        s.init_domain(d).unwrap();
+        for i in 0..2 {
+            let x = if (i == 1) ^ mirror { 0.064 } else { 0.032 };
+            let mut e = block(
+                &format!("layer{i}"),
+                [x, 0.032, 0.048],
+                [x + 0.032, 0.064, 0.08],
+                (i == 1).then_some(PhaseConfig {
+                    viscosity: Some(1.2),
+                    ..Default::default()
+                }),
+            );
+            e.particles_per_cell = 1;
+            e.jitter = 0.;
+            e.initial_velocity[1] = if i == 0 { 0.08 } else { -0.08 };
+            s.add_emitter(e).unwrap();
+        }
+        s.step_frame().unwrap();
+        let mut mean = [0_f64; 2];
+        for p in s.read_particles().unwrap() {
+            mean[usize::from(p.phase_fractions()[1] > 0.5)] += f64::from(p.vel_vol[1]) / 512.;
+        }
+        eprintln!("Mirror {mirror}: {mean:?}");
+        assert!((mean[0] + mean[1]).abs() < 5e-6);
+        results.push(mean);
+    }
+    for j in 0..2 {
+        assert!((results[0][j] - results[1][j]).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn exact_integer_dye_budget_120_frames() {
+    let mut d = domain(0.01);
+    d.liquid.mixing_rate = 8.;
+    d.liquid.enable_morton_sort = true;
+    d.gravity = [0.; 3];
+    d.liquid.surface_tension = 0.;
+    let mut s = FluidSession::new();
+    s.init_domain(d).unwrap();
+    for i in 0..4 {
+        let x = 0.04 + i as f32 * 0.06;
+        let phase = (i != 0).then_some(PhaseConfig {
+            rest_density: Some(1000. + i as f32 * 750.),
+            color: Some([0.25 * i as f32, 0.3, 0.34]),
+            ..Default::default()
+        });
+        let mut e = block(
+            &format!("stripe{i}"),
+            [x, 0.05, 0.05],
+            [x + 0.06, 0.18, 0.18],
+            phase,
+        );
+        e.initial_velocity = [0., 0.04 * (i as f32 - 1.5), 0.];
+        e.particles_per_cell = 2;
+        s.add_emitter(e).unwrap();
+    }
+    let mut reference = None;
+    let mut blended = false;
+    for _ in 0..120 {
+        s.step_frame().unwrap();
+        let mut dye = [0_u64; 4];
+        let mut mass = 0.;
+        let ps = s.read_particles().unwrap();
+        for p in &ps {
+            assert_eq!(p.vel_vol[3], ps[0].vel_vol[3]);
+            let x = p.phase_fractions();
+            assert!(x.iter().all(|v| (0.0..=1.0).contains(v)));
+            assert!((x.iter().sum::<f32>() - 1.).abs() < 3e-7);
+            let units = x.map(|v| (v * 1023.).round() as u64);
+            assert_eq!(units.iter().sum::<u64>(), 1023);
+            blended |= units.iter().filter(|v| **v > 0).count() > 1;
+            for (total, v) in dye.iter_mut().zip(units) {
+                *total += v;
+            }
+            mass += f64::from(p.pos_mass[3]);
+        }
+        let (first, initial_mass) = *reference.get_or_insert((dye, mass));
+        assert_eq!(first, dye);
+        assert!((mass / initial_mass - 1.).abs() < 2e-7);
+    }
+    assert!(blended);
+}

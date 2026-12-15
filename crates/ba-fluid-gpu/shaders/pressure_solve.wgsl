@@ -119,7 +119,7 @@ fn cell_source_mac(x: u32, y: u32, z: u32, d: Dims) -> vec2<f32> {
   let raw = frozen_source[4u * face_idx(x, y, z, d) + 3u];
   if (params.solver.w > 0.0) {
     let unpacked = unpack2x16float(bitcast<u32>(raw));
-    return vec2<f32>(unpacked.x, max(unpacked.y, MIN_DENSITY));
+    return vec2<f32>(select(0.0,unpacked.x,unpacked.x > 0.15), max(unpacked.y, MIN_DENSITY));
   }
   return vec2<f32>(raw, max(params.domain_dx.w, MIN_DENSITY));
 }
@@ -137,7 +137,7 @@ fn cell_density_mac(x: u32, y: u32, z: u32, d: Dims) -> f32 {
 fn pressure_weight_air(rho_self: f32) -> f32 {
   if (params.solver.w <= 0.0) { return 1.0; }
   let rho_min = max(params.solver.w, MIN_DENSITY);
-  return min(rho_min / max(rho_self, MIN_DENSITY), 1.0);
+  return round(1023.0*min(rho_min / max(rho_self, MIN_DENSITY), 1.0))/1023.0;
 }
 
 fn pressure_weight_pair(rho_self: f32, rho_nb: f32) -> f32 {
@@ -145,7 +145,7 @@ fn pressure_weight_pair(rho_self: f32, rho_nb: f32) -> f32 {
   let rho_min = max(params.solver.w, MIN_DENSITY);
   let a = max(rho_self, MIN_DENSITY);
   let b = max(rho_nb, MIN_DENSITY);
-  return min(0.5 * rho_min * (1.0 / a + 1.0 / b), 1.0);
+  return round(1023.0*min(0.5 * rho_min * (1.0 / a + 1.0 / b), 1.0))/1023.0;
 }
 
 fn is_air_coord(x: u32, y: u32, z: u32, d: Dims) -> bool {
@@ -587,6 +587,12 @@ fn mac_face_update(
     } else {
       w = pressure_weight_pair(cell_density_mac(lx, ly, lz, d), cell_density_mac(hx, hy, hz, d));
     }
+    // Cut areas have already been rounded to 8 bits. Apply exactly
+    // the assembled conductance divided by the geometric flux area.
+    if (min(grid_obs_sdf[lo_ci].w,grid_obs_sdf[hi_ci].w) <= 1.25*params.domain_dx.x) {
+      let area = cut_face(vec3<i32>(lo_x,lo_y,lo_z),vec3<i32>(hi_x,hi_y,hi_z),axis,d).area;
+      if (area>0.0) { w=round(1023.0*area*w)/(1023.0*area); }
+    }
     return u_old - (p_hi - p_lo) * scale_inv_dx * w;
   }
   return u_old - (p_hi - p_lo) * scale_inv_dx;
@@ -786,6 +792,15 @@ fn cut_face(lo: vec3<i32>, hi: vec3<i32>, axis: u32, d: Dims) -> Face {
   return Face(select(area, 0.0, area < 0.02), wall);
 }
 
+fn pack_weights(w: vec3<f32>) -> u32 {
+  if (params.solver.w==0.0) {return pack4x8unorm(vec4<f32>(w,0.0));}
+  let n=vec3<u32>(round(w*1023.0));
+  return n.x|(n.y<<10u)|(n.z<<20u);
+}
+fn unpack_weights(bits:u32) -> vec3<f32> {
+  if (params.solver.w==0.0) {return unpack4x8unorm(bits).xyz;}
+  return vec3<f32>(vec3<u32>(bits,bits>>10u,bits>>20u)&vec3<u32>(1023u))/1023.0;
+}
 fn assemble_cell(q: vec3<u32>, d: Dims) {
   if (any(q >= params.grid_dims.xyz)) { return; }
   let i = cell_idx(q.x, q.y, q.z, d);
@@ -860,16 +875,16 @@ fn assemble_cell(q: vec3<u32>, d: Dims) {
   // Use the stored coefficients for the diagonal as well, so the
   // quantized operator preserves the constant-pressure null space.
   if (mixing) {
-    minus = round(minus*255.0)/255.0;
-    plus = round(plus*255.0)/255.0;
+    minus = round(minus*1023.0)/1023.0;
+    plus = round(plus*1023.0)/1023.0;
   }
   let diagonal = dot(minus + plus, vec3<f32>(1.0));
   let diagonal_ok = select(diagonal >= 0.1, area_diagonal >= 0.1 && diagonal > 0.0, mixing);
   let diagonal_denom = select(max(diagonal, 0.1), max(diagonal, MIN_DENSITY), mixing);
   let inv = select(0.0, 1.0 / diagonal_denom, diagonal_ok);
   let rhs = div * scale_density * params.domain_dx.x / params.domain_dx.z;
-  stencil[i] = vec4<u32>(pack4x8unorm(vec4<f32>(minus, 0.0)), pack4x8unorm(vec4<f32>(plus, 0.0)), bitcast<u32>(inv), bitcast<u32>(rhs));
-  grid_pressure[i] = select(0.0, grid_pressure[i] * WARM_DAMP, params.flags.z != 0u && inv > 0.0);
+  stencil[i] = vec4<u32>(pack_weights(minus), pack_weights(plus), bitcast<u32>(inv), bitcast<u32>(rhs));
+  grid_pressure[i] = select(0.0, grid_pressure[i] * select(WARM_DAMP,1.0,mixing), (params.flags.z != 0u || mixing) && inv > 0.0);
 }
 
 @compute @workgroup_size(4, 8, 8)
@@ -909,7 +924,7 @@ fn update_local(i: u32, st: vec4<u32>) {
   if (st.z == 0u) { return; }
   let lo = vec3<f32>(tile_pressure[i - 1u], tile_pressure[i - 10u], tile_pressure[i - 100u]);
   let hi = vec3<f32>(tile_pressure[i + 1u], tile_pressure[i + 10u], tile_pressure[i + 100u]);
-  let sum = dot(lo, unpack4x8unorm(st.x).xyz) + dot(hi, unpack4x8unorm(st.y).xyz);
+  let sum = dot(lo, unpack_weights(st.x)) + dot(hi, unpack_weights(st.y));
   let value = (sum - bitcast<f32>(st.w)) * bitcast<f32>(st.z);
   tile_pressure[i] = clamp(mix(tile_pressure[i], value, params.solver.x), P_CLAMP_LO, P_CLAMP_HI);
 }

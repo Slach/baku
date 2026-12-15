@@ -247,6 +247,15 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   // Continuous grid coordinate relative to domain_min (cell 0 spans [0, 1]).
   let rel = (p.pos_mass.xyz - params.domain_min_dx.xyz) * inv_dx;
 
+  // Reserve exactly one marker per home cell. An invertible, changing
+  // integer permutation makes the winner independent of atomic arrival.
+  if (params.densities.x > 0.0 && any(params.mixing > vec4<f32>(0.0))) {
+    let q = min(vec3<u32>(rel),params.grid_dims.xyz-vec3<u32>(1u));
+    let tick = 31u*params.bounds_flags.z+(params.bounds_flags.y&65535u);
+    let key = ((pid ^ (tick*2654435769u)) & 0x3fffffffu)+1u;
+    atomicMax(&grid_fixed[material_offset(face_idx(q.x,q.y,q.z,fx_dim,fy_dim))],i32(key));
+  }
+
   // --- Cell-centered B-spline coordinates: cell (i) center is at i + 0.5 ---
   let dims_c = vec3<f32>(f32(nx), f32(ny), f32(nz));
   let gp_c = rel - vec3<f32>(0.5);
@@ -312,7 +321,6 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
           atomicAdd(&grid_fixed[b + 7u], vol);
           if (params.densities.x > 0.0 && vol > 0) {
             let j = material_offset(fi);
-            atomicAdd(&grid_fixed[j], vol);
             let partial = vec3<i32>(round(fractions * f32(vol)));
             if (partial.x > 0) { atomicAdd(&grid_fixed[j+1u], partial.x); }
             if (partial.y > 0) { atomicAdd(&grid_fixed[j+2u], partial.y); }
@@ -331,7 +339,7 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   scatter_face(2u, vec3<i32>(base_c.x, base_c.y, base_f.z), vec3<f32>(frac_c.x, frac_c.y, frac_f.z), vel.z, c2, m_norm, dx, ms);
 }
 
-// Optional tail of the fixed-point MAC buffer: deposited marker volume
+// Optional tail of the fixed-point MAC buffer: pair election
 // and the three non-carrier partial volumes (carrier is the remainder).
 fn material_offset(fi: u32) -> u32 {
   let d = params.grid_dims.xyz + vec3<u32>(1u);

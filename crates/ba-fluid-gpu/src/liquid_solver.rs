@@ -161,6 +161,9 @@ struct LiquidPipelines {
     p2g_scatter: wgpu::ComputePipeline,
     grid_normalize: wgpu::ComputePipeline,
     grid_viscosity: wgpu::ComputePipeline,
+    freeze_stress: wgpu::ComputePipeline,
+    seed_head: wgpu::ComputePipeline,
+    exchange: wgpu::ComputePipeline,
     assemble_tiles: wgpu::ComputePipeline,
     size_tiles: wgpu::ComputePipeline,
     solve_tiles: wgpu::ComputePipeline,
@@ -1531,6 +1534,31 @@ impl GpuLiquidSolver {
                 face_lattice,
             );
 
+            if self.palette.mixed() {
+                if self.liquid.viscosity_iters > 0 {
+                    dispatch(
+                        &mut pass,
+                        "freeze rheology",
+                        &self.pipelines.freeze_stress,
+                        &self.binds.grid[grid_index],
+                        face_lattice,
+                    );
+                }
+                if substep == 0
+                    && !self.pressure_initialized
+                    && self.last_max_speed < 1e-5
+                    && self.liquid.pressure_iters > 0
+                    && self.domain.gravity[2] < 0.0
+                {
+                    dispatch(
+                        &mut pass,
+                        "hydrostatic head",
+                        &self.pipelines.seed_head,
+                        &self.binds.grid[grid_index],
+                        (self.lattice_x_groups, self.dims[1], 1),
+                    );
+                }
+            }
             // True Red-Black PAIRS for frozen-RHS backward-Euler implicit viscosity.
             let red_slot = (grid_index + 1).min(self.binds.grid.len().saturating_sub(1));
             let black_slot = (grid_index + 2).min(self.binds.grid.len().saturating_sub(1));
@@ -1564,6 +1592,21 @@ impl GpuLiquidSolver {
                 particles,
             );
 
+            if self.palette.mixed()
+                && self
+                    .palette
+                    .recipes
+                    .iter()
+                    .any(|r| r.physics.mixing_rate > 0.)
+            {
+                dispatch(
+                    &mut pass,
+                    "conservative composition",
+                    &self.pipelines.exchange,
+                    &self.binds.g2p[sim_index],
+                    flat_groups(self.cells, 128),
+                );
+            }
             if self.whitewater_capacity > 0 {
                 if self.liquid.foam.enabled && self.liquid.foam.clumping > 0. {
                     let bind = &self.binds.whitewater[sim_index];
@@ -2211,13 +2254,14 @@ fn create_layouts(device: &wgpu::Device) -> LiquidLayouts {
         label: Some("ba-fluid-gpu liquid grid layout"),
         entries: &[
             uniform_entry(0),
-            storage_entry(1, true),
+            storage_entry(1, false),
             storage_entry(2, false),
             storage_entry(3, false),
             storage_entry(4, true),
             storage_entry(5, true),
             storage_entry(6, false),
             storage_entry(7, false),
+            storage_entry(8, false),
         ],
     });
     let g2p = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2420,6 +2464,27 @@ fn create_pipelines(
             &grid_module,
             "grid_normalize_and_forces",
         )?,
+        freeze_stress: build_pipeline(
+            device,
+            "freeze rheology",
+            &grid_layout,
+            &grid_module,
+            "freeze_stress",
+        )?,
+        seed_head: build_pipeline(
+            device,
+            "seed hydrostatic head",
+            &grid_layout,
+            &grid_module,
+            "seed_head",
+        )?,
+        exchange: build_pipeline(
+            device,
+            "conservative pairs",
+            &g2p_layout,
+            &g2p_module,
+            "exchange_pairs",
+        )?,
         grid_viscosity: build_pipeline(
             device,
             "liquid-grid-viscosity-rb",
@@ -2563,6 +2628,7 @@ fn create_bindings(
                     storage_binding(5, &buffers.grid.obs_vel),
                     storage_binding(6, buffers.counters),
                     storage_binding(7, &buffers.grid.vel_rhs),
+                    storage_binding(8, &buffers.grid.pressure),
                 ],
             });
             grid.push(grid_bind);

@@ -3086,3 +3086,56 @@ fn p_fluid_v5_palette_conservation_and_cache() {
     .suppress_health_check(HealthCheck::TooSlow)
     .check();
 }
+
+#[tear_pbt::test]
+fn p_fluid_v5_hydrostatic_column_and_dye_lots() {
+    if !gpu_available() {
+        return;
+    }
+    let _ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    property(f32_in(1.2..=5.), |_, ratio| {
+        let mut d = valid_domain(16, SolverMode::Liquid);
+        d.resolution = [16, 16, 40];
+        d.domain_min = [0.; 3];
+        d.domain_max = [0.16, 0.16, 0.4];
+        d.fps = 120.;
+        d.liquid.surface_tension = 0.;
+        d.liquid.whitewater.enabled = false;
+        let mut s = FluidSession::new();
+        s.init_domain(d).unwrap();
+        for j in 0..2 {
+            let mut e = valid_liquid_emitter();
+            e.id = format!("layer{j}");
+            let z = j as f32 * 0.16;
+            e.shape = LiquidEmitterShape::Box {
+                min: [0., 0., z],
+                max: [0.16, 0.16, z + 0.16],
+            };
+            e.jitter = 0.;
+            e.particles_per_cell = 1;
+            e.phase = (j == 0).then_some(ba_fluid_gpu::PhaseConfig {
+                rest_density: Some(1000. * ratio),
+                ..Default::default()
+            });
+            s.add_emitter(e).unwrap();
+        }
+        for _ in 0..16 {
+            s.step_frame().unwrap();
+        }
+        let p = s.read_particles().unwrap();
+        prop_assert_eq!(
+            p.iter().filter(|p| p.phase_fractions()[1] == 1.).count(),
+            4096
+        );
+        prop_assert!(
+            p.iter()
+                .all(|p| p.vel_vol[..3].iter().all(|u| u.abs() < 1e-4))
+        );
+    })
+    .property_id("P-FLUID-GPU-14")
+    .title("At-rest pressure balances stable density layers without wall compression")
+    .seed(0xBAF1_0014)
+    .runs(4)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .check();
+}

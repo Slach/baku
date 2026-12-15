@@ -200,7 +200,12 @@ pub mod shaders {
         ("liquid_p2g", &["clear_grid", "p2g_scatter"]),
         (
             "liquid_grid_update",
-            &["grid_normalize_and_forces", "grid_viscosity_rb"],
+            &[
+                "grid_normalize_and_forces",
+                "freeze_stress",
+                "seed_head",
+                "grid_viscosity_rb",
+            ],
         ),
         (
             "pressure_solve",
@@ -214,7 +219,7 @@ pub mod shaders {
                 "solve_tiles",
             ],
         ),
-        ("liquid_g2p", &["g2p_advect"]),
+        ("liquid_g2p", &["g2p_advect", "exchange_pairs"]),
         (
             "whitewater",
             &[

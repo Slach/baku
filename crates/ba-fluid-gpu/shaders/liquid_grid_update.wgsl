@@ -40,12 +40,13 @@ struct GpuSimParams {
 };
 
 @group(0) @binding(0) var<uniform> params: GpuSimParams;
-@group(0) @binding(1) var<storage, read> grid_fixed: array<i32>;
+@group(0) @binding(1) var<storage, read_write> grid_fixed: array<i32>;
 @group(0) @binding(2) var<storage, read_write> grid_vel: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> grid_vel_prev: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> grid_obs_sdf: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> grid_obs_vel: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> counters: array<atomic<u32>>;
+@group(0) @binding(8) var<storage, read_write> pressure_seed: array<f32>;
 @group(0) @binding(7) var<storage, read_write> grid_vel_rhs: array<vec4<f32>>;
 
 const P2G_MASS_SCALE: f32 = 262144.0;
@@ -488,6 +489,16 @@ fn solve_face_visc_axis(
   fx: u32, fy: u32, fz: u32,
 ) -> f32 {
   let valid_bit = 1u << axis;
+  let stride = vec3<u32>(1u,fx,fx*fy)[axis];
+  var diffusion = alpha;
+  var face_mu = local_mu;
+  if (params.densities.x > 0.0) {
+    let self_i = face_idx(u32(gx),u32(gy),u32(gz),fx,fy);
+    let prop = face_properties(self_i,stride,vec3<i32>(gx,gy,gz)[axis]);
+    face_mu = prop.x;
+    diffusion = (face_mu/prop.y)*params.gravity_dt.w*params.domain_max_inv_dx.w*params.domain_max_inv_dx.w;
+    if (diffusion==0.0) {return rhs_val;}
+  }
   var sum_nb: f32 = 0.0;
   var diag_nb: f32 = 0.0;
 
@@ -535,9 +546,9 @@ fn solve_face_visc_axis(
       // Shared harmonic viscosity: a thin carrier does not inherit
       // the full shear resistance of an adjacent viscous inclusion.
       var weight = 1.0;
-      if (params.densities.x > 0.0 && grid_fixed[8u*nfi+7u] > 0) {
-        let other = dot(mass_fractions(nfi), params.viscosities);
-        weight = 2.0 * other / max(local_mu + other, 1e-12);
+      if (params.densities.x > 0.0) {
+        let other = face_properties(nfi,stride,vec3<i32>(sx,sy,sz)[axis]).x;
+        weight = 2.0 * other / max(face_mu + other,1e-12);
       }
       sum_nb += weight * val;
       diag_nb += weight;
@@ -548,8 +559,8 @@ fn solve_face_visc_axis(
   if (diag_nb <= 0.0) {
     return rhs_val;
   }
-  let denom = 1.0 + alpha * diag_nb;
-  let u_new = (rhs_val + alpha * sum_nb) / max(denom, 1e-12);
+  let denom = 1.0 + diffusion * diag_nb;
+  let u_new = (rhs_val + diffusion * sum_nb) / max(denom, 1e-12);
   return select(self_val, u_new, u_new == u_new);
 }
 
@@ -580,13 +591,9 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
   var shear_n = params.rheology.x;
   var yield_stress = params.rheology.y;
   if (params.densities.x > 0.0) {
-    let weights = mass_fractions(fidx);
-    mu = dot(weights, params.viscosities);
-    shear_n = dot(weights, params.exponents);
-    yield_stress = dot(weights, params.yields);
-    rho = material_rho(fidx);
+    mu = bitcast<f32>(grid_fixed[8u*fidx]);
   }
-  if (mu <= 1e-12) {
+  if (mu <= 1e-12 && params.densities.x == 0.0) {
     return;
   }
 
@@ -605,43 +612,10 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
   let iny = i32(ny);
   let inz = i32(nz);
 
-  // Estimate shear rate from valid neighbouring velocities (missing/air uses self
-  // so uniform translation ALWAYS has gamma_dot == 0!).
-  let inv_2dx = 0.5 / dx;
-  var du_dx = 0.0; var du_dy = 0.0; var du_dz = 0.0;
-  var dv_dx = 0.0; var dv_dy = 0.0; var dv_dz = 0.0;
-  var dw_dx = 0.0; var dw_dy = 0.0; var dw_dz = 0.0;
-
-  let v_xm = select(cur.xyz, grid_vel[face_idx(u32(max(ix - 1, 0)), gid.y, gid.z, fx, fy)].xyz, ix > 0 && (bitcast<u32>(grid_vel_prev[face_idx(u32(max(ix - 1, 0)), gid.y, gid.z, fx, fy)].w) & 7u) != 0u);
-  let v_xp = select(cur.xyz, grid_vel[face_idx(min(gid.x + 1u, fx - 1u), gid.y, gid.z, fx, fy)].xyz, gid.x + 1u < fx && (bitcast<u32>(grid_vel_prev[face_idx(min(gid.x + 1u, fx - 1u), gid.y, gid.z, fx, fy)].w) & 7u) != 0u);
-  let v_ym = select(cur.xyz, grid_vel[face_idx(gid.x, u32(max(iy - 1, 0)), gid.z, fx, fy)].xyz, iy > 0 && (bitcast<u32>(grid_vel_prev[face_idx(gid.x, u32(max(iy - 1, 0)), gid.z, fx, fy)].w) & 7u) != 0u);
-  let v_yp = select(cur.xyz, grid_vel[face_idx(gid.x, min(gid.y + 1u, fy - 1u), gid.z, fx, fy)].xyz, gid.y + 1u < fy && (bitcast<u32>(grid_vel_prev[face_idx(gid.x, min(gid.y + 1u, fy - 1u), gid.z, fx, fy)].w) & 7u) != 0u);
-  let v_zm = select(cur.xyz, grid_vel[face_idx(gid.x, gid.y, u32(max(iz - 1, 0)), fx, fy)].xyz, iz > 0 && (bitcast<u32>(grid_vel_prev[face_idx(gid.x, gid.y, u32(max(iz - 1, 0)), fx, fy)].w) & 7u) != 0u);
-  let v_zp = select(cur.xyz, grid_vel[face_idx(gid.x, gid.y, min(gid.z + 1u, fz - 1u), fx, fy)].xyz, gid.z + 1u < fz && (bitcast<u32>(grid_vel_prev[face_idx(gid.x, gid.y, min(gid.z + 1u, fz - 1u), fx, fy)].w) & 7u) != 0u);
-
-  du_dx = (v_xp.x - v_xm.x) * inv_2dx;
-  dv_dx = (v_xp.y - v_xm.y) * inv_2dx;
-  dw_dx = (v_xp.z - v_xm.z) * inv_2dx;
-  du_dy = (v_yp.x - v_ym.x) * inv_2dx;
-  dv_dy = (v_yp.y - v_ym.y) * inv_2dx;
-  dw_dy = (v_yp.z - v_ym.z) * inv_2dx;
-  du_dz = (v_zp.x - v_zm.x) * inv_2dx;
-  dv_dz = (v_zp.y - v_zm.y) * inv_2dx;
-  dw_dz = (v_zp.z - v_zm.z) * inv_2dx;
-
-  let s_xy = du_dy + dv_dx;
-  let s_xz = du_dz + dw_dx;
-  let s_yz = dv_dz + dw_dy;
-  let gamma_dot = sqrt(
-    2.0 * (du_dx * du_dx + dv_dy * dv_dy + dw_dz * dw_dz) +
-    (s_xy * s_xy + s_xz * s_xz + s_yz * s_yz)
-  );
-
-  // Smooth regularized Herschel-Bulkley / Carreau rheology (no sharp jumps)
-  let gamma_e = sqrt(gamma_dot * gamma_dot + 0.04);
-  var mu_eff = mu * pow(gamma_e, shear_n - 1.0) + yield_stress / gamma_e;
-  mu_eff = clamp(mu_eff, mu * 0.1, min(mu * 64.0 + yield_stress * 10.0, 1.0e5));
-
+  var mu_eff = mu;
+  if (params.densities.x == 0.0) {
+    mu_eff = apparent_viscosity(gid,cur.xyz,mu,shear_n,yield_stress);
+  }
   let alpha = (mu_eff / rho) * dt / max(dx * dx, 1e-12);
 
   var u_new = cur.x;
@@ -691,4 +665,99 @@ fn material_rho(fi: u32) -> f32 {
   let m = f32(grid_fixed[fi*8u+6u]);
   let d = params.densities;
   return clamp(params.fluid_phys.x*m/f32(vol), min(min(d.x,d.y),min(d.z,d.w)), max(max(d.x,d.y),max(d.z,d.w)));
+}
+
+// Freeze the nonlinear coefficient at the beginning of a sweep, not
+// independently on the red and black iterates. Store it in the now dead
+// P2G x-momentum lane. A shared pair has a single dynamic conductance.
+fn apparent_viscosity(gid:vec3<u32>, centre:vec3<f32>, mu:f32, shear_n:f32, yield_stress:f32)->f32 {
+  let dx = params.domain_min_dx.w;
+  let ix = i32(gid.x);
+  let iy = i32(gid.y);
+  let iz = i32(gid.z);
+  let d = params.grid_dims.xyz+vec3<u32>(1u);
+  let fx = d.x;
+  let fy = d.y;
+  let fz = d.z;
+  // Estimate shear rate from valid neighbouring velocities (missing/air uses self
+  // so uniform translation ALWAYS has gamma_dot == 0!).
+  let inv_2dx = 0.5 / dx;
+  var du_dx = 0.0; var du_dy = 0.0; var du_dz = 0.0;
+  var dv_dx = 0.0; var dv_dy = 0.0; var dv_dz = 0.0;
+  var dw_dx = 0.0; var dw_dy = 0.0; var dw_dz = 0.0;
+
+  let v_xm = select(centre, grid_vel[face_idx(u32(max(ix - 1, 0)), gid.y, gid.z, fx, fy)].xyz, ix > 0 && (bitcast<u32>(grid_vel_prev[face_idx(u32(max(ix - 1, 0)), gid.y, gid.z, fx, fy)].w) & 7u) != 0u);
+  let v_xp = select(centre, grid_vel[face_idx(min(gid.x + 1u, fx - 1u), gid.y, gid.z, fx, fy)].xyz, gid.x + 1u < fx && (bitcast<u32>(grid_vel_prev[face_idx(min(gid.x + 1u, fx - 1u), gid.y, gid.z, fx, fy)].w) & 7u) != 0u);
+  let v_ym = select(centre, grid_vel[face_idx(gid.x, u32(max(iy - 1, 0)), gid.z, fx, fy)].xyz, iy > 0 && (bitcast<u32>(grid_vel_prev[face_idx(gid.x, u32(max(iy - 1, 0)), gid.z, fx, fy)].w) & 7u) != 0u);
+  let v_yp = select(centre, grid_vel[face_idx(gid.x, min(gid.y + 1u, fy - 1u), gid.z, fx, fy)].xyz, gid.y + 1u < fy && (bitcast<u32>(grid_vel_prev[face_idx(gid.x, min(gid.y + 1u, fy - 1u), gid.z, fx, fy)].w) & 7u) != 0u);
+  let v_zm = select(centre, grid_vel[face_idx(gid.x, gid.y, u32(max(iz - 1, 0)), fx, fy)].xyz, iz > 0 && (bitcast<u32>(grid_vel_prev[face_idx(gid.x, gid.y, u32(max(iz - 1, 0)), fx, fy)].w) & 7u) != 0u);
+  let v_zp = select(centre, grid_vel[face_idx(gid.x, gid.y, min(gid.z + 1u, fz - 1u), fx, fy)].xyz, gid.z + 1u < fz && (bitcast<u32>(grid_vel_prev[face_idx(gid.x, gid.y, min(gid.z + 1u, fz - 1u), fx, fy)].w) & 7u) != 0u);
+
+  du_dx = (v_xp.x - v_xm.x) * inv_2dx;
+  dv_dx = (v_xp.y - v_xm.y) * inv_2dx;
+  dw_dx = (v_xp.z - v_xm.z) * inv_2dx;
+  du_dy = (v_yp.x - v_ym.x) * inv_2dx;
+  dv_dy = (v_yp.y - v_ym.y) * inv_2dx;
+  dw_dy = (v_yp.z - v_ym.z) * inv_2dx;
+  du_dz = (v_zp.x - v_zm.x) * inv_2dx;
+  dv_dz = (v_zp.y - v_zm.y) * inv_2dx;
+  dw_dz = (v_zp.z - v_zm.z) * inv_2dx;
+
+  let s_xy = du_dy + dv_dx;
+  let s_xz = du_dz + dw_dx;
+  let s_yz = dv_dz + dw_dy;
+  let gamma_dot = sqrt(
+    2.0 * (du_dx * du_dx + dv_dy * dv_dy + dw_dz * dw_dz) +
+    (s_xy * s_xy + s_xz * s_xz + s_yz * s_yz)
+  );
+
+  // Smooth regularized Herschel-Bulkley / Carreau rheology (no sharp jumps)
+  let gamma_e = sqrt(gamma_dot * gamma_dot + 0.04);
+  var mu_eff = mu * pow(gamma_e, shear_n - 1.0) + yield_stress / gamma_e;
+  mu_eff = clamp(mu_eff, mu * 0.1, min(mu * 64.0 + yield_stress * 10.0, 1.0e5));
+
+  return mu_eff;
+}
+
+@compute @workgroup_size(64)
+fn freeze_stress(@builtin(global_invocation_id) q:vec3<u32>) {
+  let d = params.grid_dims.xyz+vec3<u32>(1u);
+  if (any(q>=d)) {return;}
+  let i = face_idx(q.x,q.y,q.z,d.x,d.y);
+  if (grid_fixed[8u*i+7u]<=0) { grid_fixed[8u*i]=0; return; }
+  let weights=mass_fractions(i);
+  grid_fixed[8u*i]=bitcast<i32>(apparent_viscosity(q,grid_vel[i].xyz,
+    dot(weights,params.viscosities),dot(weights,params.exponents),dot(weights,params.yields)));
+}
+
+fn face_properties(i:u32,stride:u32,q:i32)->vec2<f32>{
+  let lo=i-select(0u,stride,q>0);
+  let a=bitcast<f32>(grid_fixed[8u*lo]);
+  let b=bitcast<f32>(grid_fixed[8u*i]);
+  let left=unpack2x16float(bitcast<u32>(grid_vel_rhs[lo].w));
+  let right=unpack2x16float(bitcast<u32>(grid_vel_rhs[i].w));
+  if (left.x<=0.0) {return vec2<f32>(b,max(1.0,right.y));}
+  if (right.x<=0.0) {return vec2<f32>(a,max(1.0,left.y));}
+  return vec2<f32>(2.0*a*b/max(a+b,1e-20),0.5*(left.y+right.y));
+}
+
+// Initialize the pressure of a resting column from the same face mobility
+// as D beta G. A cold-start zero guess launches a gravity wave in deep pools.
+@compute @workgroup_size(64)
+fn seed_head(@builtin(global_invocation_id) q:vec3<u32>){
+  let d=params.grid_dims.xyz;
+  if(any(q.xy>=d.xy)){return;}
+  let min_rho=min(min(params.densities.x,params.densities.y),min(params.densities.z,params.densities.w));
+  var head=0.0;
+  var above=0.0;
+  for (var z=d.z;z>0u;z--) {
+    let i=face_idx(q.x,q.y,z-1u,d.x+1u,d.y+1u);
+    let v=unpack2x16float(bitcast<u32>(grid_vel_rhs[i].w));
+    if (v.x<=0.15) { head=0.0; above=0.0; continue; }
+    let rho=select(v.y,above,above>0.0);
+    let mobility=round(1023.0*min(1.0,0.5*min_rho*(1.0/v.y+1.0/rho)))/1023.0;
+    head-=params.gravity_dt.z*params.domain_min_dx.w*min_rho/mobility;
+    pressure_seed[q.x+d.x*(q.y+d.y*(z-1u))]=head;
+    above=v.y;
+  }
 }

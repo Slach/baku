@@ -655,63 +655,95 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   p.c0_wet = vec4<f32>(clamp(c_row0, -c_lim, c_lim), clamp(wetness, 0.0, 1.0));
   p.c1_age = vec4<f32>(clamp(c_row1, -c_lim, c_lim), max(p.c1_age.w, 0.0) + dt);
   p.c2_flags = vec4<f32>(clamp(c_row2, -c_lim, c_lim), bitcast<f32>(flags));
-  if (params.densities.x > 0.0) {
-    let old = particles[pid].c1_age.w;
-    if (old < 0.0) { p.c1_age.w = old; }
-    if (any(params.mixing > vec4<f32>(0.0))) {
-      let bits = exchange(rel, old, pid);
-      if (bits != 0u) { p.c1_age.w = bitcast<f32>(0x80800000u + bits); }
-      else { p.c1_age.w = max(dt, p.c1_age.w); }
-      let x = composition(p.c1_age.w);
-      p.pos_mass.w = p.vel_vol.w * dot(params.densities, vec4<f32>(1.0-dot(x,vec3<f32>(1.0)),x));
-    }
+  if (params.densities.x > 0.0 && particles[pid].c1_age.w < 0.0) {
+    p.c1_age.w = particles[pid].c1_age.w;
   }
   particles[pid] = p;
 }
 
-// Optional tail of the fixed-point MAC buffer: deposited marker volume
+// Optional tail of the fixed-point MAC buffer: pair election
 // and the three non-carrier partial volumes (carrier is the remainder).
 fn material_offset(fi: u32) -> u32 {
   let d = params.grid_dims.xyz + vec3<u32>(1u);
   return 8u * d.x * d.y * d.z + 4u * fi;
 }
 
-fn composition(age: f32) -> vec3<f32> {
-  if (age >= 0.0) { return vec3<f32>(0.0); }
-  let bits = bitcast<u32>(age) - 0x80800000u;
-  return vec3<f32>(vec3<u32>(bits, bits >> 10u, bits >> 20u) & vec3<u32>(1023u)) / 1023.0;
+
+// Material is represented by four integer populations summing to 1023.
+// Exchange a single pair of species per encounter. The same integer flux
+// debits one record and credits its partner: no independent dye rounding.
+fn populations(age: f32) -> vec4<u32> {
+  let bits = select(0u,bitcast<u32>(age)-0x80800000u,age<0.0);
+  let n = vec3<u32>(bits,bits>>10u,bits>>20u)&vec3<u32>(1023u);
+  return vec4<u32>(1023u-n.x-n.y-n.z,n);
+}
+fn set_composition(p: GpuParticle, n: vec4<u32>, momentum: vec3<f32>) -> GpuParticle {
+  var out = p;
+  let bits = n.y | (n.z<<10u) | (n.w<<20u);
+  out.c1_age.w = select(params.gravity_dt.w, bitcast<f32>(0x80800000u+bits), bits!=0u);
+  out.pos_mass.w = p.vel_vol.w * (dot(vec4<f32>(n),params.densities)/1023.0);
+  out.vel_vol = vec4<f32>(momentum/max(out.pos_mass.w,1e-30),p.vel_vol.w);
+  return out;
 }
 
-// Applying the same cell-local exponential relaxation to every contributor
-// makes the volume-weighted sum of exchanges zero before quantization.
-// The transpose stencil excludes solid cells and grid-owned carrier volume.
-fn exchange(rel: vec3<f32>, age: f32, pid: u32) -> u32 {
-  let x = composition(age);
-  let gp = rel - vec3<f32>(0.5);
-  let base = clamp(floor(gp-vec3<f32>(0.5)),vec3<f32>(0.0),vec3<f32>(params.grid_dims.xyz)-vec3<f32>(3.0));
-  let f = gp-base;
-  let wx = bspline_weights(f.x);
-  let wy = bspline_weights(f.y);
-  let wz = bspline_weights(f.z);
-  var sum = 0.0;
-  var delta = vec3<f32>(0.0);
-  let d = params.grid_dims.xyz + vec3<u32>(1u);
-  for (var k=0u; k<27u; k++) {
-    let o = vec3<u32>(k%3u,k/3u%3u,k/9u);
-    let q = vec3<u32>(base)+o;
-    let j = material_offset(q.x+d.x*(q.y+d.y*q.z));
-    if (grid_fixed[j] <= 0) { continue; }
-    let w = wx[o.x]*wy[o.y]*wz[o.z];
-    let y = vec3<f32>(f32(grid_fixed[j+1u]),f32(grid_fixed[j+2u]),f32(grid_fixed[j+3u])) / f32(grid_fixed[j]);
-    let rate = dot(params.mixing,vec4<f32>(max(0.0,1.0-dot(y,vec3<f32>(1.0))),y));
-    delta += w*(1.0-exp(-params.gravity_dt.w*rate))*(y-x);
-    sum += w;
+// Rotate the perfect matching over the six signed axes. Each invocation
+// owns both records exclusively; no locks, atomics or particle scratch.
+@compute @workgroup_size(128)
+fn exchange_pairs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+  let i = gid.x+gid.y*ng.x*128u;
+  let d = params.grid_dims.xyz;
+  if (i>=d.x*d.y*d.z) {return;}
+  let q = vec3<u32>(i%d.x,(i/d.x)%d.y,i/(d.x*d.y));
+  let tick = 31u*params.bounds_flags.z+(params.bounds_flags.y&65535u);
+  let axis = tick%3u;
+  if ((q[axis]&1u)!=((tick/3u)&1u) || q[axis]+1u>=d[axis]) { return; }
+  let f = d+vec3<u32>(1u);
+  let a = q.x+f.x*(q.y+f.y*q.z);
+  let b = a+vec3<u32>(1u,f.x,f.x*f.y)[axis];
+  let key_a = u32(grid_fixed[material_offset(a)]);
+  let key_b = u32(grid_fixed[material_offset(b)]);
+  if (key_a==0u || key_b==0u) {return;}
+  let mask = (tick*2654435769u)&0x3fffffffu;
+  let ia = (key_a-1u)^mask;
+  let ib = (key_b-1u)^mask;
+  let pa = particles[ia];
+  let pb = particles[ib];
+  if (pa.c1_age.w>=0.0 && pb.c1_age.w>=0.0) {return;}
+  let na = populations(pa.c1_age.w);
+  let nb = populations(pb.c1_age.w);
+  if (all(na==nb)) {return;}
+  let va = pa.vel_vol.w;
+  let vb = pb.vel_vol.w;
+  // Reduce the volume ratio to integer lots (common PPC and split ratios).
+  // An incommensurate pair waits rather than creating a partial quantum.
+  var sa = 1u;
+  var sb = 1u;
+  if (va!=vb) {
+    for (;sa<=32u;sa++) {
+      sb = u32(round(f32(sa)*va/vb));
+      if (sb>0u && f32(sa)*va==f32(sb)*vb) {break;}
+    }
+    if (sa>32u || sb>1023u) {return;}
   }
-  let y = max(vec3<f32>(0.0),x+delta/max(sum,1e-8));
-  // Correlated stochastic rounding of the CDF preserves the simplex
-  // and allows sub-quantum exchange even at high CFL substep counts.
-  let seed = hash_u32(pid ^ (params.bounds_flags.z*7919u) ^ (params.bounds_flags.y*31013u));
-  let r = f32(seed & 65535u)/65536.0;
-  let cdf = min(vec3<u32>(1023u),vec3<u32>(vec3<f32>(y.x,y.x+y.y,y.x+y.y+y.z)*1023.0+vec3<f32>(r)));
-  return cdf.x | ((cdf.y-cdf.x)<<10u) | ((cdf.z-cdf.y)<<20u);
+  let delta = vec4<i32>(na)-vec4<i32>(nb);
+  var src=0u;
+  var dst=0u;
+  for (var j=1u;j<4u;j++) {
+    if (delta[j]>delta[src]) {src=j;}
+    if (delta[j]<delta[dst]) {dst=j;}
+  }
+  let rate = 0.5*(params.mixing[src]+params.mixing[dst]);
+  let n = f32(min(delta[src],-delta[dst]))/f32(sa+sb);
+  let random = f32(hash_u32(ia ^ ib*7919u ^ tick*81371u)&65535u)/65536.0;
+  let units = min(min(na[src]/sa,nb[dst]/sb),u32(n*(1.0-exp(-rate*params.gravity_dt.w*4.0))+random));
+  if (units==0u) {return;}
+  var ca=na;
+  var cb=nb;
+  ca[src]-=units*sa; ca[dst]+=units*sa;
+  cb[dst]-=units*sb; cb[src]+=units*sb;
+  // Each transferred species carries its donor velocity.
+  let impulse = (pa.vel_vol.xyz*params.densities[src]-pb.vel_vol.xyz*params.densities[dst])
+                *(va*f32(units*sa)/1023.0);
+  particles[ia]=set_composition(pa,ca,pa.vel_vol.xyz*pa.pos_mass.w-impulse);
+  particles[ib]=set_composition(pb,cb,pb.vel_vol.xyz*pb.pos_mass.w+impulse);
 }
