@@ -680,6 +680,25 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   if ((PHASES && params.densities.x > 0.0) && particles[pid].c1_age.w < 0.0) {
     p.c1_age.w = particles[pid].c1_age.w;
   }
+  // No rigid sweep, birth records or exchange pairs need the old
+  // position in a bare single-phase domain. Avoid a second 80-byte pass.
+  if (!AERATION && !PHASES && (params.bounds_flags.x&256u)!=0u) {
+    let b=domain_boundary(pos+v_new*dt,v_new,dx,0.0,params.domain_min_dx.xyz,
+                          params.domain_max_inv_dx.xyz,params.bounds_flags.x);
+    p.pos_mass=vec4<f32>(b.pos,p.pos_mass.w);
+    var velocity=b.vel;
+    let magnitude=length(velocity);
+    if(magnitude>max_speed){
+      atomicAdd(&counters[4],1u);
+      velocity*=max_speed/magnitude;
+    }
+    p.vel_vol=vec4<f32>(velocity,p.vel_vol.w);
+    if (!b.live){p.c2_flags.w=0.0;}
+    if(params.witness_min.w>0.0 && all(b.pos>=params.witness_min.xyz) && all(b.pos<=params.witness_max.xyz)){
+      atomicAdd(&counters[1],1u);
+    }
+    atomicMax(&counters[6],u32(length(velocity)*4096.0));
+  }
   particles[pid] = p;
 }
 

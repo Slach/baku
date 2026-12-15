@@ -4,13 +4,13 @@ struct Params {
   dims: vec4<u32>, // cells, primary count (after band rebalance)
   origin: vec4<f32>, // world origin, dx
   counts: vec4<u32>, // secondary capacity, vertex count, closed mask, mixed
+  time: vec4<f32>, // end time, frame dt, lifetime cap, radius scale
   densities: vec4<f32>, // volume fractions to mass coordinates
 }
 struct Primary { pos: vec4<f32>, vel: vec4<f32>, c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32> }
-struct Secondary { pos: vec4<f32>, vel: vec4<f32>, metadata: vec4<f32>, optical: vec4<f32> }
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage,read> markers: array<Primary>;
-@group(0) @binding(2) var<storage,read> drops: array<Secondary>;
+@group(0) @binding(2) var<storage,read> drops: array<PackedDrop>;
 @group(0) @binding(3) var<storage,read> solids: array<vec4<f32>>;
 @group(0) @binding(4) var<storage,read_write> grid: array<atomic<i32>>;
 @group(0) @binding(5) var<storage,read_write> vertices: array<vec4<f32>>;
@@ -62,16 +62,16 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
   }
   if (i>=params.counts.x) { return; }
   let w = drops[i];
-  if (w.pos.w<=0.0 || w.optical.w<0.001) { return; }
-  let g = coord(w.pos.xyz);
+  if (!drop_live(w) || drop_fraction(w)==0.0) { return; }
+  let g = drop_cell(w,params.dims.xyz);
   let edge = wall(g);
-  let age = max(0.0,w.metadata.y-w.pos.w);
+  let age = max(0.0,params.time.x-w.birth);
   // Optical depth is projected bubble area per area of support.
   // One record stands for an unresolved raft. Drainage reduces coverage
   // before the film disappears. Age and wall fraction use the same weights.
-  let r = w.metadata.x / params.origin.w;
+  let r = drop_radius(w,params.time.w)/params.origin.w;
   let footprint = min(4.0, 24.0 * r * r);
-  let strength = footprint*w.optical.z*w.optical.w;
+  let strength = footprint*drop_fade(age,drop_lifetime(w,params.time.z),params.time.y)*drop_fraction(w);
   for (var k=0u;k<8u;k++) {
     let o = offset(k);
     let b = index(vec3<u32>(g)+o);

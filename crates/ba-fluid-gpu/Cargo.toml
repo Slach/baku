@@ -11,6 +11,7 @@ blake3.workspace = true
 zlib-rs = "0.6.9"
 tempfile.workspace = true
 glam = "0.30"
+half = "2.7"
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"

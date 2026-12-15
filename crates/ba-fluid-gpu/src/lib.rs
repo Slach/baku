@@ -110,17 +110,33 @@ pub mod shaders {
     pub const PRESSURE_SOLVE: &str = include_str!("../shaders/pressure_solve.wgsl");
     /// Liquid centred APIC/FLIP gather and spray emission requests:
     /// `g2p_advect`.
-    pub const LIQUID_G2P: &str = include_str!("../shaders/liquid_g2p.wgsl");
+    pub const LIQUID_G2P: &str = concat!(
+        include_str!("../shaders/domain_boundary.wgsl"),
+        include_str!("../shaders/liquid_g2p.wgsl")
+    );
     /// Secondary spray/foam/bubble particle integration: `step_whitewater`.
-    pub const WHITEWATER: &str = include_str!("../shaders/whitewater.wgsl");
-    pub const OPTICAL_SPLAT: &str = include_str!("../shaders/optical_splat.wgsl");
+    pub const WHITEWATER: &str = concat!(
+        include_str!("../shaders/packed_drop.wgsl"),
+        "\n",
+        include_str!("../shaders/whitewater.wgsl")
+    );
+    pub const OPTICAL_SPLAT: &str = concat!(
+        include_str!("../shaders/packed_drop.wgsl"),
+        "\n",
+        include_str!("../shaders/optical_splat.wgsl")
+    );
     /// Gas/smoke/fire emission, combustion, vorticity confinement and advection:
     /// `gas_emit_and_forces`, `gas_vorticity`, `gas_advect_forward`,
     /// `gas_advect_maccormack`.
     pub const GAS_ADVECT: &str = include_str!("../shaders/gas_advect.wgsl");
     /// Analytic obstacle SDF union and moving-collider velocity voxelisation:
     /// `voxelize_colliders`, `advect_particles`, `advance_wetting`.
-    pub const COLLIDER_SDF: &str = include_str!("../shaders/collider_sdf.wgsl");
+    pub const COLLIDER_SDF: &str = concat!(
+        include_str!("../shaders/domain_boundary.wgsl"),
+        include_str!("../shaders/packed_drop.wgsl"),
+        "\n",
+        include_str!("../shaders/collider_sdf.wgsl")
+    );
     /// Sparse `8^3` brick activity tracking, compaction and indirect dispatch:
     /// `clear_bricks`, `mark_liquid_bricks`, `mark_gas_bricks`, `compact_bricks`,
     /// `write_dispatch_args`.

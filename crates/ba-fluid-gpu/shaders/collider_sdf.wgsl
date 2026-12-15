@@ -327,12 +327,9 @@ struct Sim {
 struct Primary {
   pos_mass: vec4<f32>, vel_vol: vec4<f32>, c0_wet: vec4<f32>, c1_age: vec4<f32>, c2_flags: vec4<f32>,
 };
-struct Secondary {
-  pos_life: vec4<f32>, vel_kind: vec4<f32>, extra_meta: vec4<f32>, optical: vec4<f32>,
-};
 @group(0) @binding(4) var<uniform> sim: Sim;
 @group(0) @binding(5) var<storage, read_write> particles: array<Primary>;
-@group(0) @binding(6) var<storage, read_write> spray: array<Secondary>;
+@group(0) @binding(6) var<storage, read_write> spray: array<PackedDrop>;
 @group(0) @binding(7) var<storage, read_write> counts: array<atomic<u32>>;
 
 fn cell_of(x: vec3<f32>) -> u32 {
@@ -441,12 +438,6 @@ fn resolve_pinch(p: vec3<f32>, start: vec3<f32>, radius: f32) -> vec3<f32> {
   return p;
 }
 
-struct Drift {
-  pos: vec3<f32>,
-  vel: vec3<f32>,
-  live: bool,
-};
-
 fn drift(start: vec3<f32>, velocity: vec3<f32>, radius: f32, secondary: bool) -> Drift {
   let dt = sim.gravity_dt.w;
   let dx = params.domain_min_dx.w;
@@ -497,24 +488,10 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, radius: f32, secondary: bool) ->
   // MAC cell centres are half a pitch from closed walls. A full-cell
   // guard compressed resting phase layers on the first drift.
   let margin = select(select(dx,0.5*dx,PHASES && sim.densities.x>0.0), radius, secondary);
-  let lo = sim.domain_min_dx.xyz;
-  let hi = sim.domain_max_inv_dx.xyz;
-  let mask = sim.bounds_flags.x;
-  var live = true;
-  for (var axis = 0u; axis < 3u; axis++) {
-    if ((mask & (1u << (2u * axis))) != 0u) {
-      if (p[axis] < lo[axis] + margin) {
-        p[axis] = lo[axis] + margin;
-        v[axis] -= (1.0 + restitution) * min(v[axis], 0.0);
-      }
-    } else if (p[axis] < lo[axis]) { live = false; }
-    if ((mask & (2u << (2u * axis))) != 0u) {
-      if (p[axis] > hi[axis] - margin) {
-        p[axis] = hi[axis] - margin;
-        v[axis] -= (1.0 + restitution) * max(v[axis], 0.0);
-      }
-    } else if (p[axis] > hi[axis]) { live = false; }
-  }
+  let bounded=domain_boundary(p,v,margin,restitution,sim.domain_min_dx.xyz,sim.domain_max_inv_dx.xyz,sim.bounds_flags.x);
+  p=bounded.pos;
+  v=bounded.vel;
+  let live=bounded.live;
 
   // Recheck seams at the actual end pose. A projection from one wall can
   // put a point inside its neighbour (jamb/leaf or leaf/lintel).
@@ -579,9 +556,14 @@ fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
   }
   if (AERATION && i < u32(sim.whitewater_cfg.w)) {
     let w = spray[i];
-    if (w.pos_life.w > 0.0) {
+    if (drop_live(w)) {
       let dx = params.domain_min_dx.w;
-      let state = drift(w.pos_life.xyz, w.vel_kind.xyz, w.extra_meta.x+0.002*dx, true);
+      let pos=params.domain_min_dx.xyz+dx*drop_cell(w,params.grid_dims.xyz);
+      let radius=drop_radius(w,max(1e-5,min(0.36*dx,sim.witness_max.w)));
+      let state=drift(pos,drop_velocity(w),radius+0.002*dx,true);
+      var out=set_position(w,(state.pos-params.domain_min_dx.xyz)/dx,params.grid_dims.xyz);
+      out.vxy=pack2x16float(state.vel.xy);
+      out.vz_time=select(0u,(w.vz_time&0xffff0000u)|(pack2x16float(vec2<f32>(state.vel.z,0.0))&65535u),state.live);
       if (last && sim.foam_b.w>0.0) {
         // The grid is only a broad phase for analytic walls. The 1-Lipschitz
         // centre bound is conservative for static triangle bands too.
@@ -596,10 +578,10 @@ fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
           if ((sim.bounds_flags.x&(1u<<(2u*a)))!=0u){gap=min(gap,state.pos[a]-sim.domain_min_dx[a]);}
           if ((sim.bounds_flags.x&(2u<<(2u*a)))!=0u){gap=min(gap,sim.domain_max_inv_dx[a]-state.pos[a]);}
         }
-        spray[i].optical.y=gap;
+        // Round clearance down; reserve position quantization in the skin.
+        out.y=(out.y&~(511u<<20u))|(u32(clamp(gap*128.0/dx,0.0,511.0))<<20u);
       }
-      spray[i].pos_life = vec4<f32>(state.pos, select(0.0, w.pos_life.w, state.live));
-      spray[i].vel_kind = vec4<f32>(state.vel, w.vel_kind.w);
+      spray[i]=out;
       witness(state.pos, 2u);
       if (last && state.live) { atomicAdd(&counts[3], 1u); }
     }

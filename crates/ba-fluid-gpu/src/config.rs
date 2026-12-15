@@ -315,7 +315,7 @@ impl Default for FoamConfig {
 impl FoamConfig {
     /// Shared by the support clip and Blender's Points to Volume node.
     pub fn voxel_pitch(&self, dx: f32) -> f32 {
-        (0.16 * dx).max(0.00032 * self.bubble_radius_mm)
+        (0.08 * dx).max(0.00016 * self.bubble_radius_mm)
     }
 
     pub fn from_preset(preset: LiquidPreset) -> Self {

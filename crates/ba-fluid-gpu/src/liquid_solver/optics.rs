@@ -59,7 +59,11 @@ impl GpuLiquidSolver {
                 "mix_transmission",
                 "mix_metallic",
             ]);
+            if self.palette.phase_sss {
+                columns.push("mix_subsurface");
+            }
         }
+        let channels = columns.len();
         if foam {
             columns.extend(["foam_density", "foam_edge", "foam_age"]);
         }
@@ -76,7 +80,7 @@ impl GpuLiquidSolver {
             label: Some("optical transfer"),
             layout: &opt.layout,
             entries: &[
-                uniform_binding(0, &self.uniforms.sim, 0, 64),
+                uniform_binding(0, &self.uniforms.sim, 0, 80),
                 storage_binding(1, &self.particles),
                 storage_binding(2, &self.whitewater),
                 storage_binding(3, &grid.obs_sdf),
@@ -85,15 +89,29 @@ impl GpuLiquidSolver {
                 storage_binding(6, &grid.vel_prev),
             ],
         });
-        let mut basis = [[0.; 10]; 4];
+        let mut basis = [[0.; 11]; 4];
         for (row, r) in basis.iter_mut().zip(&self.palette.recipes) {
             let o = &r.optics;
             row[..3].copy_from_slice(&o.base_color[..3]);
+            // For a scattering phase, interpolate unit-path optical depth
+            // instead of RGB paint. Exponentiation restores the two pure
+            // albedos and preserves spectral attenuation in the mixed plume.
+            if self.palette.phase_sss {
+                for c in &mut row[..3] {
+                    *c = c.max(1e-6).ln();
+                }
+            }
             row[3..6].copy_from_slice(
                 &o.volume_absorption_color
                     .map(|c| (1. - c) * o.volume_absorption_density),
             );
-            row[6..].copy_from_slice(&[o.roughness, o.ior, o.transmission_weight, o.metallic]);
+            row[6..].copy_from_slice(&[
+                o.roughness,
+                o.ior,
+                o.transmission_weight,
+                o.metallic,
+                o.subsurface,
+            ]);
         }
         let secondary = if foam { self.whitewater_capacity } else { 0 };
         let stride = usize::from(mixed) + usize::from(foam);
@@ -115,6 +133,13 @@ impl GpuLiquidSolver {
                     self.closed_mask,
                     mixed as u32,
                 ],
+                [
+                    self.drop_time,
+                    self.domain.frame_dt(),
+                    self.liquid.whitewater.lifetime_s,
+                    self.radius_limit(),
+                ]
+                .map(f32::to_bits),
                 self.palette
                     .column(|p| p.physics.rest_density)
                     .map(f32::to_bits),
@@ -169,15 +194,18 @@ impl GpuLiquidSolver {
             crate::mesher::map_and_read(device, read, bytes, |raw| {
                 let data = bytemuck::cast_slice::<u8, [f32; 4]>(raw);
                 for (i, (_, column)) in out.iter_mut().enumerate() {
-                    if mixed && i < 10 {
+                    if i < channels {
                         let [a, b, c, d] = basis.map(|row| row[i]);
-                        column.extend(
-                            data.iter()
-                                .step_by(stride)
-                                .map(|v| a * v[0] + b * v[1] + c * v[2] + d * v[3]),
-                        );
+                        column.extend(data.iter().step_by(stride).map(|v| {
+                            let value = a * v[0] + b * v[1] + c * v[2] + d * v[3];
+                            if i < 3 && self.palette.phase_sss {
+                                value.exp()
+                            } else {
+                                value
+                            }
+                        }));
                     } else {
-                        let component = i - if mixed { 10 } else { 0 };
+                        let component = i - channels;
                         column.extend(
                             data.iter()
                                 .skip(usize::from(mixed))

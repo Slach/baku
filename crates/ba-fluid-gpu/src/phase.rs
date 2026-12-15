@@ -18,6 +18,8 @@ pub struct PhaseConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roughness: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub subsurface: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ior: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transmission_weight: Option<f32>,
@@ -72,6 +74,7 @@ pub(crate) fn parse_phase<'de, D: serde::Deserializer<'de>>(
 pub(crate) struct Palette {
     pub recipes: Vec<LiquidRecipe>,
     slots: Vec<usize>,
+    pub phase_sss: bool,
 }
 impl Palette {
     pub fn new(domain: &DomainConfig, emitters: &[LiquidEmitter]) -> FluidResult<Self> {
@@ -104,7 +107,15 @@ impl Palette {
                 "phase density must fit half precision and be within 0.2–5× domain density".into(),
             ));
         }
-        Ok(Self { recipes, slots })
+        let phase_sss = recipes.len() > 1
+            && emitters
+                .iter()
+                .any(|e| e.phase.as_ref().is_some_and(|p| p.subsurface.is_some()));
+        Ok(Self {
+            recipes,
+            slots,
+            phase_sss,
+        })
     }
 
     pub fn mixed(&self) -> bool {

@@ -341,6 +341,7 @@ dependencies = [
  "blake3",
  "bytemuck",
  "glam",
+ "half",
  "pollster",
  "serde",
  "serde_json",

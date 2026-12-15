@@ -710,3 +710,131 @@ fn three_liquids_conserve_integer_dye_in_the_band() {
     );
     assert!(initial.unwrap().iter().all(|n| *n > 0) && mixed > 0 && spray > 0);
 }
+
+/// Exercise an odd-sized MAC grid (the last Morton brick is partial)
+/// and a non-workgroup-aligned pool through ordinary capture and seek.
+#[test]
+fn packed_films_and_scattering_follow_their_phases() {
+    let mut d = domain(0.002);
+    d.resolution = [33, 25, 31];
+    d.domain_max = [0.066, 0.05, 0.062];
+    LiquidRecipe::resolve(
+        None,
+        json!({
+            "preset":"water","rest_density":1005.,"viscosity":0.0018,"roughness":0.03,
+            "base_color":[0.06,0.018,0.005,1.],"mixing_rate":2.0,
+            "max_particles":130000, "narrow_band":true,"surface_particles_per_cell":4,
+            "whitewater":{"enabled":true,"max_particles":12345,"radius_max_m":0.00045},
+            "foam":{"nucleation_rate":22.,"bubble_radius_mm":0.45}
+        }),
+    )
+    .unwrap()
+    .apply(&mut d);
+    let mut s = FluidSession::new();
+    s.init_domain(d).unwrap();
+    let milk: PhaseConfig = serde_json::from_value(json!({
+        "preset":"milk","rest_density":930.,"viscosity":0.025,
+        "color":[0.97,0.94,0.88],"roughness":0.14,"subsurface":0.36
+    }))
+    .unwrap();
+    for (name, lo, hi, phase) in [
+        ("coffee", 0.002, 0.033, None),
+        ("milk", 0.033, 0.064, Some(milk)),
+    ] {
+        s.add_emitter(block(name, [lo, 0.002, 0.002], [hi, 0.048, 0.026], phase))
+            .unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut seq = Sequence::new(&s, 1, 1, Output::default()).unwrap();
+    let mut persistent = 0;
+    let mut last = std::collections::HashSet::new();
+    let mut min_radius = f32::MAX;
+    let mut max_radius = 0_f32;
+    for _ in 0..14 {
+        let count = s.step_frame().unwrap().liquid.unwrap().whitewater_count;
+        let drops = s.read_whitewater().unwrap();
+        assert_eq!(count as usize, drops.len());
+        let mut keys = std::collections::HashSet::new();
+        for p in drops {
+            let key = (p.meta[3] as usize, p.meta[2].to_bits());
+            assert!(key.0 < 12345 && keys.insert(key));
+            persistent += usize::from(last.contains(&key));
+            if p.vel_kind[3] != 0. {
+                min_radius = min_radius.min(p.meta[0]);
+                max_radius = max_radius.max(p.meta[0]);
+            }
+        }
+        last = keys;
+    }
+    assert!(persistent > 1000);
+    assert!((0.0000798..0.00009).contains(&min_radius));
+    assert!((0.0004..=0.0004502).contains(&max_radius));
+    let live = seq
+        .capture(&mut s, Layer::Liquid, 1, Some(dir.path()))
+        .unwrap()
+        .unwrap();
+    seq.capture(&mut s, Layer::Spray, 1, Some(dir.path()))
+        .unwrap();
+    seq.seal(dir.path()).unwrap();
+    let seq = Sequence::open(dir.path()).unwrap();
+    let surface = seq.load(dir.path(), Layer::Liquid, 1).unwrap();
+    assert_eq!(live.scalars, surface.scalars);
+    let field = |key| &surface.scalars.iter().find(|c| c.0 == key).unwrap().1;
+    let sss = field("mix_subsurface");
+    let red = field("mix_color_r");
+    let blue = field("mix_color_b");
+    assert!(sss.iter().any(|&v| v < 0.001) && sss.iter().any(|&v| v > 0.359));
+    // The front must contain a warm intermediate, not additive grey.
+    assert!(
+        sss.iter()
+            .enumerate()
+            .any(|(i, &v)| (0.12..0.24).contains(&v)
+                && red[i] > 2. * blue[i]
+                && red[i] > 0.13
+                && red[i] < 0.5)
+    );
+    eprintln!(
+        "packed microbubble spectrum {:.4}..{:.4} mm, {persistent} continuous samples",
+        min_radius * 1000.,
+        max_radius * 1000.
+    );
+}
+
+/// More vacancies than primary markers: a fixed group-to-slot mapping
+/// would strand the last third of this pool even while rejecting births.
+#[test]
+#[ignore = "hardware capacity test: one million live records, not allocated slots"]
+fn million_active_secondaries() {
+    let mut d = DomainConfig {
+        resolution: [160, 96, 48],
+        domain_min: [-0.4, -0.24, 0.],
+        domain_max: [0.4, 0.24, 0.24],
+        fps: 120.,
+        ..Default::default()
+    };
+    LiquidRecipe::resolve(None,json!({
+        "preset":"water", "narrow_band":true, "max_particles":1_700_000,
+        "surface_particles_per_cell":6,"viscosity_iters":2,"flip_ratio":0.55,
+        "whitewater":{"enabled":true,"max_particles":1_000_000,"radius_max_m":0.0018,"velocity_threshold":2.1},
+        "foam":{"enabled":true,"trapped_air_rate":380.,"nucleation_rate":750.,
+          "bubble_radius_mm":0.45,"clumping":0.84,"crest_threshold":0.38,
+          "edge_affinity":1.6,"edge_shear_threshold":0.52,"dissolve_rate_s":1.7}
+    })).unwrap().apply(&mut d);
+    let mut s = FluidSession::new();
+    s.init_domain(d).unwrap();
+    let mut pool = block("source0", [-0.39, -0.23, 0.003], [0.39, 0.23, 0.053], None);
+    pool.jitter = 0.72;
+    s.add_emitter(pool).unwrap();
+    for _ in 0..45 {
+        if s.step_frame().unwrap().liquid.unwrap().whitewater_count == 1_000_000 {
+            let drops = s.read_whitewater().unwrap();
+            assert_eq!(drops.len(), 1_000_000);
+            for (slot, p) in drops.iter().enumerate() {
+                assert_eq!(p.meta[3] as usize, slot);
+                assert!(p.pos_life[3] > 0. && p.vel_kind.iter().all(|x| x.is_finite()));
+            }
+            return;
+        }
+    }
+    panic!("one-million pool never filled");
+}

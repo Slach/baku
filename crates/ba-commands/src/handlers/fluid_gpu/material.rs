@@ -51,6 +51,7 @@ fn socket_output(node: R, name: &str) -> Result<R, String> {
 #[derive(Clone)]
 struct Variant {
     mixed: bool,
+    phase_sss: bool,
     foam: Option<ba_fluid_gpu::FoamConfig>,
     legacy: bool,
 }
@@ -59,6 +60,7 @@ impl Variant {
     fn legacy() -> Self {
         Self {
             mixed: false,
+            phase_sss: false,
             foam: None,
             legacy: true,
         }
@@ -67,6 +69,7 @@ impl Variant {
     fn from_sequence(seq: &Sequence) -> Self {
         Self {
             mixed: seq.mixed,
+            phase_sss: seq.phase_sss,
             foam: seq.foam,
             legacy: seq.legacy_foam(),
         }
@@ -220,6 +223,22 @@ fn surface_detail(
         let ior = attribute("mix_ior", 480.)?;
         link(tree, ior, 2, input(bsdf, "IOR")?)?;
         mixed_trans = Some(attribute("mix_transmission", 300.)?);
+        if variant.phase_sss {
+            // Subsurface belongs to the transported material. The carrier
+            // can remain completely clear outside the mixing front.
+            link(
+                tree,
+                attribute("mix_subsurface", 160.)?,
+                2,
+                input(bsdf, "Subsurface Weight")?,
+            )?;
+            input(bsdf, "Subsurface Scale")?.write(
+                "default_value",
+                Arg::Num(0.001 / f64::from(scale.max(1e-6))),
+            )?;
+            input(bsdf, "Subsurface Radius")?
+                .write("default_value", Arg::Array(&[1.0, 0.76, 0.49]))?;
+        }
     }
 
     if let Some(foam) = variant.foam.as_ref() {
@@ -321,6 +340,8 @@ fn dielectric(look: &BeerLambertLiquidShader, variant: &Variant) -> Result<R, St
     };
     let revision = if variant.is_legacy() {
         "v4"
+    } else if variant.phase_sss {
+        "v8"
     } else if variant.foam.is_some() {
         "v7"
     } else {
@@ -536,7 +557,7 @@ pub(super) fn resolved_look(seq: &Sequence) -> Result<BeerLambertLiquidShader, S
 fn film_material(foam: ba_fluid_gpu::FoamConfig) -> Result<R, String> {
     let materials = R::data()?.ptr("materials")?;
     let digest = blake3::hash(&serde_json::to_vec(&foam.tint).map_err(|e| e.to_string())?).to_hex();
-    let name = format!("BA V8 film · {}", &digest[..16]);
+    let name = format!("BA V9 film · {}", &digest[..16]);
     if let Some(mat) = materials.named(&name)?
         && tagged(mat, &name)
     {
@@ -552,11 +573,11 @@ fn film_material(foam: ba_fluid_gpu::FoamConfig) -> Result<R, String> {
     let [r, g, b] = foam.tint;
     input(film, "Base Color")?.write("default_value", Arg::Array(&[r, g, b, 1.]))?;
     for (key, value) in [
-        ("Roughness", 0.17),
+        ("Roughness", 0.049),
         ("Specular IOR Level", 1.),
         ("IOR", 1.333),
-        ("Coat Weight", 0.32),
-        ("Coat Roughness", 0.04),
+        ("Coat Weight", 0.54),
+        ("Coat Roughness", 0.027),
         ("Thin Film IOR", 1.38),
     ] {
         input(film, key)?.write("default_value", Arg::Num(value))?;
@@ -583,11 +604,11 @@ fn film_material(foam: ba_fluid_gpu::FoamConfig) -> Result<R, String> {
     weight
         .ptr("inputs")?
         .at(1)?
-        .write("default_value", Arg::Num(0.68))?;
+        .write("default_value", Arg::Num(1.75))?;
     weight
         .ptr("inputs")?
         .at(2)?
-        .write("default_value", Arg::Num(0.018))?;
+        .write("default_value", Arg::Num(0.085))?;
     let mix = node(tree, "ShaderNodeMixShader", 0., 160.)?;
     for (i, src) in [weight, clear, film].into_iter().enumerate() {
         link(tree, src, 0, mix.ptr("inputs")?.at(i)?)?;
@@ -611,7 +632,7 @@ fn froth_volume(foam: ba_fluid_gpu::FoamConfig, pitch: f32) -> Result<R, String>
     let materials = R::data()?.ptr("materials")?;
     let digest =
         blake3::hash(&serde_json::to_vec(&(foam.tint, pitch)).map_err(|e| e.to_string())?).to_hex();
-    let name = format!("BA V9 mist · {}", &digest[..16]);
+    let name = format!("BA V10 mist · {}", &digest[..16]);
     if let Some(mat) = materials.named(&name)?
         && tagged(mat, &name)
     {
@@ -633,7 +654,7 @@ fn froth_volume(foam: ba_fluid_gpu::FoamConfig, pitch: f32) -> Result<R, String>
     )?;
     gain.ptr("inputs")?
         .at(1)?
-        .write("default_value", Arg::Num((0.19 / pitch).into()))?;
+        .write("default_value", Arg::Num((0.115 / pitch).into()))?;
     link(tree, gain, 0, input(scatter, "Density")?)?;
     input(scatter, "Anisotropy")?.write("default_value", Arg::Num(0.36))?;
     link(tree, scatter, 0, input(output, "Volume")?)?;
@@ -693,8 +714,10 @@ impl Materials {
                             return Err("invalid foam grid pitch".into());
                         }
                         let filtered = seq.filtered_drops();
-                        let pitch = if filtered {
+                        let pitch = if seq.fine_foam() {
                             foam.voxel_pitch(dx)
+                        } else if filtered {
+                            2. * foam.voxel_pitch(dx)
                         } else {
                             (0.28 * dx).max(0.00075 * foam.bubble_radius_mm)
                         };

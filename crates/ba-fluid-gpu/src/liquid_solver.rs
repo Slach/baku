@@ -92,15 +92,14 @@ const MIN_STORAGE_BUFFERS: u32 = 8;
 
 /// Bytes per particle, derived from the WGSL layout (5 x `vec4<f32>`).
 const PARTICLE_STRIDE: u64 = size_of::<GpuParticle>() as u64;
-// Keep the public 48-byte cache ABI. Only the device keeps a fourth
-// vector: advected density, clearance, lifetime envelope, film fraction.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+// See packed_drop.wgsl. The public 48-byte cache ABI is unchanged.
+type PackedDrop = [u32; 6];
+pub(crate) const WHITEWATER_STRIDE: u64 = size_of::<PackedDrop>() as u64;
+
 struct TrackedDrop {
     drop: GpuWhitewater,
     optical: [f32; 4],
 }
-pub(crate) const WHITEWATER_STRIDE: u64 = size_of::<TrackedDrop>() as u64;
 /// Bytes per `vec2<u32>` Morton key.
 const KEY_STRIDE: u64 = 8;
 
@@ -112,7 +111,7 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const _: () = assert!(WORKGROUP_SIZE == 64);
 const _: () = assert!(GRID_WORKGROUP_SIZE == 128);
 const _: () = assert!(PARTICLE_STRIDE == 80);
-const _: () = assert!(WHITEWATER_STRIDE == 64);
+const _: () = assert!(WHITEWATER_STRIDE == 24);
 
 /// Per-frame timing, occupancy and health reported by
 /// [`GpuLiquidSolver::step_frame`].
@@ -323,6 +322,7 @@ pub struct GpuLiquidSolver {
     pressure_initialized: bool,
     last_max_speed: f32,
     last_stats: StepStats,
+    drop_time: f32,
 }
 
 impl GpuLiquidSolver {
@@ -715,6 +715,7 @@ impl GpuLiquidSolver {
             pressure_initialized: false,
             last_max_speed: 0.0,
             last_stats: StepStats::default(),
+            drop_time: 0.,
         };
         solver.reset()?;
         Ok(solver)
@@ -1008,6 +1009,7 @@ impl GpuLiquidSolver {
         };
         self.last_max_speed = max_speed;
         self.last_stats = stats;
+        self.drop_time = time_s + frame_dt;
         Ok(stats)
     }
 
@@ -1062,6 +1064,7 @@ impl GpuLiquidSolver {
         self.pressure_initialized = false;
         self.last_max_speed = 0.0;
         self.last_stats = StepStats::default();
+        self.drop_time = 0.;
         Ok(())
     }
 
@@ -1092,6 +1095,66 @@ impl GpuLiquidSolver {
         Ok(self.live_drops()?.map(|p| p.drop).collect())
     }
 
+    fn radius_limit(&self) -> f32 {
+        (0.36 * self.dx)
+            .min(self.liquid.whitewater.radius_max_m)
+            .max(1e-5)
+    }
+
+    fn unpack_drop(&self, slot: usize, p: PackedDrop) -> Option<TrackedDrop> {
+        let [x, y, z, vxy, vzt, birth] = p;
+        if vzt >> 16 == 0 {
+            return None;
+        }
+        let half = |bits: u32| half::f16::from_bits(bits as u16).to_f32();
+        let cap = self.liquid.whitewater.lifetime_s;
+        let duration = half(vzt >> 16);
+        let lifetime = if duration < 0. {
+            cap
+        } else {
+            duration.min(cap)
+        };
+        let born = f32::from_bits(birth);
+        let age = (self.drop_time - born).max(0.);
+        let life = lifetime - age;
+        if life <= 0. {
+            return None;
+        }
+        let dt = self.domain.frame_dt();
+        let smooth = |t: f32| {
+            let u = t.clamp(0., 1.);
+            u * u * (3. - 2. * u)
+        };
+        let fade = smooth(age / (6. * dt)) * smooth(life / (12. * dt));
+        let position = |i: usize| {
+            let cell = (p[i] & 0xfffff) as f32 * (self.dims[i] as f32 / 1048575.);
+            self.domain.domain_min[i] + self.dx * cell
+        };
+        Some(TrackedDrop {
+            drop: GpuWhitewater {
+                pos_life: [position(0), position(1), position(2), life],
+                vel_kind: [
+                    half(vxy),
+                    half(vxy >> 16),
+                    half(vzt),
+                    ((x >> 27) & 3) as f32,
+                ],
+                meta: [
+                    (z >> 20) as f32 * (self.radius_limit() / 4095.),
+                    lifetime,
+                    born,
+                    slot as f32,
+                ],
+            },
+            optical: [
+                ((x >> 20) & 127) as f32 / 127.,
+                ((y >> 20) & 511) as f32 * (self.dx / 128.),
+                fade,
+                ((x >> 29) | ((y >> 29) << 3)) as f32 / 63.,
+            ],
+        })
+    }
+
     fn live_drops(&self) -> FluidResult<impl Iterator<Item = TrackedDrop>> {
         let count = if self.last_stats.whitewater_count == 0 {
             0
@@ -1102,11 +1165,12 @@ impl GpuLiquidSolver {
             vec![]
         } else {
             self.ctx
-                .read_buffer_typed::<TrackedDrop>(&self.whitewater, count)?
+                .read_buffer_typed::<PackedDrop>(&self.whitewater, count)?
         };
         Ok(values
             .into_iter()
-            .filter(|p| p.drop.pos_life[3] > 0. && p.drop.pos_life[3].is_finite()))
+            .enumerate()
+            .filter_map(|(slot, p)| self.unpack_drop(slot, p)))
     }
 
     pub(crate) fn optical_drops(
@@ -1126,11 +1190,11 @@ impl GpuLiquidSolver {
             let dense = coverage.clamp(0., 1.);
             // Isolated menisci scatter through the film shader. Fade in
             // volumetric support only as the advected density accumulates.
-            let t = ((dense - 0.14) / 0.47).clamp(0., 1.);
+            let t = ((dense - 0.2) / 0.5).clamp(0., 1.);
             let support =
-                (1.65 * r + self.dx * 0.82 * dense).min(4. * pitch) * t * t * (3. - 2. * t);
+                (0.92 * r + self.dx * 0.16 * dense).min(4. * pitch) * t * t * (3. - 2. * t);
             fog.push((support * envelope * fraction).min((clear - 3.0 * pitch).max(0.)));
-            film.push((r * envelope * (1. - 0.83 * dense * fraction)).min(clear));
+            film.push((r * envelope * (1. - 0.10 * dense * fraction)).min(clear));
             limit.push(clear);
             points.push(p.drop);
         }
@@ -1171,6 +1235,20 @@ impl GpuLiquidSolver {
         ((frame_dt / dt_cfl).ceil() as u32).max(self.domain.min_substeps)
     }
 
+    // Capillary coupling is slower than the CFL-limited velocity kick.
+    // Resolve it at least once per frame, at <= 1/120 s intervals when possible.
+    fn cluster_interval(&self, step: u32, steps: u32) -> u32 {
+        if !self.liquid.uses_foam() || self.liquid.foam.clumping <= 0. {
+            return 0;
+        }
+        let period = ((steps as f32 * self.domain.fps / 120.).floor() as u32).clamp(1, steps);
+        if step + 1 == steps || (step + 1).is_multiple_of(period) {
+            step % period + 1
+        } else {
+            0
+        }
+    }
+
     /// Writes the three `GpuSimParams` slots of every substep:
     ///   slot 0: exact substep (with bit 16 set on the final substep for distinct stuck count)
     ///   slot 1: Red-Black viscosity parity 0 (red)
@@ -1182,7 +1260,8 @@ impl GpuLiquidSolver {
         for substep in 0..substeps {
             let base = substep as usize * 3 * stride;
             params.extra[0] = time_s + dt * substep as f32;
-            let last = u32::from(substep + 1 == substeps) << 16;
+            let last = (u32::from(substep + 1 == substeps) << 16)
+                | (self.cluster_interval(substep, substeps) << 17);
             for (slot, code) in [substep | last, 0, 1].into_iter().enumerate() {
                 params.bounds_flags[1] = code;
                 let start = base + slot * stride;
@@ -1309,6 +1388,7 @@ impl GpuLiquidSolver {
             ],
             bounds_flags: [
                 self.closed_mask
+                    | (u32::from(self.last_stats.whitewater_rejected > 0) << 9)
                     | if self.collider_count == 0 && !self.cpu_band {
                         1 << 8
                     } else {
@@ -1535,6 +1615,13 @@ impl GpuLiquidSolver {
             self.face_dims[2].max(1),
         );
         let particles = flat_groups(self.particle_count, GRID_WORKGROUP_SIZE);
+        let cluster_groups = flat_groups(
+            self.dims
+                .map(|d| d.next_multiple_of(2))
+                .into_iter()
+                .product(),
+            128,
+        );
         let whitewater = (
             self.whitewater_capacity.div_ceil(WORKGROUP_SIZE).max(1),
             1,
@@ -1693,14 +1780,14 @@ impl GpuLiquidSolver {
                 );
             }
             if let Some(secondary) = &self.pipelines.secondary {
-                if self.liquid.foam.enabled && self.liquid.foam.clumping > 0. {
+                if self.cluster_interval(substep, substeps) != 0 {
                     let bind = &self.binds.whitewater[sim_index];
                     dispatch(
                         &mut pass,
                         "clear foam population",
                         &secondary.cluster_clear,
                         bind,
-                        flat_groups(self.cells, 128),
+                        cluster_groups,
                     );
                     dispatch(
                         &mut pass,
@@ -1726,17 +1813,22 @@ impl GpuLiquidSolver {
                 );
             }
 
-            dispatch(
-                &mut pass,
-                "liquid-shared-drift",
-                &self.pipelines.advect,
-                &self.binds.collider[sim_index],
-                flat_groups(
-                    self.particle_count.max(self.whitewater_capacity),
-                    GRID_WORKGROUP_SIZE,
-                ),
-            );
-
+            if self.whitewater_capacity != 0
+                || self.palette.mixed()
+                || self.collider_count != 0
+                || self.cpu_band
+            {
+                dispatch(
+                    &mut pass,
+                    "liquid-shared-drift",
+                    &self.pipelines.advect,
+                    &self.binds.collider[sim_index],
+                    flat_groups(
+                        self.particle_count.max(self.whitewater_capacity),
+                        GRID_WORKGROUP_SIZE,
+                    ),
+                );
+            }
             // The final drift has finished. Grid scratch is dead until
             // rebalance. Advect history even on frames skipped by export.
             if substep + 1 == substeps
@@ -1749,7 +1841,7 @@ impl GpuLiquidSolver {
                     "clear optical grid",
                     &sec.cluster_clear,
                     bind,
-                    flat_groups(self.cells, 128),
+                    cluster_groups,
                 );
                 dispatch(
                     &mut pass,

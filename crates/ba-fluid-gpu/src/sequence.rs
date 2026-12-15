@@ -32,7 +32,8 @@ pub const MANIFEST: &str = "sequence.json";
 // samples. Older manifests have counts for the previous tessellator.
 // V5 adds a checked adjacent liquid scalar sidecar and mixing/foam settings.
 // V7 stores filtered optical support separately from physical radii.
-const VERSION: u32 = 7;
+// V8 halves the sparse scattering pitch and carries per-phase SSS.
+const VERSION: u32 = 8;
 const DROP_FIELDS: [&str; 3] = ["film_radius", "fog_radius", "wall_limit"];
 const SCALAR_MAGIC: [u8; 4] = *b"BSAT";
 const SCALAR_VERSION: u32 = 1;
@@ -40,7 +41,7 @@ const MAX_SCALAR_COLUMNS: usize = 32;
 
 /// Liquid point attributes whose names are also part of the persisted
 /// sidecar format. Aliases are accepted when reading existing takes.
-const LIQUID_SCALARS: [&str; 15] = [
+const LIQUID_SCALARS: [&str; 16] = [
     "mix_color_r",
     "mix_color_g",
     "mix_color_b",
@@ -51,6 +52,7 @@ const LIQUID_SCALARS: [&str; 15] = [
     "mix_ior",
     "mix_transmission",
     "mix_metallic",
+    "mix_subsurface",
     "foam_density",
     "foam_edge",
     "foam_age",
@@ -425,6 +427,9 @@ pub struct Sequence {
     /// Surface component mixing is active for this solve.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mixed: bool,
+    /// Per-phase scattering is enabled by a phase subsurface override.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub phase_sss: bool,
     /// Frozen foam generator settings when foam is enabled under whitewater.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foam: Option<crate::FoamConfig>,
@@ -481,7 +486,8 @@ impl Sequence {
             .ok_or_else(|| FluidError::InvalidState("missing fluid domain".into()))?;
         let film = session.film_config();
         let water = session.water_config();
-        let mixed = crate::phase::Palette::new(domain, session.liquid_emitters())?.mixed();
+        let palette = crate::phase::Palette::new(domain, session.liquid_emitters())?;
+        let mixed = palette.mixed();
         let foam = domain.liquid.uses_foam().then_some(domain.liquid.foam);
         let receivers = if session.sheet_only() {
             &[][..]
@@ -573,11 +579,16 @@ impl Sequence {
             auto_material: Some(true),
             receivers: receivers.to_vec(),
             mixed,
+            phase_sss: palette.phase_sss,
             foam,
             layers,
         };
         seq.steps()?;
         Ok(seq)
+    }
+
+    pub fn fine_foam(&self) -> bool {
+        self.version >= 8
     }
 
     pub fn filtered_drops(&self) -> bool {
@@ -608,6 +619,9 @@ impl Sequence {
         }
         if layer == Layer::Liquid {
             if self.mixed {
+                if self.phase_sss {
+                    attrs.push("mix_subsurface");
+                }
                 attrs.extend([
                     "mix_color",
                     "mix_absorption",
@@ -917,7 +931,7 @@ impl Sequence {
     }
 
     fn validate(&self) -> FluidResult<()> {
-        if !matches!(self.version, 1 | 3 | 4 | 5 | 6 | VERSION) || self.layers.is_empty() {
+        if !matches!(self.version, 1 | 3 | 4 | 5 | 6 | 7 | VERSION) || self.layers.is_empty() {
             return Err(invalid("unknown or empty fluid sequence"));
         }
         if let Some(cfg) = &self.foam {

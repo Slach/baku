@@ -1,7 +1,7 @@
-// ba script crates/ba-fluid-gpu/examples/whitewater.js --params '{"shot":"espresso"}' --root "$PWD"
+// ba script crates/ba-fluid-gpu/examples/whitewater.js --params '{"shot":"latte"}' --root "$PWD"
 // Each recipe bakes a FLIP surface and a spray track. Load BOTH for playback.
 // Distances in metres; the source clock is independent of the presentation fps.
-const shot = params.shot ?? "espresso";
+const shot = params.shot ?? "latte";
 const emitters = [];
 const colliders = [];
 
@@ -45,10 +45,10 @@ function beer() {
   return {
     resolution: [72, 72, 128], domain_max: [0.054, 0.054, 0.192], preroll: 24, fps: 122,
     rest_density: 1010, viscosity: 0.0027, mixing_rate: 0.45, flip_ratio: 0.25,
-    whitewater: { enabled: true, max_particles: 320000, velocity_threshold: 1.86, radius_max_m: 0.00053 },
+    whitewater: { enabled: true, max_particles: 1000000, velocity_threshold: 1.86, radius_max_m: 0.00045 },
     foam: {
-      nucleation_rate: 38, trapped_air_rate: 47, edge_affinity: 2.2, edge_shear_threshold: 0.16,
-      crest_threshold: 0.12, clumping: 0.83, bubble_radius_mm: 0.51, dissolve_rate_s: 0.54,
+      nucleation_rate: 105, trapped_air_rate: 112, edge_affinity: 2.2, edge_shear_threshold: 0.16,
+      crest_threshold: 0.12, clumping: 0.83, bubble_radius_mm: 0.45, dissolve_rate_s: 0.54,
       tint: [1, 0.966, 0.884],
     },
     optics: {
@@ -59,38 +59,52 @@ function beer() {
   };
 }
 
-function espresso() {
-  glass(0.0413, 0.067);
-  const crema = {
-    rest_density: 940, viscosity: 0.045, color: [0.64, 0.267, 0.055],
-    absorption: [12, 36, 115], roughness: 0.21, transmission_weight: 0.065,
-  };
-  // Inscribe non-overlapping fills inside the circular collision proxy.
-  for (let j = 0; j < 4; j++) {
-    const x = (j - 2) * 0.018;
-    const y = Math.sqrt(0.039 ** 2 - Math.max(x * x, (x + 0.018) ** 2));
-    source({ Box: { min: [x, -y, 0.001], max: [x + 0.018, y, 0.035] } });
+function latte() {
+  glass(0.0413, 0.077);
+  const fps = 148;
+  const frames = 36;
+  for (let i = 0; i < 5; i++) {
+    const x = (i - 2.5) * 0.015;
+    const y = Math.sqrt(0.039 ** 2 - Math.max(x * x, (x + 0.015) ** 2));
+    emitters.push({
+      id: `espresso${i}`, shape: { Box: { min: [x, -y, 0.001], max: [x + 0.015, y, 0.033] } },
+      particles_per_cell: 4, jitter: 0.23, start_frame: 0, initial_velocity: [0, -x * 3, 0],
+    });
   }
-  source({ Box: { min: [-0.028, -0.004, 0.036], max: [0.028, 0.022, 0.04] } },
-    [-0.15, -0.018, 0], crema);
-  // Switch the phase at the inlet. All subsequent transport is in the volume.
-  const spout = [-0.0125, 0.005, 0.096];
-  const velocity = [-0.065, -0.382, -0.96];
-  jet(spout, velocity, 0.0044, 0, 6, crema);
-  jet(spout, velocity, 0.0044, 7, 92);
+  const milk = {
+    preset: "milk", rest_density: 930, viscosity: 0.025, shear_thinning_index: 1, yield_stress: 0,
+    color: [0.97, 0.94, 0.88], absorption: [0.7, 1.4, 2.8], roughness: 0.14,
+    transmission_weight: 0.045, subsurface: 0.36, ior: 1.345,
+  };
+  // High, narrow stream first; lower the steel lip and slow the jet
+  // for the bloom. Only the inlet is keyed. No placement after emission.
+  for (let f = 0; f <= frames; f++) {
+    if (f > 0 && f <= 7) continue;
+    const u = Math.max(0, Math.min(1, (f - 7) / 17));
+    const t = u * u * (3 - 2 * u);
+    const tip = [-0.017 + 0.021 * t, -0.004 + 0.01 * t, 0.082 - 0.035 * t];
+    const direction = [0.35 - 0.22 * t, 0.185 - 0.33 * t, -0.69 + 0.37 * t];
+    const origin = tip.map((x, j) => x - direction[j] / fps);
+    const radius = 0.0047 + 0.0002 * t;
+    emitters.push({
+      id: `milk${f}`, shape: { Jet: { origin, direction, radius } }, phase: milk,
+      initial_velocity: direction, particles_per_cell: 5, jitter: 0.6,
+      continuous: true, start_frame: f, end_frame: Math.max(f, 7),
+    });
+  }
   return {
-    resolution: [72, 72, 72], domain_max: [0.054, 0.054, 0.108], preroll: 19, fps: 137,
-    rest_density: 1005, viscosity: 0.002, mixing_rate: 0.23, flip_ratio: 0.51,
-    whitewater: { enabled: true, max_particles: 190000, velocity_threshold: 1.86, radius_max_m: 0.00053 },
+    frames, fps, preroll: 56, resolution: [88, 88, 88], domain_max: [0.055, 0.055, 0.11],
+    max_particles: 1850000, viscosity_iters: 5, output_object: "Latte",
+    rest_density: 1005, viscosity: 0.0018, mixing_rate: 9.5, flip_ratio: 0.32,
+    whitewater: { enabled: true, max_particles: 280000, velocity_threshold: 1.85, radius_max_m: 0.00028 },
     foam: {
-      trapped_air_rate: 26, edge_affinity: 0.4, edge_shear_threshold: 0.16,
-      crest_threshold: 0.38, clumping: 0.83, bubble_radius_mm: 0.231, dissolve_rate_s: 0.54,
-      tint: [0.88, 0.52, 0.19],
+      trapped_air_rate: 155, edge_affinity: 0.18, crest_threshold: 0.29, clumping: 0.79,
+      bubble_radius_mm: 0.22, dissolve_rate_s: 1.2, tint: [0.97, 0.94, 0.88],
     },
     optics: {
-      base_color: [0.084, 0.017, 0.003, 1], absorption: [65, 175, 300], roughness: 0.14,
-      transmission_weight: 0.24, volume_scatter_density: 2, foam_strength: 0.12,
-      micro_ripple_strength: 0.012,
+      base_color: [0.06, 0.018, 0.005, 1], absorption: [48, 146, 250], roughness: 0.03,
+      transmission_weight: 0.41, volume_scatter_density: 0.5, foam_strength: 0.28,
+      micro_ripple_strength: 0.006,
     },
   };
 }
@@ -103,12 +117,12 @@ function plunge() {
   jet([-0.114, 0.024, 0.308], [0.58, -0.27, -3.3], 0.02, 0, 62, fresh);
   jet([-0.137, -0.022, 0.308], [0.55, 0.11, -3.15], 0.016, 0, 55, fresh);
   return {
-    resolution: [128, 64, 84], domain_max: [0.24, 0.12, 0.315], preroll: 9, fps: 142,
+    resolution: [128, 64, 84], domain_max: [0.24, 0.12, 0.315], preroll: 12, fps: 142, max_particles: 3200000,
     rest_density: 1025, viscosity: 0.001, viscosity_iters: 2, mixing_rate: 0.36, flip_ratio: 0.62,
-    whitewater: { enabled: true, max_particles: 350000, velocity_threshold: 2.05, radius_max_m: 0.0015 },
+    whitewater: { enabled: true, max_particles: 1000000, velocity_threshold: 1.6, radius_max_m: 0.0015 },
     foam: {
-      trapped_air_rate: 123, edge_affinity: 0.25, edge_shear_threshold: 0.32,
-      crest_threshold: 0.26, clumping: 0.77, bubble_radius_mm: 1.12, dissolve_rate_s: 1.8,
+      trapped_air_rate: 580, edge_affinity: 1.25, edge_shear_threshold: 0.32,
+      crest_threshold: 0.26, clumping: 0.77, bubble_radius_mm: 0.45, dissolve_rate_s: 1.8,
     },
     optics: { absorption: [3, 0.77, 0.39], foam_strength: 0.78, micro_ripple_strength: 0.072 },
   };
@@ -149,12 +163,12 @@ function marble() {
   };
 }
 
-const recipes = { beer, espresso, plunge, marble };
-if (!Object.hasOwn(recipes, shot)) throw Error("Choose beer, espresso, plunge or marble");
+const recipes = { beer, latte, plunge, marble };
+if (!Object.hasOwn(recipes, shot)) throw Error("Choose beer, latte, plunge or marble");
 const config = recipes[shot]();
 const [x, y] = config.domain_max;
 return ba.fluid.solve({
-  preset: "water", frames: 40, domain_min: [-x, -y, 0], emitters, colliders,
+  preset: "water", frames: 36, domain_min: [-x, -y, 0], emitters, colliders,
   narrow_band: true, max_particles: 1900000, surface_particles_per_cell: 6,
   meshing: { surface_scale: 2 }, viscosity_iters: 4, receivers: [], playback: "none",
   sequence_dir: params.cache ?? shot, output_object: "Flow", ...config,

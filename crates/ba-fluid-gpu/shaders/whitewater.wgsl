@@ -25,15 +25,12 @@ struct GpuSimParams {
   foam_b: vec4<f32>,
 };
 
-struct GpuWhitewater {
-  pos_life: vec4<f32>,
-  vel_kind: vec4<f32>,
-  extra_meta: vec4<f32>,
-  optical: vec4<f32>,
-};
+fn radius_limit()->f32{
+  return max(1e-5,min(0.36*params.domain_min_dx.w,params.witness_max.w));
+}
 
 @group(0) @binding(0) var<uniform> params: GpuSimParams;
-@group(0) @binding(1) var<storage, read_write> whitewater: array<GpuWhitewater>;
+@group(0) @binding(1) var<storage, read_write> whitewater: array<PackedDrop>;
 @group(0) @binding(2) var<storage, read> grid_vel: array<vec4<f32>>;
 struct Primary {
   pos_mass: vec4<f32>, vel_vol: vec4<f32>, c0_wet: vec4<f32>, c1_age: vec4<f32>, c2_flags: vec4<f32>,
@@ -50,13 +47,17 @@ struct Primary {
 @compute @workgroup_size(128)
 fn clear_clusters(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
   let i = gid.x + gid.y*128u*ng.x;
-  let d = params.grid_dims.xyz;
-  if (i < d.x*d.y*d.z) {
+  if (i < arrayLength(&population)/8u) {
     for (var j=0u; j<8u; j++) { atomicStore(&population[i*8u+j],0u); }
   }
 }
 fn cluster_index(c: vec3<u32>) -> u32 {
-  return 8u*(c.x + params.grid_dims.x * (c.y + params.grid_dims.y*c.z));
+  // Direct Morton buckets inside each 2³ brick. The MAC scratch has
+  // (n+1) sites per dimension, including padding for odd resolutions.
+  let b = c>>vec3<u32>(1u);
+  let d = (params.grid_dims.xyz+1u)>>vec3<u32>(1u);
+  let morton=(c.x&1u)|((c.y&1u)<<1u)|((c.z&1u)<<2u);
+  return 8u*(morton+8u*(b.x+d.x*(b.y+d.y*b.z)));
 }
 fn unpack_site(bits: u32) -> vec3<f32> {
   let p = vec3<u32>(bits,bits>>7u,bits>>14u) & vec3<u32>(127u);
@@ -67,18 +68,19 @@ fn unpack_site(bits: u32) -> vec3<f32> {
 fn deposit_clusters(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= u32(params.whitewater_cfg.w)) { return; }
   let w = whitewater[gid.x];
-  if (w.pos_life.w <= 0.0 || w.vel_kind.w != 1.0) { return; }
+  if (!drop_live(w) || drop_kind(w)!=1.0) { return; }
   let inv = params.domain_max_inv_dx.w;
-  let g = (w.pos_life.xyz-params.domain_min_dx.xyz)*inv;
+  let g = drop_cell(w,params.grid_dims.xyz);
   let c = min(vec3<u32>(g),params.grid_dims.xyz-vec3<u32>(1u));
   let p = vec3<u32>(clamp((g-vec3<f32>(c))*128.0,vec3<f32>(0.0),vec3<f32>(127.0)));
   let h = hash32(gid.x);
-  let r = u32(clamp(round(w.extra_meta.x*inv*160.0),1.0,63.0));
+  let r = u32(clamp(round(drop_radius(w,radius_limit())*inv*160.0),1.0,63.0));
   let packed = p.x | (p.y<<7u) | (p.z<<14u) | (r<<21u) | (h & 0xf8000000u);
   let base = cluster_index(c);
   // Stable winners independent of wavefront order, even at saturation.
   atomicMax(&population[base + h%7u], packed);
-  if ((h&31u)==0u) { atomicMax(&population[base+7u],packed); }
+  // Elected samples and their occupancy are consumed after this dispatch.
+  atomicOr(&population[base+7u],1u<<(h%7u));
 }
 
 // Local pressure and longer-range capillarity. The sparse, advected
@@ -92,19 +94,17 @@ fn raft(c: vec3<u32>, g: vec3<f32>, radius: f32, normal: vec3<f32>) -> vec3<f32>
     if (any(q>=params.grid_dims.xyz)) { continue; }
     let base = cluster_index(q);
     let delta = vec3<f32>(q)-g;
-    let seed = atomicLoad(&population[base+7u]);
-    if (seed != 0u) {
-      let v = delta + unpack_site(seed);
-      let d = length(v);
-      if (d > 0.008) { force -= 1.8*(1.0-smoothstep(0.0,1.0,d))*v/d; }
-    }
     let gap = max(abs(delta+0.5)-0.5,vec3<f32>(0.0));
-    if (dot(gap,gap)>0.49) { continue; }
-    for (var j=0u;j<7u;j++) {
+    if (dot(gap,gap)>1.0) { continue; }
+    var occupied = atomicLoad(&population[base+7u]);
+    while(occupied!=0u){
+      let j=firstTrailingBit(occupied);
+      occupied &= occupied-1u;
       let site = atomicLoad(&population[base+j]);
-      if (site==0u) { continue; }
       let v = delta + unpack_site(site);
       let d = length(v);
+      // One hash class supplies the travelling void seeds.
+      if ((site>>27u)==0u && d>0.008) { force-=1.8*(1.0-smoothstep(0.0,1.0,d))*v/d; }
       // Reject self (max quantisation error sqrt(3)/256) and opposite sheets.
       if (d<=0.008 || d>=0.70 || abs(dot(v,normal))>0.32) { continue; }
       let contact = min(0.54,radius+f32((site>>21u)&63u)/160.0);
@@ -140,7 +140,7 @@ fn interface_sample(g: vec3<f32>) -> vec4<f32> {
 // Inverse CDF of a continuous broken power law about a 1 mm crossover.
 // The exponents describe entrained air, not ballistic spray.
 fn bubble_spectrum(u: f32, high: f32) -> f32 {
-  let lo = min(0.00015,0.22*high);
+  let lo = select(min(0.00015,0.22*high),min(0.00008,high),high<=0.000451);
   let knee = min(0.001,high);
   let fine = 2.0*(sqrt(knee/lo)-1.0);
   let coarse = (3.0/7.0)*(1.0-pow(knee/high,7.0/3.0));
@@ -172,17 +172,17 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (slot >= u32(params.whitewater_cfg.w)) { return; }
   let dt = params.gravity_dt.w;
   let w = whitewater[slot];
-  if (w.pos_life.w <= 0.0) { return; }
+  if (!drop_live(w)) { return; }
   let foam_enabled = params.foam_b.w > 0.0;
   let clump = clamp(params.foam_b.y, 0.0, 1.0);
-  let old_kind = w.vel_kind.w;
-  var lifetime = w.extra_meta.y;
-  var life = w.pos_life.w - dt;
-  var v = w.vel_kind.xyz;
+  let old_kind = drop_kind(w);
+  var lifetime = drop_lifetime(w,params.extra.w);
+  var life = lifetime - (params.extra.x-w.birth+dt);
+  var v = drop_velocity(w);
   var kind = old_kind;
-  var radius = w.extra_meta.x;
+  var radius = drop_radius(w,radius_limit());
   let n = params.grid_dims.xyz;
-  let g = (w.pos_life.xyz - params.domain_min_dx.xyz) * params.domain_max_inv_dx.w;
+  let g = drop_cell(w,n);
   let c = vec3<u32>(clamp(floor(g), vec3<f32>(0.0), vec3<f32>(n) - vec3<f32>(1.0)));
   let fx = n.x + 1u;
   let fxy = fx * (n.y + 1u);
@@ -198,7 +198,7 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
     let overburden=interface_sample(g+vertical*1.6).w;
     mass=max(mass,smoothstep(0.4,0.8,overburden));
   }
-  let age = w.extra_meta.y - life;
+  let age = lifetime - life;
   let dx = params.domain_min_dx.w;
   let bubble_max = clamp(params.foam_b.w*0.001,1e-5,max(1e-5,min(0.36*dx,params.witness_max.w)));
   let foam_life = clamp(1.0 / max(params.foam_b.z, 1e-5), 0.05, 30.0);
@@ -221,16 +221,21 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
         lifetime = age + life;
       }
       radius = min(bubble_max, radius * (1.0 + 0.12 * clump));
-    } else if (kind == 1.0 && mass < 0.025 && dot(v,v)>0.25) {
-      kind = 0.0;
-      radius *= 0.68;
+    } else if (kind == 1.0 && mass < 0.025) {
+      // A detached film has no raft to support it. Check below the
+      // interface before releasing it as a ballistic droplet, including
+      // slow parcels that would otherwise hang in air and scatter light.
+      if (interface_sample(g-1.3*vertical).w<0.08 || dot(v,v)>0.25) {
+        kind = 0.0;
+        radius *= 0.68;
+      }
     }
     if (kind == 1.0 && mass > 0.99) { kind = 2.0; }
   } else if (mass > 0.68 && age > 0.04) {
     life = 0.0;
   }
   if (life <= 0.0) {
-    whitewater[slot].pos_life.w = 0.0;
+    whitewater[slot].vz_time=0u;
     return;
   }
   if (kind == 0.0) {
@@ -267,24 +272,23 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (CARBONATED && dot(normal,up)>0.0) {
         // Repulsive pressure in packed rafts balances the interface
         // spring. Vary support with local carried area, not world height.
-        let packed=w.optical.x;
+        let packed=drop_density(w);
         let support=interface_sample(g-up*(1.0+packed)).w;
         let lift=packed*smoothstep(0.12,0.8,support);
         drift+=up*dx*(62.0*lift);
       }
-      if (clump>0.0) {
-        drift += 30.0*dx*clump*raft(c,g,radius/dx,normal);
-      }
       v = mix(v, flow + drift, 1.0 - exp(-105.0 * dt));
+      // Integrate the slower tangent relaxation on its own clock. Both
+      // the surface constraint and the swept drift still run every CFL step.
+      let interval=params.bounds_flags.y>>17u;
+      if (interval!=0u) {
+        v += (1.0-exp(-105.0*dt*f32(interval)))*30.0*dx*clump*raft(c,g,radius/dx,normal);
+      }
     } else {
       v = mix(v, flow + drift, 1.0 - exp(-32.0 * dt));
     }
   }
-  whitewater[slot].pos_life.w = life;
-  whitewater[slot].vel_kind = vec4<f32>(v, kind);
-  if (foam_enabled) {
-    whitewater[slot].extra_meta = vec4<f32>(radius, lifetime, w.extra_meta.z, w.extra_meta.w);
-  }
+  whitewater[slot]=set_motion(w,v,kind,radius,radius_limit(),lifetime,params.extra.w);
 }
 
 // Deterministic 64-slot free lists. A ballot using portable shared words
@@ -301,17 +305,26 @@ fn nth_set(bits: u32, n: u32) -> u32 {
 @compute @workgroup_size(64)
 fn spawn_whitewater(@builtin(global_invocation_id) gid: vec3<u32>,
                     @builtin(local_invocation_index) lane: u32,
+                    @builtin(workgroup_id) group:vec3<u32>,
                     @builtin(num_workgroups) groups: vec3<u32>) {
   let cap = u32(params.whitewater_cfg.w);
+  let count = params.grid_dims.w;
+  if (group.x*64u>=count){return;}
+  let tick = hash32(params.bounds_flags.z * 2891336453u + (params.bounds_flags.y & 65535u) * 277803737u);
+  // When fewer primaries than slots submit births, the same blocks
+  // can saturate while other blocks never see a request. Rotate the
+  // vacancy ballot after a rejection. Never move a live record.
+  var base=group.x*64u;
+  if((params.bounds_flags.x&512u)!=0u && count<cap){
+    base=64u*((group.x+tick%groups.x)%groups.x);
+  }
   let word = lane / 32u;
   let bit = 1u << (lane & 31u);
-  if (gid.x < cap && whitewater[gid.x].pos_life.w <= 0.0) { atomicOr(&vacancies[word], bit); }
+  if (base+lane < cap && !drop_live(whitewater[base+lane])) { atomicOr(&vacancies[word], bit); }
   workgroupBarrier();
   let free0 = atomicLoad(&vacancies[0]);
   let free1 = atomicLoad(&vacancies[1]);
   let available = countOneBits(free0) + countOneBits(free1);
-  let count = params.grid_dims.w;
-  let tick = hash32(params.bounds_flags.z * 2891336453u + (params.bounds_flags.y & 65535u) * 277803737u);
   var used = 0u;
   for (var start = 0u; start < count; start += groups.x * 64u) {
     if (lane < 2u) { atomicStore(&requests[lane], 0u); }
@@ -325,7 +338,7 @@ fn spawn_whitewater(@builtin(global_invocation_id) gid: vec3<u32>,
     let hi = atomicLoad(&requests[1]);
     let rank = used + select(countOneBits(lo & (bit - 1u)), countOneBits(lo) + countOneBits(hi & (bit - 1u)), word == 1u);
     if (wants && rank < available) {
-      var slot = gid.x - lane;
+      var slot = base;
       if (rank < countOneBits(free0)) { slot += nth_set(free0, rank); }
       else { slot += 32u + nth_set(free1, rank - countOneBits(free0)); }
       let p = particles[pid];
@@ -365,11 +378,14 @@ fn spawn_whitewater(@builtin(global_invocation_id) gid: vec3<u32>,
       let vel = p.vel_vol.xyz + (rand - vec3<f32>(0.5)) * (select(0.08,0.35,kind==0.0) * speed);
       // Birth at the pre-drift parent inside its collision skin. Newborn
       // and parent then receive exactly one swept drift.
-      whitewater[slot] = GpuWhitewater(
-        vec4<f32>(p.pos_mass.xyz, max(0.0, lifetime - params.gravity_dt.w)),
-        vec4<f32>(vel, kind),
-        vec4<f32>(radius, lifetime, params.extra.x, f32(slot)),
-        vec4<f32>(0.0,0.0,0.0,select(0.0,1.0,kind==1.0)));
+      var record:PackedDrop;
+      record.birth=params.extra.x;
+      if(kind==1.0){record.x=7u<<29u; record.y=7u<<29u;}
+      let g=(p.pos_mass.xyz-params.domain_min_dx.xyz)*params.domain_max_inv_dx.w;
+      record=set_position(record,g,params.grid_dims.xyz);
+      if(lifetime>params.gravity_dt.w){
+        whitewater[slot]=set_motion(record,vel,kind,radius,radius_limit(),lifetime,params.extra.w);
+      }
     }
     used += countOneBits(lo) + countOneBits(hi);
     workgroupBarrier();
@@ -396,21 +412,23 @@ fn splat_history(@builtin(global_invocation_id) gid:vec3<u32>){
   let i=gid.x;
   if (i>=u32(params.whitewater_cfg.w)){return;}
   let w=whitewater[i];
-  if (w.pos_life.w<=0.0){return;}
+  if (!drop_live(w)){return;}
   let frame_dt=params.gravity_dt.w*f32(1u+(params.bounds_flags.y&65535u));
-  let age=max(0.0,w.extra_meta.y-w.pos_life.w);
-  let fade=smoothstep(0.0,6.0*frame_dt,age)*smoothstep(0.0,12.0*frame_dt,w.pos_life.w);
-  let film=mix(w.optical.w,select(0.0,1.0,w.vel_kind.w==1.0),0.35);
-  whitewater[i].optical.z=fade;
-  whitewater[i].optical.w=film;
-  if (film<0.001){return;}
-  let g=(w.pos_life.xyz-params.domain_min_dx.xyz)*params.domain_max_inv_dx.w-0.5;
-  let r=w.extra_meta.x*params.domain_max_inv_dx.w;
+  let age=params.extra.x-w.birth+params.gravity_dt.w;
+  let fade=drop_fade(age,drop_lifetime(w,params.extra.w),frame_dt);
+  var bits=u32(round(63.0*mix(drop_fraction(w),select(0.0,1.0,drop_kind(w)==1.0),0.35)));
+  if (drop_kind(w)!=1.0 && bits<=1u) {bits=0u;}
+  whitewater[i].x=(w.x&0x1fffffffu)|(bits<<29u);
+  whitewater[i].y=(w.y&0x1fffffffu)|((bits>>3u)<<29u);
+  if (bits==0u){return;}
+  let film=f32(bits)/63.0;
+  let g=drop_cell(w,params.grid_dims.xyz)-0.5;
+  let r=drop_radius(w,radius_limit())*params.domain_max_inv_dx.w;
   for(var k=0u;k<8u;k++){
     let a=stencil(g,k);
     let weight=f32(a.y)*film*fade;
     atomicAdd(&population[a.x],u32(round(weight*min(1.0,20.0*r*r))));
-    atomicAdd(&population[a.x+1u],u32(round(weight*w.optical.x)));
+    atomicAdd(&population[a.x+1u],u32(round(weight*drop_density(w))));
     atomicAdd(&population[a.x+2u],u32(round(weight)));
   }
 }
@@ -420,8 +438,8 @@ fn gather_history(@builtin(global_invocation_id) gid:vec3<u32>){
   let i=gid.x;
   if (i>=u32(params.whitewater_cfg.w)){return;}
   let w=whitewater[i];
-  if (w.pos_life.w<=0.0 || w.optical.w<0.001){return;}
-  let g=(w.pos_life.xyz-params.domain_min_dx.xyz)*params.domain_max_inv_dx.w-0.5;
+  if (!drop_live(w) || drop_fraction(w)==0.0){return;}
+  let g=drop_cell(w,params.grid_dims.xyz)-0.5;
   var density=0.0;
   for(var k=0u;k<8u;k++){
     let a=stencil(g,k);
@@ -429,5 +447,5 @@ fn gather_history(@builtin(global_invocation_id) gid:vec3<u32>){
     let history=f32(atomicLoad(&population[a.x+1u]))/max(1.0,f32(atomicLoad(&population[a.x+2u])));
     density+=f32(a.y)*mix(history,now,0.32)/4096.0;
   }
-  whitewater[i].optical.x=clamp(density,0.0,1.0);
+  whitewater[i].x=(w.x&~(127u<<20u))|(u32(round(127.0*clamp(density,0.0,1.0)))<<20u);
 }
