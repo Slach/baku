@@ -24,6 +24,7 @@
 // device) plus pure-Rust imaging; no Python is involved.
 
 mod views;
+pub mod window;
 use super::render_console::{self, run_captured};
 use crate::{CommandContext, HandlerRegistry};
 use ba_imaging::sequence::{frame_from_file_name, wildcard_match};
@@ -2517,6 +2518,9 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     };
     let attach = get_str(params, "attach")?.unwrap_or("full");
     ensure_parent(&out)?;
+    let mut exr_receipt = None;
+    let border = window::border(eng);
+    let crop = rna_bool(eng, "scene.render.use_crop_to_border") == Some(true);
     let (image, render_ms, bytes, encoded) = if format == "PNG" {
         let (image, res) = render_frame_rgba(
             eng,
@@ -2553,6 +2557,14 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         // Checked before the rename: the private file is discarded with `temp`, and the caller's
         // existing output is untouched.
         check_freestyle_script_error()?;
+        if format == "OPEN_EXR" {
+            let canvas =
+                [width, height].map(|x| (i64::from(x) * i64::from(percentage) / 100).max(1) as u32);
+            exr_receipt =
+                Some(window::receipt(&temp.0, canvas, border, crop).map_err(|e| {
+                    io_err(format!("EXR receipt: {e}"), "Check the render border.")
+                })?);
+        }
         ba_protocol::platform::replace_file(&temp.0, &out).map_err(|e| {
             io_err(
                 format!(
@@ -2704,6 +2716,9 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "stats": stats,
         "warnings": cpu_warning.iter().collect::<Vec<_>>(),
     });
+    if let Some(Value::Object(fields)) = exr_receipt {
+        result.as_object_mut().unwrap().extend(fields);
+    }
     if let Some(reason) = cpu_warning {
         result["device_fallback_reason"] = json!(reason);
     }

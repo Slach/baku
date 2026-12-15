@@ -18,7 +18,7 @@ use std::{
     io::Cursor,
 };
 
-const BLOCK: usize = 24_000;
+pub(crate) const BLOCK: usize = 24_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SoundProof {
@@ -139,7 +139,7 @@ pub(crate) fn wave_length(file: &std::path::Path) -> Result<u64> {
     Ok(reader.duration().into())
 }
 
-fn wave(project: &Project, s: &Stem) -> Result<Vec<f32>> {
+pub(crate) fn wave(project: &Project, s: &Stem) -> Result<Vec<f32>> {
     let bytes = fs::read(project.media(&s.source)?)?;
     ensure!(sha256(&bytes) == s.sha256, "changed WAV: {}", s.id);
     decode_wave(&bytes)

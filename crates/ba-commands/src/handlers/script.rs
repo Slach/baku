@@ -1804,6 +1804,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             vec![
                 ("bpy", [BPY, FS].concat()),
                 ("mathutils", MATHUTILS.to_string()),
+                ("blood_motion", include_str!("blood_motion.js").to_owned()),
                 (
                     "bpy_extras.object_utils",
                     BPY_EXTRAS_OBJECT_UTILS.to_string(),
@@ -8094,7 +8095,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // program, not the framework it called.
         matches!(
             file,
-            "bpy" | "mathutils" | "bl_ops" | "bpy_extras.object_utils" | "fs"
+            "bpy" | "mathutils" | "blood_motion" | "bl_ops" | "bpy_extras.object_utils" | "fs"
         ) || file.starts_with("std:")
     }
 

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+exr.workspace = true
 ba-frames = { path = "../ba-frames" }
 ba-imaging = { path = "../ba-imaging" }
 serde.workspace = true

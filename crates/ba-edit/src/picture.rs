@@ -66,6 +66,15 @@ impl<'a> Cut<'a> {
         t: &'a Timeline,
         render: &mut Renderer<'_>,
     ) -> Result<Self> {
+        Self::resolve(project, t, render, false)
+    }
+
+    pub(crate) fn resolve(
+        project: &'a Project,
+        t: &'a Timeline,
+        render: &mut Renderer<'_>,
+        handles: bool,
+    ) -> Result<Self> {
         let spans = t.spans()?;
         let mut images = BTreeMap::new();
         let mut needed: BTreeMap<&str, BTreeSet<i32>> = BTreeMap::new();
@@ -97,8 +106,12 @@ impl<'a> Cut<'a> {
             .transpose()?;
         let mut sources = BTreeMap::new();
         for (name, times) in needed {
-            let times: Vec<_> = times.into_iter().collect();
             let take = t.selected(name)?;
+            let times: Vec<_> = if handles {
+                (take.available[0]..take.available[1]).collect()
+            } else {
+                times.into_iter().collect()
+            };
             let reel = match &take.source {
                 Source::Reel { index } => {
                     let reel: crate::reel::Reel = project.get_page("reels", index)?;
@@ -159,7 +172,11 @@ impl<'a> Cut<'a> {
     fn cell(&self, i: usize, f: u32) -> Result<Cell<'_>> {
         let clip = &self.timeline.clips[i];
         let source = clip.source_at(f)?;
-        Ok(match &self.timeline.selected(&clip.shot)?.source {
+        self.source_cell(&clip.shot, source)
+    }
+
+    fn source_cell(&self, shot: &str, source: i32) -> Result<Cell<'_>> {
+        Ok(match &self.timeline.selected(shot)?.source {
             Source::Solid { rgb } => Cell::Solid(*rgb),
             Source::Image { asset_hash, .. } => Cell::Image(&self.images[asset_hash]),
             Source::Card {
@@ -173,7 +190,7 @@ impl<'a> Cut<'a> {
                 *background,
                 blink.map(|[a, b]| (a..b).contains(&source)),
             ),
-            _ => Cell::Plate(&self.plates[&clip.shot][&source]),
+            _ => Cell::Plate(&self.plates[shot][&source]),
         })
     }
 
@@ -205,7 +222,19 @@ impl<'a> Cut<'a> {
         Ok((id, ordered))
     }
 
-    fn image(&self, s: Span, frame: u32, v: Video) -> Result<RgbImage> {
+    pub(crate) fn spans(&self) -> &[Span] {
+        &self.spans
+    }
+
+    pub(crate) fn source_image(&self, shot: &str, source: i32) -> Result<RgbImage> {
+        let mut image = self
+            .source_cell(shot, source)?
+            .draw(self.project, self.timeline.canvas)?;
+        paint::grade(&mut image, self.timeline.grade);
+        Ok(image)
+    }
+
+    pub(crate) fn image(&self, s: Span, frame: u32, v: Video) -> Result<RgbImage> {
         let draw = |idx| {
             self.cell(idx, frame)?
                 .draw(self.project, self.timeline.canvas)

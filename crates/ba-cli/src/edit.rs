@@ -8,12 +8,22 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+const EXPORT_HELP: &str =
+    "ba edit export --project DIR|project.json --blood-motion DIR/edit.json [--rev N]
+Write the active cut to a new file; keep its adjacent baku-* folder with it.
+Includes full selected takes, graded ZIP HALF plates, joins, holds and source events.
+Render scene handles to the shared store first. Even 16..7680 px, 1..100000 frames.
+Stereo 48 kHz PCM24 stems include fades, automation and ducking before mastering.
+Positive start_offset_samples seeks into the WAV; negative delays playback.";
 const USAGE: &str = "Usage: ba edit <action> [flags]
 Actions: conform, init, summary, get (show), apply, undo, redo, snapshot.save, snapshot.restore,
-  snapshot.diff, deltas, build, verify, sheet, index
+  snapshot.diff, deltas, build, verify, sheet, index, export
 Flags: --project DIR|project.json (.), --rev N, --id KEY, --ops JSON|@FILE|-, --args JSON|@FILE|-,
   --rate NUM/DEN, --size WxH, --range START:END, --timeline JSON|@FILE|-, --limit N, --after N,
   --cursor TOKEN, --shot ID, --sequence NAME, --media ID, --scene ID, --name LABEL, --other LABEL
+Blood Motion: ba edit export --project reel --blood-motion out/edit.json [--rev N]
+  New edit + adjacent media folder. Selected takes with handles, picture-clock cuts,
+  baked joins/retimes, events and post-duck pre-master stereo PCM24 WAVs. See ba edit help export.
 Native audio: ba edit help mix (stem.set + mastering.set; see below)
 Examples:
   ba edit conform --project reel --args '{\"clips\":[{\"images\":\"frames/*.png\",\"hold_frames\":12}],\"audio\":{\"path\":\"track.wav\",\"fade_out_ms\":25}}'
@@ -56,6 +66,7 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
         "" | "help" | "-h" | "--help" => return Ok(None),
         "show" => "get".to_string(),
         "conform" => "build".to_string(),
+        "export" => action,
         a if ba_edit::ACTIONS.contains(&a) => action,
         other => return Err(bad(format!("unknown edit action '{other}'"))),
     };
@@ -86,7 +97,13 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
         }
         i += 1;
     }
+    let blood = if action == "export" {
+        flags.remove("blood-motion").map(|p| expand_home(&p))
+    } else {
+        None
+    };
     let mut args = json!({
+        "blood_motion":blood,
         "ops": flags.remove("ops").map(|v| json_arg(&v, "ops")).transpose()?,
         "timeline": flags.remove("timeline").map(|v| json_arg(&v, "timeline")).transpose()?,
         "rate": flags.remove("rate").map(|v| pair(&v, '/', "rate")).transpose()?,
@@ -185,6 +202,13 @@ pub(crate) fn run(globals: &Globals, tokens: &[String]) -> i32 {
         out::print_text(ba_edit::MIX_HELP);
         return 0;
     }
+    if let [help, topic] = tokens
+        && help == "help"
+        && topic == "export"
+    {
+        out::print_text(EXPORT_HELP);
+        return 0;
+    }
     let result = match request(tokens) {
         Ok(None) => {
             out::print_text(USAGE);
@@ -199,7 +223,25 @@ pub(crate) fn run(globals: &Globals, tokens: &[String]) -> i32 {
                 out::print_error(&err, globals.pretty);
                 return err.exit;
             }
-            ba_edit::request(&project, input).map_err(failure)
+            if input["action"] == "export" {
+                match input["args"]["blood_motion"].as_str() {
+                    Some(path)
+                        if input["args"].as_object().is_some_and(|a| a.len() == 1)
+                            && input.get("id").is_none() =>
+                    {
+                        ba_edit::Project::open(project)
+                            .and_then(|p| {
+                                p.export_blood_motion(Path::new(path), input["rev"].as_u64())
+                            })
+                            .map_err(failure)
+                    }
+                    _ => Err(bad(
+                        "export requires --blood-motion DIR/edit.json and accepts --project and --rev",
+                    )),
+                }
+            } else {
+                ba_edit::request(&project, input).map_err(failure)
+            }
         }
         Err(error) => Err(error),
     };

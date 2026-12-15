@@ -239,6 +239,22 @@ edit
   --rev N --id KEY --ops '[...]' (atomic, replayed by id), then ba edit build --project reel.
   ba edit help <op> prints one operation's example. MCP: ba mcp --edit DIR adds the edit tool.
   Its build action accepts args.conform with the same cut object.
+  Blood Motion: ba edit export --project reel --blood-motion out/edit.json [--rev N]
+  Keep edit.json with its baku-* directory. The active cut uses the exact picture rate, ZIP HALF
+  EXRs and stereo 48 kHz PCM24 stems (post-duck, before mastering). sources.json maps cuts to
+  selected shot take.json files with handles. The assembled take.json carries record events and
+  audio. Render all scene handles to the shared store first. New output only; ba edit help export.
+  For 3D passes in script.run, use a fresh root, set Cycles and import from "blood_motion":
+    import {importCamera, renderTake} from "blood_motion";
+    importCamera(JSON.parse(fs.read("solve.json"))); // solved bm.camera/1, key each absolute frame
+    return await renderTake({range:[1,3],rate:[30000,1001],passes:["beauty","shadow_mult","indirect_add"]});
+  For radial camera-move supply {map:cameraMapReceipt} as importCamera's second argument, then
+  warp the padded pinhole EXRs with that camera-map. renderPass("normal",{frame:1,path}) encodes
+  linear XY about 0.5; "stmap" exports UV+coverage in FLOAT32; "aov.Name" uses an existing AOV.
+  OPEN_EXR receipts: inclusive file dataWindow/displayWindow, Blender border [xmin,ymin,xmax,ymax]
+  from bottom left and gate render_window [x,y,w,h] from top left. For crops feed ROLE.windows.json
+  to motion project warp-exr. Live: prepareLive(["beauty","shadow_mult"]) before session.save
+  configures full-gate HALF and named compositor groups. Linear import-take needs plate or --plate.
   Native film mix (ba edit help mix). Use ba edit alone, including inspection. No Python, ffprobe, external mixer or manual project-file edits.
   NEVER rm -rf an existing ba edit project between retakes. Keep project.json, history and caches.
   For WAV length and levels: ba edit get --project reel --args '{"wav":"music.wav"}'

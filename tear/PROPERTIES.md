@@ -318,3 +318,9 @@ length projection, swept segment checks and repeatable output on one device.
   posed triangle clearance. These are fixture properties. Run the hardware
   tests and `follow` on real posed curves separately; neither a synthetic
   image scan nor one passing guide certifies a groom.
+
+### Blood Motion interchange
+- **P-BM-1**: Blender border edges reproject to the same gate after top-left EXR placement.
+- **P-BM-2**: fractional cuts, source events and signed sample seeks survive PCM24 export.
+- **M-BM** (`script`): import off-axis cameras amid live scene changes; project a known world point through Blender's evaluated gate.
+- **M-EDIT-5**: after retimes, repeats, swaps and history changes, every exported event and the printed stem match the independent cut and gain model.

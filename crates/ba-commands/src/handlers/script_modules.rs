@@ -1,6 +1,6 @@
 //! script.run's modules: psychoscript-std's module system (static and dynamic imports, live
 //! bindings, one instance of each module per run) over ba's [`Loader`]. The builtins "bpy",
-//! "mathutils", "bpy_extras.object_utils" and "bl_ops" are compiled once per process and shared by
+//! "mathutils", "blood_motion", "bpy_extras.object_utils" and "bl_ops" are compiled once per process and shared by
 //! every run (their compiled form is an immutable `Arc` in psychoscript); every other specifier
 //! names a file under the module paths, read through [`Files`] (read-only, confined to the paths,
 //! cached by path, size and modification time, and read with a hard byte bound) with ba's

@@ -216,6 +216,20 @@ Only when several agents build one production; a single agent needs none of this
 - `ba wait --as <role> [--job <session>:<job_id>]` is the only way to wait for another agent: it blocks, spending no turns, until work is assigned to you, someone notes your task, its needs are done, the named job ends, or a task you created is done, blocked or in review. Never poll or sleep.
 - `ba status` is the shared state: open tasks, latest artifacts (STALE marked), running jobs, GPU slots and queue. Answer status questions from it.
 
+## Blood Motion interchange
+
+- **Cut:** `ba edit export --project reel --blood-motion out/edit.json [--rev N]`. Use a new path and copy the adjacent `baku-*` folder with it. `sources.json` indexes the selected shot takes and original cuts; `take.json` opens the assembled picture and sound. The exact rate, cut positions and events travel with EXR plates; joins and retimes use the sampled pictures. Render scene handles first. Fades, pan and ducking are printed into stereo 48 kHz PCM24 stems; the master stays in `ba edit build`. Positive sample offsets seek, negative offsets delay. Check with `motion project validate out/edit.json`.
+- **Solved 3D camera and passes:** set a fresh script root containing the solve, use Cycles and run:
+
+```js
+import {importCamera, renderTake} from "blood_motion";
+const cam = importCamera(JSON.parse(fs.read("camera.json")));
+return await renderTake({range:[1,3], rate:[30000,1001], camera:"camera.json",
+  passes:["beauty","shadow_mult","indirect_add","normal","stmap"], render:{camera:cam.name,samples:32}});
+```
+
+The range is absolute, end exclusive. Supply a continuous valid solve; vertical shift uses horizontal gate width. For radial camera-move pass `{map:cameraMapReceipt}` to importCamera and use that map for redistortion. `renderPass(role,{frame,path})` also accepts `matte` or `aov.Name` (authored View Layer AOV). Existing same-name compositor groups override defaults. Use a shadow catcher receiver for shadow_mult; indirect_add is diffuse indirect. Normal encodes XY about 0.5; STMap uses bottom-left UV, B/A coverage, FLOAT32. Other passes are scene-linear RGBA HALF. For cropped renders, the take references local EXRs; feed `ROLE.windows.json` to `motion project warp-exr` to restore top-left gate placement. Linear import-take needs a plate or `--plate`. For live IPC run `prepareLive(["beauty","shadow_mult","indirect_add"])` before saving; it sets full-gate output and creates the named groups.
+
 ## Camera
 
 - **Inspect without adding a camera:** `await ba.render.frame({path,view:{location:[0,-5,2],target:[0,0,0],lens:50}})`. World-space XYZ, optional `up` (default +Z), `clip_start` and `clip_end`. Use `render.contact_sheet({path,views:[{label:"Hero",location,target,lens:50}, ...]})` for several angles.

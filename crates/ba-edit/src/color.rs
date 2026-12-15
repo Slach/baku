@@ -267,7 +267,7 @@ impl Luts {
     }
 }
 
-fn srgb_eotf(code: u8) -> f64 {
+pub(crate) fn srgb_eotf(code: u8) -> f64 {
     let v = code as f64 / 255.0;
     if v <= 0.040_45 {
         v / 12.92

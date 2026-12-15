@@ -9,6 +9,7 @@
 
 mod asset;
 mod blob;
+mod blood_motion;
 mod build;
 mod cache;
 mod catalog;

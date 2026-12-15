@@ -48,6 +48,11 @@ enum CompactKind {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Op {
+    CameraGate {
+        x: i32,
+        y: i32,
+        focal: i32,
+    },
     HandleChurn {
         keep: u8,
         churn: u8,
@@ -640,6 +645,17 @@ impl AppTest for ScriptTest {
     fn choices(&self, _app: &App, _ctx: &Ctx<St>) -> Vec<Choice<Op>> {
         vec![
             Choice::generated(
+                "camera_gate",
+                op(
+                    "CameraGate",
+                    vec![
+                        ("x", g::int(16, 80)),
+                        ("y", g::int(12, 52)),
+                        ("focal", g::int(48, 192)),
+                    ],
+                ),
+            ),
+            Choice::generated(
                 "handle_churn",
                 op(
                     "HandleChurn",
@@ -704,6 +720,40 @@ impl AppTest for ScriptTest {
     fn act(&self, app: &mut App, op: Op, ctx: &mut Ctx<St>) -> Result<Value, Failure> {
         ctx.state.steps_seen += 1;
         match op {
+            Op::CameraGate { x, y, focal } => {
+                // Repeated imports into a live scene, projected by Blender's
+                // own view_frame. Deliberately non-centred upright gate.
+                let code = r#"
+import {importCamera} from "blood_motion";
+import {world_to_camera_view} from "bpy_extras.object_utils";
+const cam=importCamera({version:1,type:"bm.camera/1",width:96,height:64,
+  focal_px:params.focal,principal_px:[params.x,params.y],
+  frames:[{frame:1,camera_to_world:[[1,0,0,3],[0,1,0,-2],[0,0,1,8],[0,0,0,1]]}]});
+const p=world_to_camera_view(C.scene,cam,Vector([4,-1,0]));
+return [96*p.x-0.5,64*(1-p.y)-0.5];
+"#;
+                let reply = app
+                    .c
+                    .call(
+                        "script.run",
+                        json!({"code":code,"params":{"x":x,"y":y,"focal":focal}}),
+                    )?
+                    .expect_ok("M-BM@camera")?;
+                let want = [
+                    f64::from(x) + f64::from(focal) / 8.,
+                    f64::from(y) - f64::from(focal) / 8.,
+                ];
+                for (i, v) in want.into_iter().enumerate() {
+                    check(
+                        "M-BM@projection",
+                        reply["result"][i]
+                            .as_f64()
+                            .is_some_and(|n| (n - v).abs() < 0.001),
+                        format!("wanted {want:?}, got {reply}"),
+                    )?;
+                }
+                Ok(reply)
+            }
             Op::HandleChurn { keep, churn } => self.run_handle_churn(app, keep, churn),
             Op::ConfineProbe { kind } => self.run_confine_probe(app, &kind),
             Op::AtomicRollback {

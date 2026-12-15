@@ -417,6 +417,19 @@ pub(crate) fn mix_with<'a>(
     len: usize,
     state: &mut MixState,
 ) -> Result<MixBlock> {
+    mix_tapped(stems, media, start, len, state, |_, _, _| Ok(()))
+}
+
+// Observe each post-fader stereo pair before summation. Detectors still see
+// all dialogue keys, even when printing stems to independent files.
+pub(crate) fn mix_tapped<'a>(
+    stems: &[Stem],
+    media: impl Fn(&Stem) -> Option<&'a [f32]>,
+    start: u64,
+    len: usize,
+    state: &mut MixState,
+    mut tap: impl FnMut(&Stem, u64, [f64; 2]) -> Result<()>,
+) -> Result<MixBlock> {
     if len == 0 {
         return Ok(MixBlock::default());
     }
@@ -518,6 +531,7 @@ pub(crate) fn mix_with<'a>(
             dl *= scale;
             dr *= scale;
             let o = (t - start) as usize * 2;
+            tap(s, t, [dl, dr])?;
             acc[o] += dl;
             acc[o + 1] += dr;
         }
