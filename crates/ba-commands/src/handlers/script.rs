@@ -160,7 +160,7 @@ pub fn max_heap_mb(params: &Value) -> u64 {
     params
         .get("max_heap_mb")
         .and_then(Value::as_u64)
-        .unwrap_or(1024)
+        .unwrap_or(4096)
         .max(1)
 }
 
@@ -175,12 +175,12 @@ pub fn max_result_mb(params: &Value) -> u64 {
 
 /// The cap on the objects the program holds live at once.
 pub fn max_objects(params: &Value) -> u64 {
-    engine_cap(params, "max_objects", 2_000_000)
+    engine_cap(params, "max_objects", 20_000_000)
 }
 
 /// The cap on the strings the program holds live at once.
 pub fn max_strings(params: &Value) -> u64 {
-    engine_cap(params, "max_strings", 4_000_000)
+    engine_cap(params, "max_strings", 24_000_000)
 }
 
 /// The cap on an array's length (and, times 8, an ArrayBuffer's bytes): a 4K RGBA buffer

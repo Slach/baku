@@ -220,6 +220,13 @@ fn build(entry: &Entry, output: &Path, device: Device) -> Result<Command> {
         arg(&mut args, &node);
     }
     if device == Device::Optix {
+        // Recent NVIDIA drivers ship the denoiser models outside libnvoptix.
+        let models = "/usr/share/nvidia/nvoptix.bin";
+        arg(&mut args, "--ro-bind-try");
+        arg(&mut args, models);
+        arg(&mut args, models);
+    }
+    if matches!(device, Device::Optix | Device::Cuda) {
         for icd in [
             "/etc/vulkan/icd.d/nvidia_icd.json",
             "/etc/vulkan/icd.d/nvidia_icd.x86_64.json",
@@ -261,7 +268,7 @@ fn build(entry: &Entry, output: &Path, device: Device) -> Result<Command> {
 
     arg(&mut args, "--clearenv");
     push_env(&mut args);
-    if device == Device::Optix {
+    if matches!(device, Device::Optix | Device::Cuda) {
         for value in ["--setenv", "CUDA_VISIBLE_DEVICES", "0"] {
             arg(&mut args, value);
         }
@@ -409,7 +416,7 @@ fn device_binds(device: Device) -> Result<Vec<PathBuf>> {
     if device == Device::Cpu {
         return Ok(Vec::new());
     }
-    if device != Device::Optix {
+    if !matches!(device, Device::Optix | Device::Cuda) {
         bail!("uncertified accelerator profile");
     }
     let mut paths = Vec::with_capacity(NVIDIA.len());
@@ -931,7 +938,7 @@ mod tests {
 
     #[test]
     fn uncertified_drivers_are_not_advertised() {
-        for device in [Device::Cuda, Device::Hip, Device::Oneapi, Device::Metal] {
+        for device in [Device::Hip, Device::Oneapi, Device::Metal] {
             assert!(!available(device), "{:?} must not be advertised", device);
         }
         let _ = available(Device::Cpu);

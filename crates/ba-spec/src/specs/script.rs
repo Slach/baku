@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 65536,
-                    "default": 1024,
+                    "default": 4096,
                     "description": "Cap on the program's reachable memory in MiB; the program stops when it is exceeded."
                 },
                 "max_result_mb": {
@@ -57,14 +57,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 4294967295u64,
-                    "default": 2000000,
+                    "default": 20000000,
                     "description": "Cap on the objects (arrays, plain objects, functions) the program holds live at once; the program stops when it is reached. Independent of max_heap_mb."
                 },
                 "max_strings": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 4294967295u64,
-                    "default": 4000000,
+                    "default": 24000000,
                     "description": "Cap on the strings the program holds live at once; the program stops when it is reached. Independent of max_heap_mb."
                 },
                 "max_array_length": {

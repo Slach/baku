@@ -271,7 +271,8 @@ pub(crate) struct Shared {
     state: Mutex<State>,
     dir: PathBuf,
     pub cohorts: Vec<Cohort>,
-    mixed: bool,
+    mixed_cpu: bool,
+    mixed_gpu: bool,
     pub changed: Notify,
     pub handshakes: Semaphore,
     pub check: Box<CheckGrant>,
@@ -301,7 +302,8 @@ impl Home {
             }),
             dir,
             cohorts,
-            mixed: false,
+            mixed_cpu: false,
+            mixed_gpu: false,
             changed: Notify::new(),
             handshakes: Semaphore::new(MAX_PEERS),
             check: Box::new(|_, _| true),
@@ -324,24 +326,35 @@ impl Home {
     pub fn with_mixed_profiles(mut self, enabled: bool) -> Self {
         Arc::get_mut(&mut self.0)
             .expect("configure before sharing")
-            .mixed = enabled;
+            .mixed_cpu = enabled;
+        self.with_mixed_gpu_profiles(enabled)
+    }
+
+    /// GPU sequence calibration can be enabled independently of CPU profiles.
+    pub fn with_mixed_gpu_profiles(mut self, enabled: bool) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("configure before sharing")
+            .mixed_gpu = enabled;
         self
     }
 
+    pub(crate) fn exact(&self, peer: Cohort, requested: Device) -> bool {
+        peer.device == requested && self.0.cohorts.contains(&peer)
+    }
+
     pub(crate) fn matches(&self, peer: Cohort, requested: Device) -> bool {
+        let mixed = if requested == Device::Cpu {
+            self.0.mixed_cpu
+        } else {
+            self.0.mixed_gpu
+        };
         self.0.cohorts.iter().any(|home| {
             home.device == requested
                 && (*home == peer
-                    || (self.0.mixed
+                    || (mixed
                         && peer.valid()
                         && home.abi == peer.abi
-                        && matches!(
-                            (home.device, peer.device),
-                            (Device::Optix, Device::Metal)
-                                | (Device::Metal, Device::Optix)
-                                | (Device::Cpu, Device::Cpu)
-                                | (Device::Metal, Device::Metal)
-                        )))
+                        && (home.device == Device::Cpu) == (peer.device == Device::Cpu)))
         })
     }
 
@@ -543,7 +556,7 @@ impl Home {
             && s.peers.get(&id).is_some_and(|p| {
                 p.owner == owner
                     && self.matches(p.cohort, run.spec.recipe.device)
-                    && (self.0.cohorts.contains(&p.cohort)
+                    && (self.exact(p.cohort, run.spec.recipe.device)
                         || run.spec.recipe.product == crate::Product::Sequence)
                     && p.conn.open()
             })
@@ -559,7 +572,7 @@ impl Home {
         let s = self.lock();
         s.peers.iter().any(|(id, p)| {
             p.state == "idle"
-                && (sequence || self.0.cohorts.contains(&p.cohort))
+                && (sequence || self.exact(p.cohort, device))
                 && self.matches(p.cohort, device)
                 && s.trust.allowed(*id, generation)
                 && p.conn.open()

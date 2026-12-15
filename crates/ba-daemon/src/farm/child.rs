@@ -366,6 +366,9 @@ fn ensure_backend(engine: &BlenderEngine, recipe: Recipe) -> Result<()> {
     if !engine.gpu_enabled() {
         bail!("a {requested} recipe needs a GPU, but the child came up GPU-free");
     }
+    // A GPU override can refer to a sealed copy whose saved device is CPU.
+    // Change only this disposable scene, after reload verification.
+    engine.rna_set_str("scene.cycles.device", "GPU")?;
     let (chosen, _) = activate_cycles_device(engine, requested)
         .with_context(|| format!("cannot activate the {requested} compute backend"))?;
     if chosen != requested {

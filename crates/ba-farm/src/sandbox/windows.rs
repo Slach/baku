@@ -79,12 +79,13 @@ const ALLOWED_ENV: &[&str] = &[
     "WINDIR",
 ];
 
-/// Fails closed unless this host can certify the requested device lane.
-///
-/// CPU is certified by the native containment tests. GPU stays unavailable until a contained
-/// driver/kernel probe exists.
+/// Candidates for the same restricted AppContainer. Worker credit requires a
+/// successful contained reference render on the exact requested device.
 pub fn available(device: Device) -> bool {
-    matches!(device, Device::Cpu)
+    matches!(
+        device,
+        Device::Cpu | Device::Optix | Device::Cuda | Device::Hip | Device::Oneapi
+    )
 }
 
 /// Opens the child's `out\frame.png` through an anchored, no-follow handle.

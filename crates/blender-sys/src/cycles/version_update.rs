@@ -30,7 +30,7 @@ struct Ver(i32, i32, i32);
 
 /// The identifier of a compute device type value (properties.py enum_compute_device_type).
 /// None for NONE, which lists no devices.
-fn compute_device_type_identifier(value: i32) -> Option<&'static str> {
+pub(super) fn compute_device_type_identifier(value: i32) -> Option<&'static str> {
     match value {
         1 => Some("CUDA"),
         3 => Some("OPTIX"),
@@ -99,7 +99,7 @@ extern "C" fn collect_device(
     });
 }
 
-extern "C" fn collect_entry(item: *const BaRnaPtr, ud: *mut c_void) {
+pub(super) extern "C" fn collect_entry(item: *const BaRnaPtr, ud: *mut c_void) {
     guarded("collect_entry", || {
         if item.is_null() || ud.is_null() {
             return;
@@ -239,7 +239,7 @@ fn custom_bake_remap(scene_ptr: &mut BaRnaPtr, cscene: &mut BaRnaPtr) {
     }
 }
 
-fn find_cycles_prefs() -> Option<BaRnaPtr> {
+pub(super) fn find_cycles_prefs() -> Option<BaRnaPtr> {
     struct FindCtx {
         found: Option<BaRnaPtr>,
     }

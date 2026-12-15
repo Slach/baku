@@ -286,7 +286,7 @@ impl Home {
                 continue;
             }
             let offer = Offer {
-                mixed: !self.0.cohorts.contains(&cohort),
+                mixed: !self.exact(cohort, r.spec.recipe.device),
                 source: r.bundle.digest,
                 relay: r.relay.clone(),
                 scope: Scope {

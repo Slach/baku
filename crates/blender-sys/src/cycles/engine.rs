@@ -203,9 +203,92 @@ pub(super) fn register() {
     }
 }
 
+/// Read the evaluated scene's device and the enabled preferences, not the OS,
+/// graphics API or the device originally requested by the submitting host.
+fn active_backend(cycles: &BaRnaPtr) -> &'static str {
+    use super::version_update::{collect_entry, compute_device_type_identifier, find_cycles_prefs};
+
+    if unsafe { ffi::ba_rnaptr_get_enum(cycles, c"device".as_ptr()) } == 0 {
+        return "CPU";
+    }
+    let Some(prefs) = find_cycles_prefs() else {
+        return "CPU";
+    };
+    let kind = unsafe { ffi::ba_rnaptr_get_enum(&prefs, c"compute_device_type".as_ptr()) };
+    let Some(backend) = compute_device_type_identifier(kind) else {
+        return "CPU";
+    };
+    let mut devices = Vec::<BaRnaPtr>::new();
+    unsafe {
+        ffi::ba_rnaptr_coll_foreach(
+            &prefs,
+            c"devices".as_ptr(),
+            collect_entry,
+            std::ptr::from_mut(&mut devices).cast(),
+        );
+    }
+    if devices.iter().any(|entry| unsafe {
+        ffi::ba_rnaptr_get_enum(entry, c"type".as_ptr()) == kind
+            && ffi::ba_rnaptr_get_bool(entry, c"use".as_ptr()) != 0
+    }) {
+        backend
+    } else {
+        "CPU"
+    }
+}
+
+static DENOISER_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Process-local count for render receipts, including callbacks on Blender threads.
+pub fn cycles_denoiser_changes() -> u64 {
+    DENOISER_CHANGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// Raw RNA values matter: the dynamic enum omits OPTIX on a Metal host.
+const OPTIX_DENOISER: i32 = 2;
+const OIDN_DENOISER: i32 = 4;
+
+fn needs_oidn(enabled: bool, denoiser: i32, backend: impl FnOnce() -> &'static str) -> bool {
+    enabled && denoiser == OPTIX_DENOISER && backend() != "OPTIX"
+}
+
+/// Only the depsgraph's evaluated copy is consumed by Cycles. Leave the original
+/// scene (including the bytes used for farm export and future saves) untouched.
+fn adapt_denoiser(scene: *mut c_void) {
+    if scene.is_null() {
+        return;
+    }
+    let mut ptr = BaRnaPtr::default();
+    let mut cycles = BaRnaPtr::default();
+    unsafe {
+        ffi::ba_rnaptr_id(scene, &mut ptr);
+        if ffi::ba_rnaptr_get_ptr(&ptr, c"cycles".as_ptr(), &mut cycles) == 0 {
+            return;
+        }
+        let enabled = ffi::ba_rnaptr_get_bool(&cycles, c"use_denoising".as_ptr()) != 0;
+        let denoiser = ffi::ba_rnaptr_get_enum(&cycles, c"denoiser".as_ptr());
+        if needs_oidn(enabled, denoiser, || active_backend(&cycles)) {
+            ffi::ba_rnaptr_set_enum(&mut cycles, c"denoiser".as_ptr(), OIDN_DENOISER);
+            DENOISER_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[test]
+fn only_enabled_optix_on_an_incompatible_backend_changes() {
+    for backend in ["CPU", "METAL", "HIP", "ONEAPI", "CUDA", "OPTIX"] {
+        assert_eq!(needs_oidn(true, 2, || backend), backend != "OPTIX");
+        assert!(!needs_oidn(false, 2, || backend));
+        for other in [0, 4, 8] {
+            assert!(!needs_oidn(true, other, || backend));
+        }
+    }
+}
+
 extern "C" fn engine_update(engine: *mut c_void, bmain: *mut c_void, depsgraph: *mut c_void) {
     guard("update", engine, || {
         let scene = unsafe { ffi::ba_depsgraph_scene(depsgraph) };
+        adapt_denoiser(scene);
         let lease = lease_of(engine);
         let session = session_or_create(&lease, || {
             let mut preview_osl = 0i32;

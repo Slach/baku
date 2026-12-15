@@ -55,12 +55,22 @@ fn serialized_cpu_sequence() -> Result<()> {
 #[test]
 #[ignore = "requires one team GPU token; serializes all GPU-holding children"]
 fn serialized_optix_sequence() -> Result<()> {
+    reserved_sequence(Device::Optix)
+}
+
+#[test]
+#[ignore = "requires one team GPU token; exercises the non-OptiX NVIDIA lane"]
+fn serialized_cuda_sequence() -> Result<()> {
+    reserved_sequence(Device::Cuda)
+}
+
+fn reserved_sequence(device: Device) -> Result<()> {
     ensure!(
         std::env::var("BAKU_GPU").as_deref() == Ok("1")
             || std::env::var("GATE4_TOKENS").as_deref() == Ok("2"),
         "reserve GPU before this test"
     );
-    sequence(Device::Optix)
+    sequence(device)
 }
 
 fn sequence(device: Device) -> Result<()> {
@@ -82,8 +92,8 @@ fn sequence(device: Device) -> Result<()> {
     );
     // The editor only creates a sealed fixture. Neither it nor the broker
     // owns a GPU. All pixels are computed under the one physical reservation.
-    let bytes = {
-        let engine = blender_sys::BlenderEngine::init_default(false)?;
+    let fixture = path.to_owned();
+    let bytes = blender_sys::shared_engine(move |engine| {
         engine.file_reset(256, 144, 4, 24)?;
         let mut state = ba_commands::SessionState::new("farm-physical");
         let mut cfg = BaConfig::default();
@@ -104,19 +114,24 @@ fn sequence(device: Device) -> Result<()> {
             C.scene.collection.objects.link(l);
             l.data.energy=800; l.location=[3,-2,4];
             return true;"#}),
-                &engine,
+                engine,
                 &mut state,
                 &mut cfg,
                 &specs,
             )
             .map_err(|e| anyhow::anyhow!(e.message))?;
         engine.rna_set_str("scene.render.engine", "CYCLES")?;
+        if device != Device::Cpu {
+            // Same NVIDIA-authored document for the native and translated lanes.
+            engine.rna_set_str("scene.cycles.denoiser", "OPTIX")?;
+            engine.rna_set_bool("scene.cycles.use_denoising", true)?;
+        }
         engine.rna_set_str(
             "scene.cycles.device",
             if device == Device::Cpu { "CPU" } else { "GPU" },
         )?;
-        ba_commands::render_export::seal(&engine, path).map_err(anyhow::Error::msg)?
-    };
+        ba_commands::render_export::seal(engine, &fixture).map_err(anyhow::Error::msg)
+    })?;
     let cfg = BaConfig {
         max_gpu_sessions: 1,
         gpu_slots: 1,

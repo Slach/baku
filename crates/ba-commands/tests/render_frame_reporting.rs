@@ -96,5 +96,35 @@ fn render_frame_reports_the_frame_it_wrote() {
     );
     assert_eq!(result["file_format"], "PNG");
 
+    // The numeric ID property is how an NVIDIA-authored file stores OptiX.
+    // Even where the enum item is hidden, render only the evaluated copy with OIDN.
+    use blender_sys::rna;
+    ok!(
+        "script.run",
+        json!({"code":"C.scene.cycles.use_denoising=true;"})
+    );
+    rna::begin().unwrap();
+    let cycles = rna::path_resolve(rna::root(1).unwrap(), "scene.cycles", false).unwrap();
+    eng.rna_idprop_set_typed((cycles.num as u64) >> 16, "denoiser", "int", "2")
+        .unwrap();
+    rna::end();
+    let translated = ok!(
+        "render.frame",
+        json!({"device":"CPU","file_format":"PNG","path":dir.join("oidn.png")})
+    );
+    assert!(
+        translated["warnings"]
+            .to_string()
+            .contains("OPENIMAGEDENOISE"),
+        "{translated}"
+    );
+    assert_eq!(
+        ok!(
+            "script.run",
+            json!({"code":"return C.scene.cycles.get('denoiser');"})
+        )["result"],
+        2
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

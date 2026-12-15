@@ -89,6 +89,7 @@ pub struct Worker<R> {
     spool: PathBuf,
     quota: Option<u64>,
     renderer: R,
+    probe_retry: bool,
     status: Mutex<Status>,
 }
 
@@ -119,6 +120,7 @@ impl<R: Renderer> Worker<R> {
             trust: Mutex::new(trust),
             cohort,
             renderer,
+            probe_retry: false,
             cache,
             spool,
             quota: None,
@@ -138,6 +140,39 @@ impl<R: Renderer> Worker<R> {
     pub fn with_scene_quota(mut self, bytes: Option<u64>) -> Self {
         self.quota = bytes;
         self
+    }
+
+    /// End the connection after a failed reference render if the local policy
+    /// has another backend to probe. Never change the device of a live lease.
+    pub fn with_probe_retry(mut self, enabled: bool) -> Self {
+        self.probe_retry = enabled;
+        self
+    }
+
+    pub fn probe_failed(&self) -> bool {
+        self.status.lock().unwrap().reason == Some("no_sandbox")
+    }
+
+    pub fn retry_probe(
+        &mut self,
+        cohort: Cohort,
+        more: bool,
+        select: impl FnOnce(&mut R),
+    ) -> Result<()> {
+        let status = self.status.get_mut().unwrap();
+        ensure!(
+            self.probe_retry
+                && status.conn.is_none()
+                && status.reason == Some("no_sandbox")
+                && cohort.valid(),
+            "no failed probe to retry"
+        );
+        select(&mut self.renderer);
+        self.cohort = cohort;
+        self.probe_retry = more;
+        status.state = "warming";
+        status.reason = None;
+        Ok(())
     }
 
     pub fn id(&self) -> EndpointId {
@@ -274,7 +309,7 @@ impl<R: Renderer> Worker<R> {
         let mut status = self.status.lock().unwrap();
         status.conn = None;
         status.leased.clear();
-        status.state = if self.renderer.contained() {
+        status.state = if self.renderer.contained() && status.reason != Some("no_sandbox") {
             "warming"
         } else {
             "unavailable"
@@ -284,6 +319,14 @@ impl<R: Renderer> Worker<R> {
 
     async fn pull(&self, link: &mut Link) -> Result<()> {
         if !self.renderer.contained() {
+            {
+                let mut status = self.status.lock().unwrap();
+                status.state = "unavailable";
+                status.reason = Some("no_sandbox");
+            }
+            if self.probe_retry {
+                return Ok(());
+            }
             link.send(Message::Error {
                 reason: Reason::NoSandbox,
             })
@@ -319,6 +362,9 @@ impl<R: Renderer> Worker<R> {
                             let mut status = self.status.lock().unwrap();
                             status.state = "unavailable";
                             status.reason = Some("no_sandbox");
+                        }
+                        if self.probe_retry {
+                            return Ok(());
                         }
                         link.send(Message::Error {
                             reason: Reason::NoSandbox,

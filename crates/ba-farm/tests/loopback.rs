@@ -562,8 +562,14 @@ struct Candidate {
     calls: AtomicUsize,
 }
 
-struct Metal(Arc<Candidate>);
-impl Renderer for Metal {
+struct Gpu(Arc<Candidate>, Device);
+impl Renderer for Gpu {
+    async fn warmup(&self) -> Result<(), Reason> {
+        if self.1 == Device::Optix {
+            return Err(Reason::Failed);
+        }
+        Ok(())
+    }
     fn busy(&self) -> bool {
         false
     }
@@ -574,7 +580,7 @@ impl Renderer for Metal {
         unit: Unit,
         _: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
-        assert_eq!(recipe.device, Device::Metal);
+        assert_eq!(recipe.device, self.1);
         self.0.calls.fetch_add(1, SeqCst);
         sleep(Duration::from_millis(8)).await;
         Ok(pixels(if self.0.drift { 240 } else { unit.ordinal }))
@@ -583,43 +589,79 @@ impl Renderer for Metal {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn mixed_gpu_needs_a_matching_abi_and_an_accepted_real_frame() -> Result<()> {
-    for drift in [false, true] {
+    for (device, drift) in [
+        (Device::Metal, false),
+        (Device::Metal, true),
+        (Device::Cuda, false),
+        (Device::Hip, false),
+        (Device::Oneapi, false),
+    ] {
         let dir = tempfile::tempdir()?;
         let home = Home::new(
             trust(dir.path(), "host", Role::Home)?,
             dir.path().join("journal"),
-            vec![Cohort {
-                device: Device::Optix,
-                ..CPU
-            }],
+            // CUDA is also available on home. An OptiX request must still
+            // calibrate it as a different backend before distributing frames.
+            vec![
+                Cohort {
+                    device: Device::Optix,
+                    ..CPU
+                },
+                Cohort {
+                    device: Device::Cuda,
+                    profile: [8; 32],
+                    ..CPU
+                },
+            ],
         )?
-        .with_mixed_profiles(true);
+        .with_mixed_gpu_profiles(true);
         let server = home.listen(LAN).await?;
         let candidate = Arc::new(Candidate {
             drift,
             calls: AtomicUsize::new(0),
         });
-        let worker = Arc::new(
-            Worker::bind(
-                trust(dir.path(), "worker", Role::Worker)?,
-                LAN,
-                dir.path().join("cache"),
-                Cohort {
-                    device: Device::Metal,
-                    profile: [7; 32],
-                    ..CPU
-                },
-                Metal(candidate.clone()),
-            )
-            .await?,
-        );
+        // Simulate a Windows worker trying OptiX before CUDA. No lease or
+        // scene bytes may be delivered on the failed probe.
+        let retry = device == Device::Cuda;
+        let initial = if retry { Device::Optix } else { device };
+        let mut worker = Worker::bind(
+            trust(dir.path(), "worker", Role::Worker)?,
+            LAN,
+            dir.path().join("cache"),
+            Cohort {
+                device: initial,
+                profile: [7; 32],
+                ..CPU
+            },
+            Gpu(candidate.clone(), initial),
+        )
+        .await?
+        .with_probe_retry(retry);
         let invite = home
             .host(worker.id(), GENERATION, server.address()?)?
             .unwrap();
-        let session = worker.connect(Some(&invite.encode())).await?;
+        let mut session = worker.connect(Some(&invite.encode())).await?;
+        if retry {
+            timeout(Duration::from_secs(5), worker.serve(session)).await??;
+            assert!(worker.probe_failed());
+            assert_eq!(worker.snapshot()["workers"][0]["input_bytes_sent"], 0);
+            assert!(!home.ready(GENERATION, Device::Optix));
+            worker.retry_probe(
+                Cohort {
+                    device,
+                    profile: [8; 32],
+                    ..CPU
+                },
+                false,
+                |gpu| gpu.1 = device,
+            )?;
+            session = worker.connect(None).await?;
+        }
+        let worker = Arc::new(worker);
         let w = worker.clone();
         let task = tokio::spawn(async move { w.serve(session).await });
         wait(|| home.ready(GENERATION, Device::Optix)).await?;
+        assert_eq!(home.snapshot()["workers"][1]["cycles"], device.backend());
         assert!(!home.ready(GENERATION, Device::Cpu));
         let mut run = spec();
         run.recipe.device = Device::Optix;
@@ -640,7 +682,7 @@ async fn mixed_gpu_needs_a_matching_abi_and_an_accepted_real_frame() -> Result<(
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|f| f["cycles"] == "METAL")
+                    .any(|f| f["cycles"] == device.backend())
             );
         }
         task.abort();

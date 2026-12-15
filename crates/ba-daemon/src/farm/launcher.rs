@@ -42,9 +42,16 @@ fn fingerprint(h: &mut Sha256, path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn known_release() -> bool {
+    let commit = env!("BA_FARM_COMMIT");
+    commit.len() == 40
+        && commit.bytes().all(|b| b.is_ascii_hexdigit())
+        && !env!("BA_BUILD_COMMIT").ends_with("-dirty")
+}
+
 /// Common source, exact shim and colour resources bind the preview ABI.
 /// Native executables, driver and device class remain in the lane profile.
-/// Different native profiles require opt-in at BOTH ends and a paired-frame
+/// Different native profiles require a common release and a paired-frame
 /// comparison on this scene before a worker can receive a production lease.
 pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
     let mut h = Sha256::new();
@@ -71,14 +78,8 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
         &mut h,
         &base.join("5.3/datafiles/colormanagement/config.ocio"),
     )?;
-    let cross = mixed && matches!(device, Device::Metal | Device::Optix | Device::Cpu);
-    if cross {
-        ensure!(
-            commit.len() == 40
-                && commit.bytes().all(|b| b.is_ascii_hexdigit())
-                && !env!("BA_BUILD_COMMIT").ends_with("-dirty"),
-            "unknown release identity"
-        );
+    if mixed {
+        ensure!(known_release(), "unknown release identity");
         h.update(if device == Device::Cpu {
             b"mixed-cpu/1"
         } else {
@@ -91,7 +92,7 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
     fingerprint(&mut h, &std::env::current_exe()?)?;
     fingerprint(&mut h, &lib)?;
     let native: Hash = h.finalize().into();
-    let abi = if cross { common } else { native };
+    let abi = if mixed { common } else { native };
     let mut profile = Sha256::new();
     profile.update(native);
     profile.update(device.backend());
@@ -124,7 +125,7 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
         }) {
             profile.update(line);
         }
-    } else if device == Device::Optix {
+    } else if matches!(device, Device::Optix | Device::Cuda) {
         // Deliberately omit serial numbers, UUIDs and PCI addresses.
         let driver = fs::read_to_string("/proc/driver/nvidia/version")?;
         let mut cards = fs::read_dir("/proc/driver/nvidia/gpus")?;

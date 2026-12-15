@@ -5,6 +5,7 @@
 #![allow(non_camel_case_types)]
 
 mod cycles;
+pub use cycles::cycles_denoiser_changes;
 mod exact;
 pub mod freestyle;
 mod rna_reg;

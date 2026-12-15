@@ -649,21 +649,18 @@ fn errors_without_a_line_promise_none() {
     });
 }
 
-/// The engine's live-object cap is script.run's max_objects: raised, a run keeps 3M arrays; reached,
+/// The engine's live-object cap is script.run's max_objects: by default, a run keeps 3M arrays; reached,
 /// the error says which setting raises it.
 #[test]
-fn max_objects_raises_the_live_object_cap() {
+fn dense_arrays_fit_by_default_and_respect_an_explicit_object_cap() {
     shared_engine(|eng| {
         let mut s = Session::new(eng);
         let keep = "const keep = []; for (let i = 0; i < 3000000; i++) keep.push([i, i + 1, i + 2]); return keep.length;";
-        let out = s.ok(
-            "script.run",
-            json!({"code": keep, "max_heap_mb": 4096, "max_objects": 3500000}),
-        );
+        let out = s.ok("script.run", json!({"code": keep}));
         assert_eq!(out["result"], json!(3000000), "{out}");
 
         let err = s
-            .call("script.run", json!({"code": keep, "max_heap_mb": 4096}))
+            .call("script.run", json!({"code": keep, "max_objects": 2000000}))
             .unwrap_err();
         assert_eq!(err.code, ba_protocol::ErrorCode::ScriptError, "{err:?}");
         assert_eq!(
@@ -695,7 +692,10 @@ fn max_strings_and_max_array_length_raise_their_caps() {
         let mut s = Session::new(eng);
         let strings = "const keep = []; for (let i = 0; i < 4500000; i++) keep.push('s' + i); return keep.length;";
         let err = s
-            .call("script.run", json!({"code": strings, "max_heap_mb": 4096}))
+            .call(
+                "script.run",
+                json!({"code": strings, "max_strings": 4000000}),
+            )
             .unwrap_err();
         assert_eq!(
             err.details.as_ref().unwrap()["kind"],
@@ -704,10 +704,7 @@ fn max_strings_and_max_array_length_raise_their_caps() {
         );
         assert!(err.message.contains("raise max_strings"), "{err:?}");
         assert_eq!(err.fix_hint, None, "{err:?}");
-        let out = s.ok(
-            "script.run",
-            json!({"code": strings, "max_heap_mb": 4096, "max_strings": 6000000}),
-        );
+        let out = s.ok("script.run", json!({"code": strings}));
         assert_eq!(out["result"], json!(4500000), "{out}");
 
         let typed = "return new Float64Array(70000000).length;";
@@ -835,7 +832,7 @@ fn a_2k_rgba_float32_array_writes_an_image_at_the_defaults() {
 
 /// A 4K RGBA buffer (4096 x 4096 x 4 = 67,108,864 elements) fits the default array length: a
 /// Uint8Array of it (64 MiB), and a Float32Array (256 MiB) written to a 4K image, both under the
-/// default 1024 MiB heap, which still stops a fourth.
+/// default heap. An explicit 1024 MiB cap still stops a fourth.
 #[test]
 fn a_4k_rgba_buffer_fits_the_default_array_length() {
     shared_engine(|eng| {
@@ -859,7 +856,9 @@ fn a_4k_rgba_buffer_fits_the_default_array_length() {
         assert!(err.message.contains("RangeError"), "{err:?}");
         // max_heap_mb still bounds the memory: four 256 MiB buffers are past 1024 MiB.
         let heavy = "const keep = []; for (let i = 0; i < 4; i++) keep.push(new Float32Array(4096 * 4096 * 4)); return keep.length;";
-        let err = s.call("script.run", json!({"code": heavy})).unwrap_err();
+        let err = s
+            .call("script.run", json!({"code": heavy, "max_heap_mb": 1024}))
+            .unwrap_err();
         assert_eq!(
             err.details.as_ref().unwrap()["kind"],
             "MemoryLimitExceeded",

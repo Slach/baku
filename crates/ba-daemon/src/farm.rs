@@ -62,7 +62,7 @@ pub(crate) fn install(root: &Path, session: &str) {
 struct Policy {
     relay: bool,
     mdns: bool,
-    mixed: bool,
+    mixed: Option<bool>,
     loopback: bool,
     device: Option<String>,
     max_scene_bytes: Option<u64>,
@@ -84,31 +84,56 @@ impl Policy {
         }
     }
 
-    fn device(&self) -> Result<Device> {
-        let cfg = BaConfig::load()?;
+    // Cross-OS GPU sequences still require the same clean release ABI and
+    // a per-scene comparison. Keep CPU profiles opt-in and allow strict pins.
+    fn mixed(&self, device: Device) -> bool {
+        self.mixed
+            .unwrap_or(device != Device::Cpu && launcher::known_release())
+    }
+
+    fn devices(&self, cfg: &BaConfig) -> Result<Vec<Device>> {
         let can_gpu = cfg.gpu != ba_protocol::GpuMode::Off && cfg.gpu_slots > 0;
-        if let Some(name) = self.device.as_deref() {
-            let device = Device::from_backend(name).context("unsupported farm device")?;
+        let requested = self.device.as_deref().unwrap_or(&cfg.cycles_device);
+        if !can_gpu {
             ensure!(
-                device == Device::Cpu || can_gpu,
+                self.device.is_none() || matches!(requested, "AUTO" | "CPU"),
                 "GPU admission is disabled"
             );
-            return Ok(device);
+            return Ok(vec![Device::Cpu]);
         }
+        if !matches!(requested, "AUTO" | "GPU") {
+            return Ok(vec![
+                Device::from_backend(requested).context("unsupported farm device")?,
+            ]);
+        }
+
+        // Try only platform candidates. A driver file or OS is never proof
+        // of availability: each worker must pass its own exact-device probe.
         #[cfg(target_os = "linux")]
-        if can_gpu
-            && matches!(cfg.cycles_device.as_str(), "AUTO" | "OPTIX")
-            && Path::new("/dev/nvidia0").exists()
+        let gpu = if Path::new("/dev/nvidia0").exists()
             && fs::read_dir("/proc/driver/nvidia/gpus")
                 .is_ok_and(|mut entries| entries.nth(1).is_none())
         {
-            return Ok(Device::Optix);
+            &[Device::Optix, Device::Cuda][..]
+        } else {
+            &[]
+        };
+        #[cfg(target_os = "macos")]
+        let gpu = &[Device::Metal];
+        #[cfg(windows)]
+        let gpu: &[Device] = if platform::nvidia_driver_present() {
+            &[Device::Optix, Device::Cuda, Device::Hip, Device::Oneapi]
+        } else if platform::usable_gpu_device().is_some() {
+            &[Device::Hip, Device::Oneapi]
+        } else {
+            &[]
+        };
+        let mut devices = gpu.to_vec();
+        if requested == "AUTO" {
+            devices.push(Device::Cpu);
         }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if can_gpu && matches!(cfg.cycles_device.as_str(), "AUTO" | "METAL") {
-            return Ok(Device::Metal);
-        }
-        Ok(Device::Cpu)
+        ensure!(!devices.is_empty(), "no supported farm GPU");
+        Ok(devices)
     }
 
     fn network(&self) -> Network {
@@ -118,6 +143,25 @@ impl Policy {
             loopback: self.loopback,
         }
     }
+}
+
+#[test]
+fn worker_policy_respects_pins_and_gpu_admission() {
+    let mut cfg = BaConfig::default();
+    let mut policy = Policy::default();
+    assert!(!policy.mixed(Device::Cpu));
+    assert_eq!(policy.mixed(Device::Metal), launcher::known_release());
+    policy.mixed = Some(false);
+    assert!(!policy.mixed(Device::Optix));
+    assert_eq!(policy.devices(&cfg).unwrap().last(), Some(&Device::Cpu));
+    policy.device = Some("CUDA".into());
+    assert_eq!(policy.devices(&cfg).unwrap(), [Device::Cuda]);
+    cfg.gpu_slots = 0;
+    assert!(policy.devices(&cfg).is_err());
+    policy.device = Some("GPU".into());
+    assert!(policy.devices(&cfg).is_err());
+    policy.device = Some("AUTO".into());
+    assert_eq!(policy.devices(&cfg).unwrap(), [Device::Cpu]);
 }
 
 fn trust_dir() -> Result<PathBuf> {
@@ -192,15 +236,20 @@ impl Broker {
         let trust = trust
             .with_current_generations(move |ids| farm::current_generations(&inventory_root, ids));
         let root = self.root.clone();
-        let mut cohorts = vec![launcher::cohort(Device::Cpu, self.policy.mixed)?];
-        let device = self.policy.device()?;
-        if device != Device::Cpu {
-            cohorts.push(launcher::cohort(device, self.policy.mixed)?);
+        let mut cohorts = vec![launcher::cohort(
+            Device::Cpu,
+            self.policy.mixed(Device::Cpu),
+        )?];
+        for device in self.policy.devices(&BaConfig::load()?)?.into_iter().rev() {
+            if device != Device::Cpu {
+                cohorts.push(launcher::cohort(device, self.policy.mixed(device))?);
+            }
         }
         let journal = self.state.join("runs");
         fs::create_dir_all(&journal)?;
         let home=Home::new(trust,journal,cohorts)?
-            .with_mixed_profiles(self.policy.mixed)
+            .with_mixed_profiles(self.policy.mixed(Device::Cpu))
+            .with_mixed_gpu_profiles(self.policy.mixed(Device::Optix))
             .with_generation_check(move |name,generation|
                 matches!(farm::generation(&root,name),Ok(Some(g)) if g==generation))
             .with_decoder(launcher::decode);
@@ -265,7 +314,8 @@ impl Broker {
 
     async fn worker(mut self, trust: Trust) -> Result<()> {
         let cfg = BaConfig::load()?;
-        let device = self.policy.device()?;
+        let mut devices = self.policy.devices(&cfg)?.into_iter();
+        let device = devices.next().context("no farm device")?;
         let contained = ba_farm::sandbox::available(device);
         // We hold both lifetime locks and bubblewrap ties its PID namespace
         // to the launcher. Only remove our abandoned one-attempt scratch.
@@ -317,16 +367,17 @@ impl Broker {
         };
         #[cfg(target_os = "macos")]
         let intervals = launcher.pool.history.clone();
-        let worker = Arc::new(
+        let mut worker = Arc::new(
             Worker::bind(
                 trust,
                 self.policy.network(),
                 cache,
-                launcher::cohort(device, self.policy.mixed)?,
+                launcher::cohort(device, self.policy.mixed(device))?,
                 launcher,
             )
             .await?
-            .with_scene_quota(self.policy.max_scene_bytes),
+            .with_scene_quota(self.policy.max_scene_bytes)
+            .with_probe_retry(devices.len() > 0),
         );
         respond_ready(self.activate)?;
         let mut attempts = JoinSet::new();
@@ -358,6 +409,21 @@ impl Broker {
                         admin::enabled(false)?;
                         revoked = true;
                         break;
+                    }
+                    // Only a failed factory probe may change the advertised lane.
+                    // The old connection and all of its leases are gone by now.
+                    if let Some(peer) = Arc::get_mut(&mut worker)
+                        && peer.probe_failed()
+                        && let Some(next_device) = devices.next()
+                    {
+                        let cohort = launcher::cohort(next_device, self.policy.mixed(next_device))?;
+                        peer.retry_probe(cohort, devices.len() > 0, |launcher| {
+                            launcher.device = next_device;
+                            launcher.ready = Default::default();
+                            launcher.contained = ba_farm::sandbox::available(next_device);
+                        })?;
+                        next = Instant::now();
+                        continue;
                     }
                     if started.elapsed() > Duration::from_secs(60) { backoff = 1; }
                     let jitter = u16::from_be_bytes(ba_farm::random()) as u64 % 500;
@@ -406,9 +472,10 @@ impl Broker {
                     break;
                 }
             }
-            let mut snapshot = worker.snapshot();
+            let snapshot = worker.snapshot();
             #[cfg(target_os = "macos")]
-            {
+            let snapshot = {
+                let mut snapshot = snapshot;
                 snapshot["workers"][0]["timings"] = intervals
                     .lock()
                     .unwrap()
@@ -418,11 +485,8 @@ impl Broker {
                         "started_us":r.started_us,"ended_us":r.ended_us})
                     })
                     .collect();
-            }
-            if !contained {
-                snapshot["workers"][0]["reason"] = "no_sandbox".into();
-                snapshot["workers"][0]["state"] = "unavailable".into();
-            }
+                snapshot
+            };
             farm::publish(&self.root, &snapshot)?;
         }
         if revoked {

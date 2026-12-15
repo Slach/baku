@@ -38,10 +38,11 @@ broker preserves trust. The last revoke disables the role.
 
 ## What can run
 
-The default cohort requires the same executable, Blender library, shim patch,
-platform, colour profile and Cycles device class. CPU profiling includes the
+GPU sequences on clean builds can use different native profiles after a
+shared-frame comparison. Strict profiles require the same executable, Blender
+library, shim patch, platform, colour profile and Cycles device class. CPU profiling includes the
 model and instruction flags on Linux. Linux worker processes require a working
-`/usr/bin/bwrap`, user namespaces and seccomp. The NVIDIA profile permits only
+`/usr/bin/bwrap`, user namespaces and seccomp. The NVIDIA profiles (OptiX and CUDA) permit only
 a single card, its control node and unified-memory node; a contained Cycles
 reference render must actually pass. No device substitution occurs on retry.
 On Apple silicon, Seatbelt limits the process to the read-only install, system
@@ -52,7 +53,8 @@ The account-wide Metal binary archive cache is disabled, so first use and
 rearming can take several minutes. An unavailable boundary or failed
 reference render gives `no_sandbox`, never a desktop-user fallback.
 
-On Windows the certified lane is **Cycles CPU**. The broker creates a
+Windows probes OptiX, CUDA, HIP or oneAPI inside the same boundary as CPU.
+The broker creates a
 per-job AppContainer with no network capabilities, a restricted token and
 a kill-on-close Job Object. The renderer gets its own noninteractive window
 station and desktop for the Blender DLL's Win32 dependencies, including
@@ -115,11 +117,17 @@ when absent the broker considers the normal GPU policy and supported devices.
 
 ### Cross-platform Cycles previews
 
-On **both** endpoints add `"mixed": true` to `farm-policy.json` before
-starting the role. For example, select `{"mixed":true,"device":"OPTIX"}`
-on Linux and `{"mixed":true,"device":"METAL"}` on an Apple silicon worker.
-Use the same Baku build revision, Blender patch and OCIO configuration.
-Wait for `idle` on home and use the ordinary `render.sequence` command.
+Use the same clean Baku revision, Blender patch and OCIO configuration.
+Wait for `idle` on home and use `render.sequence --device GPU` or `--device AUTO`
+(follows the scene). A GPU sequence can distribute across paired GPU workers
+automatically. A scene with OptiX denoising enabled uses OpenImageDenoise on
+non-OptiX backends for that render only. The saved scene keeps its original setting.
+
+Worker policy `device` can pin one backend. `GPU` tries platform GPU candidates;
+`AUTO` can also advertise a CPU lane if no GPU probe succeeds. A worker gets
+credit only after its contained reference render passes. A CPU lane never takes
+a GPU lease. Set `"mixed":false` on both ends for strict matching, or
+`"mixed":true` on both to also allow calibration between CPU profiles.
 
 Each candidate computes the first actual frame too. Home compares the
 decoded RGBA or RGB samples before trusting the profile for this job

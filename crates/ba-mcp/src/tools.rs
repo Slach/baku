@@ -473,6 +473,19 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
     };
     merge_root_alternatives(&mut root, false);
     if let Some(Value::Object(props)) = root.get_mut("properties") {
+        // Keep the published tools/list annotations stable for existing clients. Omitted
+        // budgets are resolved by script.run; ba_describe reports the current limits.
+        if spec.name == "script.run" {
+            for (key, value) in [
+                ("max_heap_mb", 1024),
+                ("max_objects", 2_000_000),
+                ("max_strings", 4_000_000),
+            ] {
+                if let Some(prop) = props.get_mut(key) {
+                    prop["default"] = json!(value);
+                }
+            }
+        }
         // Full ba_describe documents custom perspectives and opt-in policies.
         // The open schema accepts them without growing every tools/list.
         let advanced: &[&str] = match spec.name.as_str() {

@@ -5,6 +5,7 @@
 //! with zero embedded Python involvement.
 
 mod engine;
+pub use engine::cycles_denoiser_changes;
 pub(crate) mod ffi;
 mod properties;
 mod version_update;
