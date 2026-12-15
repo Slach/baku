@@ -1,7 +1,7 @@
 //! Independent edit oracles shared by PBT and the in-process state machine.
 //! The small packet reader belongs to the benchmark, not the editor.
 #[path = "../../../crates/ba-bench/fast/edit/src/oracle.rs"]
-mod packets;
+pub(super) mod packets;
 
 use ba_edit::codec::{self, Video};
 use image::{Rgb, RgbImage};

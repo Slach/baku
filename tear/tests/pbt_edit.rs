@@ -829,8 +829,7 @@ fn p_edit_12_source_picture_events() {
     .check();
 }
 
-#[path = "../../crates/ba-bench/fast/edit/src/oracle.rs"]
-mod oracle;
+use edit::packets as oracle;
 #[path = "../../crates/ba-bench/fast/edit/src/studio.rs"]
 mod studio;
 
