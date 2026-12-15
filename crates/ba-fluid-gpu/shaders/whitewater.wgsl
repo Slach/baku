@@ -80,8 +80,9 @@ fn deposit_clusters(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wo
   let base = cluster_index(c);
   // Stable winners independent of wavefront order, even at saturation.
   atomicMax(&population[base + h%7u], packed);
-  // Elected samples and their occupancy are consumed after this dispatch.
-  atomicOr(&population[base+7u],1u<<(h%7u));
+  // The void candidate must never compete with ordinary high-priority
+  // samples. Elect at most one stable site per cell independently.
+  if ((h>>27u)==0u) {atomicMax(&population[base+7u],packed|0x80000000u);}
 }
 
 // Local pressure and longer-range capillarity. The sparse, advected
@@ -97,15 +98,17 @@ fn raft(c: vec3<u32>, g: vec3<f32>, radius: f32, normal: vec3<f32>) -> vec3<f32>
     let delta = vec3<f32>(q)-g;
     let gap = max(abs(delta+0.5)-0.5,vec3<f32>(0.0));
     if (dot(gap,gap)>1.0) { continue; }
-    var occupied = atomicLoad(&population[base+7u]);
-    while(occupied!=0u){
-      let j=firstTrailingBit(occupied);
-      occupied &= occupied-1u;
+    let seed=atomicLoad(&population[base+7u]);
+    if(seed!=0u){
+      let r=delta+unpack_site(seed);
+      let dist=length(r);
+      if(dist>0.008 && abs(dot(r,normal))<=0.32){force-=1.8*(1.0-smoothstep(0.0,1.0,dist))*r/dist;}
+    }
+    for(var j=0u;j<7u;j++){
       let site = atomicLoad(&population[base+j]);
+      if(site==0u){continue;}
       let v = delta + unpack_site(site);
       let d = length(v);
-      // One hash class supplies the travelling void seeds.
-      if ((site>>27u)==0u && d>0.008) { force-=1.8*(1.0-smoothstep(0.0,1.0,d))*v/d; }
       // Reject self (max quantisation error sqrt(3)/256) and opposite sheets.
       if (d<=0.008 || d>=0.70 || abs(dot(v,normal))>0.32) { continue; }
       let contact = min(0.54,radius+f32((site>>21u)&63u)/160.0);
