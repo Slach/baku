@@ -19,7 +19,7 @@ struct GpuMeshVertex {
 @group(0) @binding(1) var<storage, read> sdf_field: array<f32>;
 @group(0) @binding(2) var<storage, read> surf_vel: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> tri_table: array<i32>;
-@group(0) @binding(4) var<storage, read_write> active_cells: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read_write> active_cells: array<u32>;
 @group(0) @binding(5) var<storage, read_write> out_vertices: array<GpuMeshVertex>;
 @group(0) @binding(6) var<storage, read_write> out_indices: array<u32>;
 @group(0) @binding(7) var<storage, read_write> counters: array<atomic<u32>>;
@@ -148,8 +148,14 @@ fn classify_active_cells(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
   if ((delta & 16u) != 0u) { emit_vertex(p, 2u); }
 
   let s = atomicAdd(&counters[2], 1u);
-  if (s < arrayLength(&active_cells)) {
-    active_cells[s] = vec2<u32>(x + nx * (y + ny * z), mask);
+  if (s < params.grid_dims.w) {
+    let ci = x + nx * (y + ny * z);
+    if (params.caps.w!=0u) {
+      active_cells[s] = ci | (mask<<24u);
+    } else {
+      active_cells[2u*s] = ci;
+      active_cells[2u*s+1u] = mask;
+    }
   } else {
     atomicOr(&counters[5], 1u);
   }
@@ -159,12 +165,19 @@ fn classify_active_cells(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
 fn extract_triangles(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Use the indirect builder's row pitch; DX12 can report zero workgroups.
   let idx = gid.x + gid.y * (65535u * 128u);
-  let active_n = min(atomicLoad(&counters[2]), arrayLength(&active_cells));
+  let active_n = min(atomicLoad(&counters[2]), params.grid_dims.w);
   if (idx >= active_n) { return; }
 
-  let packed = active_cells[idx];
-  let ci = packed.x;
-  let mask = packed.y & 255u;
+  var ci: u32;
+  var mask: u32;
+  if (params.caps.w!=0u) {
+    let packed=active_cells[idx];
+    ci=packed&0xffffffu;
+    mask=packed>>24u;
+  } else {
+    ci=active_cells[2u*idx];
+    mask=active_cells[2u*idx+1u];
+  }
   if (mask == 0u || mask == 255u) { return; }
 
   let nx = params.grid_dims.x;

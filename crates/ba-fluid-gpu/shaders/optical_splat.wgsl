@@ -15,13 +15,16 @@ struct Secondary { pos: vec4<f32>, vel: vec4<f32>, metadata: vec4<f32> }
 @group(0) @binding(4) var<storage,read_write> grid: array<atomic<i32>>;
 @group(0) @binding(5) var<storage,read_write> vertices: array<vec4<f32>>;
 
+@group(0) @binding(6) var<storage,read> positions: array<f32>;
+
 fn coord(p: vec3<f32>) -> vec3<f32> {
   return clamp((p-params.origin.xyz)/params.origin.w, vec3<f32>(0.0), vec3<f32>(params.dims.xyz)-vec3<f32>(0.0001));
 }
 fn offset(k: u32) -> vec3<u32> { return vec3<u32>(k&1u,(k>>1u)&1u,k>>2u); }
+fn span()->u32 { return params.counts.w+u32(params.counts.x>0u); }
 fn index(q: vec3<u32>) -> u32 {
   let d = params.dims.xyz+vec3<u32>(1u);
-  return 8u*(q.x+d.x*(q.y+d.y*q.z));
+  return 4u*span()*(q.x+d.x*(q.y+d.y*q.z));
 }
 fn weight(t: vec3<f32>, o: vec3<u32>) -> f32 {
   let w = select(vec3<f32>(1.0)-t,t,o!=vec3<u32>(0u));
@@ -63,14 +66,19 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
   let g = coord(w.pos.xyz);
   let edge = wall(g);
   let age = max(0.0,w.metadata.y-w.pos.w);
-  let strength = smoothstep(0.0,0.22,w.pos.w/max(w.metadata.y,1e-6));
+  // Optical depth is projected bubble area per area of support.
+  // One record stands for an unresolved raft. Drainage reduces coverage
+  // before the film disappears. Age and wall fraction use the same weights.
+  let r = w.metadata.x / params.origin.w;
+  let footprint = min(4.0, 285.0 * r * r);
+  let strength = footprint*smoothstep(0.0,0.35,w.pos.w/max(w.metadata.y,1e-6));
   for (var k=0u;k<8u;k++) {
     let o = offset(k);
     let b = index(vec3<u32>(g)+o);
     let value = strength*weight(fract(g),o)*16384.0;
-    atomicAdd(&grid[b+4u],i32(round(value)));
-    atomicAdd(&grid[b+5u],i32(round(value*edge)));
-    atomicAdd(&grid[b+6u],i32(round(value*min(age,60.0))));
+    atomicAdd(&grid[b+4u*params.counts.w],i32(round(value)));
+    atomicAdd(&grid[b+4u*params.counts.w+1u],i32(round(value*edge)));
+    atomicAdd(&grid[b+4u*params.counts.w+2u],i32(round(value*min(age,60.0))));
   }
 }
 
@@ -78,19 +86,25 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 fn gather(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
   let i = gid.x+gid.y*128u*ng.x;
   if (i>=params.counts.y) { return; }
-  let g = coord(vertices[2u*i].xyz);
+  let g = coord(vec3<f32>(positions[3u*i],positions[3u*i+1u],positions[3u*i+2u]));
   var f = vec4<f32>(0.0);
   var foam = vec3<f32>(0.0);
   for (var k=0u;k<8u;k++) {
     let o = offset(k);
     let b = index(vec3<u32>(g)+o);
     let w = weight(fract(g),o);
-    for (var j=0u;j<4u;j++) { f[j] += w*f32(atomicLoad(&grid[b+j])); }
-    for (var j=0u;j<3u;j++) { foam[j] += w*f32(atomicLoad(&grid[b+4u+j])); }
+    if (params.counts.w!=0u) { for (var j=0u;j<4u;j++) { f[j] += w*f32(atomicLoad(&grid[b+j])); }
+    }
+    if (params.counts.x!=0u) {
+      for (var j=0u;j<3u;j++) { foam[j] += w*f32(atomicLoad(&grid[b+4u*params.counts.w+j])); }
+    }
   }
+  if(params.counts.w!=0u){
   f *= params.densities;
   let sum = dot(f,vec4<f32>(1.0));
-  vertices[2u*i] = select(vec4<f32>(1.0,0.0,0.0,0.0),f/max(sum,1e-6),sum>0.0);
-  let density = 1.0-exp(-foam.x*(2.8/16384.0));
-  vertices[2u*i+1u] = vec4<f32>(density,density*foam.y/max(foam.x,1e-6),foam.z/max(foam.x,1e-6),0.0);
+  vertices[span()*i] = select(vec4<f32>(1.0,0.0,0.0,0.0),f/max(sum,1e-6),sum>0.0);
+  }
+  if(params.counts.x==0u){return;}
+  let density = 1.0-exp(-foam.x*(1.85/16384.0));
+  vertices[span()*i+params.counts.w] = vec4<f32>(density,density*foam.y/max(foam.x,1e-6),foam.z/max(foam.x,1e-6),0.0);
 }

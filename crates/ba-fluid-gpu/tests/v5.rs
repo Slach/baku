@@ -395,3 +395,43 @@ fn exact_integer_dye_budget_120_frames() {
     }
     assert!(blended);
 }
+
+#[test]
+fn disabled_secondary_has_no_track_fields_or_resident_pool() {
+    let mut sizes = vec![];
+    for foam_switch in [false, true] {
+        let mut d = domain(0.01);
+        d.liquid.foam.enabled = foam_switch;
+        d.liquid.whitewater.enabled = !foam_switch;
+        d.liquid.whitewater.max_particles = if foam_switch { 128 } else { 400000 };
+        let mut s = FluidSession::new();
+        s.init_domain(d).unwrap();
+        let mut e = block("impact", [0.02; 3], [0.12; 3], None);
+        e.initial_velocity = [-2., -1., -3.];
+        s.add_emitter(e).unwrap();
+        let mut seq = Sequence::new(&s, 1, 1, Output::default()).unwrap();
+        assert!(!seq.layers.contains_key(&Layer::Spray));
+        assert!(seq.foam.is_none());
+        assert!(
+            !seq.attributes(Layer::Liquid)
+                .iter()
+                .any(|a| a.contains("foam"))
+        );
+        assert_eq!(s.step_frame().unwrap().liquid.unwrap().whitewater_count, 0);
+        assert!(s.read_whitewater().unwrap().is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let frame = seq
+            .capture(&mut s, Layer::Liquid, 1, Some(dir.path()))
+            .unwrap()
+            .unwrap();
+        assert!(frame.scalars.is_empty() && !frame.mesh.is_empty());
+        assert!(!dir.path().join("frame_0001.scalars").exists());
+        seq.seal(dir.path()).unwrap();
+        Sequence::open(dir.path())
+            .unwrap()
+            .verify(dir.path(), None)
+            .unwrap();
+        sizes.push(s.liquid_live_bytes());
+    }
+    assert_eq!(sizes[0], sizes[1]);
+}

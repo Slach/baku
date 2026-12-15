@@ -31,7 +31,7 @@ pub const MANIFEST: &str = "sequence.json";
 // V4 derives cut-cell contour topology from the same TF01 / WT01
 // samples. Older manifests have counts for the previous tessellator.
 // V5 adds a checked adjacent liquid scalar sidecar and mixing/foam settings.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const SCALAR_MAGIC: [u8; 4] = *b"BSAT";
 const SCALAR_VERSION: u32 = 1;
 const MAX_SCALAR_COLUMNS: usize = 32;
@@ -473,7 +473,9 @@ impl Sequence {
         let film = session.film_config();
         let water = session.water_config();
         let mixed = crate::phase::Palette::new(domain, session.liquid_emitters())?.mixed();
-        let foam = (domain.liquid.foam.enabled && domain.liquid.whitewater.enabled)
+        let foam = domain
+            .liquid
+            .uses_whitewater()
             .then_some(domain.liquid.foam);
         let receivers = if session.sheet_only() {
             &[][..]
@@ -490,7 +492,7 @@ impl Sequence {
                 Layer::Spray,
                 domain.mode != SolverMode::Gas
                     && !session.sheet_only()
-                    && domain.liquid.whitewater.enabled
+                    && domain.liquid.uses_whitewater()
                     && !output.no_mesh,
             ),
             (Layer::Wetting, !receivers.is_empty() && !output.no_mesh),
@@ -572,6 +574,13 @@ impl Sequence {
         Ok(seq)
     }
 
+    pub fn legacy_foam(&self) -> bool {
+        self.version < 5
+    }
+    fn scalar_track(&self) -> bool {
+        self.version == 5
+            || (self.version >= 6 && !self.output.no_mesh && (self.mixed || self.foam.is_some()))
+    }
     /// Strided sequences hold the last authored sample between keys.
     pub fn sample_time(&self, frame: u32) -> f32 {
         let offset = frame.saturating_sub(self.frame_start);
@@ -597,7 +606,7 @@ impl Sequence {
         }
         if !matches!(layer, Layer::Vdb | Layer::Spray) {
             attrs.extend(["flow_a", "flow_b", "flow_mix", "ripple"]);
-            if !attrs.contains(&"foam") {
+            if (layer != Layer::Liquid || self.legacy_foam()) && !attrs.contains(&"foam") {
                 attrs.push("foam");
             }
         }
@@ -746,7 +755,7 @@ impl Sequence {
         bytes: &[u8],
     ) -> FluidResult<()> {
         let name = layer.file(frame);
-        let scalar_cache = if layer == Layer::Liquid && self.version >= VERSION {
+        let scalar_cache = if layer == Layer::Liquid && self.scalar_track() {
             let surface = surface.ok_or_else(|| invalid("missing liquid surface"))?;
             let encoded = encode_scalars(frame, surface.mesh.vertex_count(), &surface.scalars)?;
             Some((scalar_file(frame), encoded))
@@ -857,7 +866,7 @@ impl Sequence {
     }
 
     fn validate(&self) -> FluidResult<()> {
-        if !matches!(self.version, 1 | 3 | 4 | VERSION) || self.layers.is_empty() {
+        if !matches!(self.version, 1 | 3 | 4 | 5 | VERSION) || self.layers.is_empty() {
             return Err(invalid("unknown or empty fluid sequence"));
         }
         if let Some(cfg) = &self.foam {
@@ -903,7 +912,7 @@ impl Sequence {
                     )));
                 }
             }
-            if self.version >= VERSION
+            if self.scalar_track()
                 && *layer == Layer::Liquid
                 && samples.iter().any(|sample| sample.scalars.is_none())
             {
@@ -948,7 +957,7 @@ impl Sequence {
         layer: Layer,
         sample: &Sample,
     ) -> FluidResult<Option<Vec<u8>>> {
-        let required = self.version >= VERSION && layer == Layer::Liquid;
+        let required = self.scalar_track() && layer == Layer::Liquid;
         let Some(cache) = &sample.scalars else {
             if required {
                 return Err(invalid(format!(

@@ -448,6 +448,11 @@ impl Default for LiquidConfig {
 }
 
 impl LiquidConfig {
+    /// Both switches are hard gates for the shared secondary population.
+    pub fn uses_whitewater(&self) -> bool {
+        self.whitewater.enabled && self.foam.enabled && self.whitewater.max_particles > 0
+    }
+
     pub fn uses_narrow_band(&self) -> bool {
         self.narrow_band.unwrap_or(self.max_particles >= 1_000_000)
     }
@@ -1276,7 +1281,7 @@ impl DomainConfig {
             } else {
                 cap * 80
             };
-            let ww = if self.liquid.whitewater.enabled {
+            let ww = if self.liquid.uses_whitewater() {
                 (self.liquid.whitewater.max_particles as u64).saturating_mul(48)
             } else {
                 0

@@ -3106,6 +3106,7 @@ fn p_fluid_v5_hydrostatic_column_and_dye_lots() {
         for j in 0..2 {
             let mut e = valid_liquid_emitter();
             e.id = format!("layer{j}");
+            e.initial_velocity = [0.; 3];
             let z = j as f32 * 0.16;
             e.shape = LiquidEmitterShape::Box {
                 min: [0., 0., z],

@@ -266,7 +266,7 @@ physics
     color:[0.65,0.01,0.015],absorption:[1,62,48],roughness:0.08,mixing_rate:0.6}.
   Up to three additional recipes plus the carrier. Without a phase preset inherit the carrier.
   mixing_rate in s⁻¹ (0 keeps sharp ribbons). Mixing uses one shared velocity field.
-  whitewater is the master. foam:false leaves spray; foam:{edge_affinity:2,edge_shear_threshold:0.4,
+  Either foam:false or whitewater:false disables all secondary particles. Use foam:{edge_affinity:2,edge_shear_threshold:0.4,
     trapped_air_rate:18,crest_threshold:0.3,vorticity_threshold:30,dissolve_rate_s:0.8,
     clumping:0.55,bubble_radius_mm:0.6,tint:[1,0.94,0.88]} tunes cellular froth.
   Keep .scalars files with the liquid cache; auto materials read mix_color and foam_density.

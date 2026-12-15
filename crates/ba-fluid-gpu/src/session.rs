@@ -542,7 +542,7 @@ impl FluidSession {
         mesh: &FluidMesh,
     ) -> FluidResult<crate::sequence::PointFields> {
         match &mut self.liquid {
-            Some(s) => s.attributes(mesh),
+            Some(s) => s.attributes(mesh, self.mesher.as_ref().and_then(GpuMesher::staging)),
             None => Ok(vec![]),
         }
     }
@@ -866,10 +866,17 @@ impl FluidSession {
                 )
             })
             .collect();
+        // Don't perform a deprojected collider read per SDF splat
+        // in an empty scene. Triangle bands still count as obstacles.
+        let obstacles = if self.colliders.iter().any(|c| c.enabled) {
+            liquid.obstacle_sdf().clone()
+        } else {
+            mesher.empty_obstacles()
+        };
         let mesh = mesher.extract_with_solids(
             liquid.particle_buffer(),
             count,
-            liquid.obstacle_sdf(),
+            &obstacles,
             liquid.grid_interior(),
             &shapes,
         )?;

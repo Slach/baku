@@ -20,6 +20,7 @@ impl Optics {
                 storage_entry(3, true),
                 storage_entry(4, false),
                 storage_entry(5, false),
+                storage_entry(6, true),
             ],
         });
         let module = compile_module(ctx, "optical splat", crate::shaders::OPTICAL_SPLAT)?;
@@ -37,9 +38,10 @@ impl GpuLiquidSolver {
     pub(crate) fn attributes(
         &mut self,
         mesh: &FluidMesh,
+        staging: Option<&wgpu::Buffer>,
     ) -> FluidResult<crate::sequence::PointFields> {
         let mixed = self.palette.mixed();
-        let foam = self.liquid.foam.enabled && self.liquid.whitewater.enabled;
+        let foam = self.liquid.uses_whitewater();
         let Some(opt) = &self.optics else {
             return Ok(vec![]);
         };
@@ -80,6 +82,7 @@ impl GpuLiquidSolver {
                 storage_binding(3, &grid.obs_sdf),
                 storage_binding(4, &grid.fixed),
                 storage_binding(5, &grid.vel_rhs),
+                storage_binding(6, &grid.vel_prev),
             ],
         });
         let mut basis = [[0.; 10]; 4];
@@ -93,12 +96,12 @@ impl GpuLiquidSolver {
             row[6..].copy_from_slice(&[o.roughness, o.ior, o.transmission_weight, o.metallic]);
         }
         let secondary = if foam { self.whitewater_capacity } else { 0 };
-        let mut inputs = Vec::new();
+        let stride = usize::from(mixed) + usize::from(foam);
         // These buffers are dead between drift and the next P2G. Reuse them,
         // chunking meshes larger than the MAC RHS instead of raising peak VRAM.
         for (page, points) in mesh
             .positions
-            .chunks((grid.vel_rhs.size() / 32) as usize)
+            .chunks((grid.vel_rhs.size() / (16 * stride as u64)) as usize)
             .enumerate()
         {
             let [x, y, z] = self.dims;
@@ -118,17 +121,14 @@ impl GpuLiquidSolver {
             ];
             self.queue()
                 .write_buffer(&self.uniforms.sim, 0, cast_slice(&header));
-            inputs.clear();
-            inputs.extend(
-                points
-                    .iter()
-                    .map(|&[x, y, z]| [x, y, z, 0., 0., 0., 0., 0.]),
-            );
+            let bytes = (points.len() * 16 * stride) as u64;
+            // Both pre-force snapshots and the viscosity RHS are dead.
+            // Upload tightly packed XYZ; never construct a padded vertex array.
             self.queue()
-                .write_buffer(&grid.vel_rhs, 0, cast_slice(&inputs));
+                .write_buffer(&grid.vel_prev, 0, cast_slice(points));
             let mut encoder = device.create_command_encoder(&Default::default());
             if page == 0 {
-                encoder.clear_buffer(&grid.fixed, 0, Some(grid.vel_rhs.size() * 2));
+                encoder.clear_buffer(&grid.fixed, 0, Some(grid.vel_rhs.size() * stride as u64));
             }
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -150,29 +150,43 @@ impl GpuLiquidSolver {
                     flat_groups(points.len() as u32, 128),
                 );
             }
+            // Mesh extraction has already unmapped the frame's staging
+            // high-water buffer. Decode columns directly from its view.
+            let temp;
+            let read = if let Some(buf) = staging.filter(|b| b.size() >= bytes) {
+                buf
+            } else {
+                temp = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("standalone optical readback"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                &temp
+            };
+            encoder.copy_buffer_to_buffer(&grid.vel_rhs, 0, read, 0, bytes);
             self.queue().submit([encoder.finish()]);
-            let values = self
-                .ctx
-                .read_buffer_typed::<[f32; 8]>(&grid.vel_rhs, points.len())?;
-            for v in values {
-                if mixed {
-                    for (i, (_, column)) in out[..10].iter_mut().enumerate() {
-                        column.push(
-                            basis[0][i] * v[0]
-                                + basis[1][i] * v[1]
-                                + basis[2][i] * v[2]
-                                + basis[3][i] * v[3],
+            crate::mesher::map_and_read(device, read, bytes, |raw| {
+                let data = bytemuck::cast_slice::<u8, [f32; 4]>(raw);
+                for (i, (_, column)) in out.iter_mut().enumerate() {
+                    if mixed && i < 10 {
+                        let [a, b, c, d] = basis.map(|row| row[i]);
+                        column.extend(
+                            data.iter()
+                                .step_by(stride)
+                                .map(|v| a * v[0] + b * v[1] + c * v[2] + d * v[3]),
+                        );
+                    } else {
+                        let component = i - if mixed { 10 } else { 0 };
+                        column.extend(
+                            data.iter()
+                                .skip(usize::from(mixed))
+                                .step_by(stride)
+                                .map(|v| v[component]),
                         );
                     }
                 }
-                if foam {
-                    for ((_, column), value) in
-                        out[if mixed { 10 } else { 0 }..].iter_mut().zip(&v[4..7])
-                    {
-                        column.push(*value);
-                    }
-                }
-            }
+            })?;
         }
         Ok(out)
     }

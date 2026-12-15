@@ -1,3 +1,5 @@
+override PHASES: bool = true;
+override AERATION: bool = true;
 // =============================================================================
 // liquid_g2p.wgsl (V3 — Centred Staggered MAC APIC/FLIP Gather, Substep-Invariant
 // Time-Rate Wall Adhesion, Per-Collider Sticky ABI, Distinct Stuck Count,
@@ -187,10 +189,12 @@ fn sample_sdf_gp(gp_in: vec3<f32>) -> f32 {
 }
 
 fn sample_sdf_world(pos: vec3<f32>) -> f32 {
+  if ((params.bounds_flags.x&256u)!=0u) {return 1e10;}
   return sample_sdf_gp(world_to_grid(pos) - vec3<f32>(0.5));
 }
 
 fn sample_obsvel_world(pos: vec3<f32>) -> vec3<f32> {
+  if ((params.bounds_flags.x&256u)!=0u) {return vec3<f32>(0.0);}
   var gp = world_to_grid(pos) - vec3<f32>(0.5);
   gp = select(vec3<f32>(0.0), gp, finite_v3(gp));
   gp = clamp(gp, vec3<f32>(-1.0e6), vec3<f32>(1.0e6));
@@ -233,7 +237,7 @@ fn sdf_normal_world(pos: vec3<f32>) -> vec3<f32> {
 
 fn liquid_mass(c: vec3<i32>) -> f32 {
   if (any(c < vec3<i32>(0)) || any(c >= vec3<i32>(params.grid_dims.xyz))) { return 1.0; }
-  if (grid_obs_sdf[cell_index_clamped(c.x, c.y, c.z)].w <= 0.0) { return 1.0; }
+  if ((params.bounds_flags.x&256u)==0u && grid_obs_sdf[cell_index_clamped(c.x, c.y, c.z)].w <= 0.0) { return 1.0; }
   return grid_vel[face_index_clamped(c.x, c.y, c.z)].w;
 }
 
@@ -429,7 +433,7 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   let c = vec3<i32>(floor(rel));
   var mass = 1.0;
   var air = 1.0;
-  if (params.whitewater_cfg.w > 0.0) {
+  if (AERATION && params.whitewater_cfg.w > 0.0) {
     mass = liquid_mass(c);
     air = min(min(liquid_mass(c + vec3<i32>(1, 0, 0)), liquid_mass(c - vec3<i32>(1, 0, 0))),
                 min(min(liquid_mass(c + vec3<i32>(0, 1, 0)), liquid_mass(c - vec3<i32>(0, 1, 0))),
@@ -439,7 +443,7 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   let near_air_gate = clamp((0.24 - air) / 0.24, 0.0, 1.0);
 
   // Foam parameter unpacking. Units match foam_a/foam_b comments above.
-  let foam_enabled = params.whitewater_cfg.w > 0.0 && params.foam_b.w > 0.0 && near_air_gate > 0.0;
+  let foam_enabled = AERATION && params.whitewater_cfg.w > 0.0 && params.foam_b.w > 0.0 && near_air_gate > 0.0;
   let trapped_air_rate = max(params.foam_a.x, 0.0);
   let crest_threshold = max(params.foam_a.y, 0.0);
   let edge_affinity = max(params.foam_a.z, 0.0);
@@ -565,7 +569,7 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
 
   // ---- Legacy spray hazard (preserved verbatim) ----
   var spray_rate_s = 0.0;
-  if (params.whitewater_cfg.w > 0.0 && speed > params.whitewater_cfg.x) {
+  if (AERATION && params.whitewater_cfg.w > 0.0 && speed > params.whitewater_cfg.x) {
     let strain = 0.25 * dx * sqrt(dot(c_row0, c_row0) + dot(c_row1, c_row1) + dot(c_row2, c_row2));
     let kick = length(v_pic - v_prev - (params.gravity_dt.xyz + params.force_field.xyz) * dt);
     let crest = max(strain, kick);
@@ -624,7 +628,7 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   var wants_spawn = false;
   var spawn_kind = KIND_SPRAY;
   var spawn_edge = false;
-  if (total_rate_s > 0.0) {
+  if (AERATION && total_rate_s > 0.0) {
     phase += u32(clamp(round(total_rate_s * dt * 65536.0), 0.0, 4.0e9));
     if (phase >= 65536u && sum_rate_s > 0.0) {
       wants_spawn = true;
@@ -655,7 +659,7 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   p.c0_wet = vec4<f32>(clamp(c_row0, -c_lim, c_lim), clamp(wetness, 0.0, 1.0));
   p.c1_age = vec4<f32>(clamp(c_row1, -c_lim, c_lim), max(p.c1_age.w, 0.0) + dt);
   p.c2_flags = vec4<f32>(clamp(c_row2, -c_lim, c_lim), bitcast<f32>(flags));
-  if (params.densities.x > 0.0 && particles[pid].c1_age.w < 0.0) {
+  if ((PHASES && params.densities.x > 0.0) && particles[pid].c1_age.w < 0.0) {
     p.c1_age.w = particles[pid].c1_age.w;
   }
   particles[pid] = p;

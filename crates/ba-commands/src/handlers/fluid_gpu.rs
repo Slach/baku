@@ -328,7 +328,7 @@ pub fn run_gpu_fluid_bake(
     let layered = thin_film.is_some()
         || shallow_water.is_some()
         || colliders.iter().any(|c| !c.keyframes.is_empty())
-        || (mode != SolverMode::Gas && domain.liquid.whitewater.enabled);
+        || (mode != SolverMode::Gas && domain.liquid.uses_whitewater());
     // Presets already use solver time (the wall/lake impact fires exactly once
     // at step 0). Only caller-authored windows are in scene coordinates.
     let origin = frame_start - i64::from(output.preroll);

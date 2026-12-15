@@ -1,3 +1,4 @@
+override PHASES: bool = true;
 // =============================================================================
 // liquid_p2g.wgsl (V3 — Centred Staggered MAC APIC P2G, Half-Voxel Wall Aligned)
 //
@@ -92,6 +93,7 @@ fn cell_is_solid(xc: i32, yc: i32, zc: i32, nx: i32, ny: i32, nz: i32) -> bool {
   if (xc < 0 || yc < 0 || zc < 0 || xc >= nx || yc >= ny || zc >= nz) {
     return true;
   }
+  if ((params.bounds_flags.x&256u)!=0u) {return false;}
   let ci = u32(xc) + u32(yc) * u32(nx) + u32(zc) * u32(nx) * u32(ny);
   if (ci >= arrayLength(&grid_obs_sdf)) {
     return true;
@@ -120,7 +122,7 @@ fn scatter_face(axis: u32, base: vec3<i32>, frac: vec3<f32>, velocity: f32,
     let o = vec3<u32>(k % 3u, (k / 3u) % 3u, k / 9u);
     let hi = base + vec3<i32>(o);
     let lo = hi - delta;
-    if (cell_is_solid(lo.x, lo.y, lo.z, n.x, n.y, n.z) &&
+    if ((params.bounds_flags.x&256u)==0u && cell_is_solid(lo.x, lo.y, lo.z, n.x, n.y, n.z) &&
         cell_is_solid(hi.x, hi.y, hi.z, n.x, n.y, n.z)) { continue; }
     let w = wx[o.x] * wy[o.y] * wz[o.z];
     sum += w;
@@ -169,7 +171,7 @@ fn clear_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
     return;
   }
 
-  if (params.densities.x > 0.0) {
+  if ((PHASES && params.densities.x > 0.0)) {
     let j = material_offset(idx);
     for (var k = 0u; k < 4u; k++) { atomicStore(&grid_fixed[j+k], 0); }
   }
@@ -249,7 +251,7 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
 
   // Reserve exactly one marker per home cell. An invertible, changing
   // integer permutation makes the winner independent of atomic arrival.
-  if (params.densities.x > 0.0 && any(params.mixing > vec4<f32>(0.0))) {
+  if ((PHASES && params.densities.x > 0.0) && any(params.mixing > vec4<f32>(0.0))) {
     let q = min(vec3<u32>(rel),params.grid_dims.xyz-vec3<u32>(1u));
     let tick = 31u*params.bounds_flags.z+(params.bounds_flags.y&65535u);
     let key = ((pid ^ (tick*2654435769u)) & 0x3fffffffu)+1u;
@@ -319,7 +321,7 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
           atomicAdd(&grid_fixed[b + 6u], i32(clamp(round(m_norm * w3 * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT)));
           let vol = i32(clamp(round(v_norm * w3 * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT));
           atomicAdd(&grid_fixed[b + 7u], vol);
-          if (params.densities.x > 0.0 && vol > 0) {
+          if ((PHASES && params.densities.x > 0.0) && vol > 0) {
             let j = material_offset(fi);
             let partial = vec3<i32>(round(fractions * f32(vol)));
             if (partial.x > 0) { atomicAdd(&grid_fixed[j+1u], partial.x); }

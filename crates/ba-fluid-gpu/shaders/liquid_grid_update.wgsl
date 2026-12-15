@@ -1,3 +1,4 @@
+override PHASES: bool = true;
 // =============================================================================
 // liquid_grid_update.wgsl (V2 — MAC Staggered Grid Forces, Balanced CSF,
 // Per-Collider Sticky Wall Material ABI, & Frozen-RHS Backward-Euler Viscosity)
@@ -127,6 +128,7 @@ fn obs_vel_clamped(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32) -> vec4
 }
 
 fn is_cell_solid(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32) -> bool {
+  if ((params.bounds_flags.x&256u)!=0u) {return false;}
   if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) {
     return false;
   }
@@ -139,7 +141,7 @@ fn fetch_color(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32, fx: u32, fy
     return 0.0;
   }
   let fi = face_idx(u32(ix), u32(iy), u32(iz), fx, fy);
-  let m = f32(grid_fixed[fi * 8u + select(6u,7u,params.densities.x > 0.0)]) / P2G_MASS_SCALE;
+  let m = f32(grid_fixed[fi * 8u + select(6u,7u,(PHASES && params.densities.x > 0.0))]) / P2G_MASS_SCALE;
   return clamp(m, 0.0, 1.0);
 }
 
@@ -244,7 +246,7 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   let mmx = f32(grid_fixed[base + 1u]) / P2G_MASS_SCALE;
   let mmy = f32(grid_fixed[base + 3u]) / P2G_MASS_SCALE;
   let mmz = f32(grid_fixed[base + 5u]) / P2G_MASS_SCALE;
-  let m_cell = select(0.0, f32(grid_fixed[base + select(6u,7u,params.densities.x > 0.0)]) / P2G_MASS_SCALE, gid.x < nx && gid.y < ny && gid.z < nz);
+  let m_cell = select(0.0, f32(grid_fixed[base + select(6u,7u,(PHASES && params.densities.x > 0.0))]) / P2G_MASS_SCALE, gid.x < nx && gid.y < ny && gid.z < nz);
 
   let u_valid = (gid.y < ny && gid.z < nz) && (mmx > MASS_EPS);
   let v_valid = (gid.x < nx && gid.z < nz) && (mmy > MASS_EPS);
@@ -301,7 +303,7 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Face force density: F_f = sigma * kappa_f * (C_hi - C_lo) / dx  [N/m^3]
   // Convex drop (kappa > 0, C_lo = 1, C_hi = 0) => F_f < 0 (pulls INWARD!).
   // Flat profile => kappa === 0 => F_f === 0!
-  if (params.densities.x > 0.0) {
+  if ((PHASES && params.densities.x > 0.0)) {
     rho = material_rho(fidx);
     sigma = dot(mass_fractions(fidx), params.tensions);
   }
@@ -462,7 +464,7 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   grid_vel[fidx] = out_v;
   // FROZEN post-force, pre-viscosity RHS for backward-Euler Red-Black viscosity!
   var source = out_v;
-  if (params.densities.x > 0.0) { source.w = bitcast<f32>(pack2x16float(vec2<f32>(m_cell,rho))); }
+  if ((PHASES && params.densities.x > 0.0)) { source.w = bitcast<f32>(pack2x16float(vec2<f32>(m_cell,rho))); }
   grid_vel_rhs[fidx] = source;
 
 }
@@ -489,12 +491,12 @@ fn solve_face_visc_axis(
   fx: u32, fy: u32, fz: u32,
 ) -> f32 {
   let valid_bit = 1u << axis;
-  let stride = vec3<u32>(1u,fx,fx*fy)[axis];
   var diffusion = alpha;
   var face_mu = local_mu;
-  if (params.densities.x > 0.0) {
+  if ((PHASES && params.densities.x > 0.0)) {
     let self_i = face_idx(u32(gx),u32(gy),u32(gz),fx,fy);
-    let prop = face_properties(self_i,stride,vec3<i32>(gx,gy,gz)[axis]);
+    let slot = 8u*self_i+1u+axis*2u;
+    let prop = vec2<f32>(bitcast<f32>(grid_fixed[slot]),bitcast<f32>(grid_fixed[slot+1u]));
     face_mu = prop.x;
     diffusion = (face_mu/prop.y)*params.gravity_dt.w*params.domain_max_inv_dx.w*params.domain_max_inv_dx.w;
     if (diffusion==0.0) {return rhs_val;}
@@ -546,8 +548,8 @@ fn solve_face_visc_axis(
       // Shared harmonic viscosity: a thin carrier does not inherit
       // the full shear resistance of an adjacent viscous inclusion.
       var weight = 1.0;
-      if (params.densities.x > 0.0) {
-        let other = face_properties(nfi,stride,vec3<i32>(sx,sy,sz)[axis]).x;
+      if ((PHASES && params.densities.x > 0.0)) {
+        let other = bitcast<f32>(grid_fixed[8u*nfi+1u+axis*2u]);
         weight = 2.0 * other / max(face_mu + other,1e-12);
       }
       sum_nb += weight * val;
@@ -565,7 +567,11 @@ fn solve_face_visc_axis(
 }
 
 @compute @workgroup_size(64)
-fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn grid_viscosity_rb(@builtin(global_invocation_id) lane: vec3<u32>) {
+  // Two neighbouring x faces have opposite parity. Dispatch just the
+  // requested colour; the six stencil neighbours are immutable this pass.
+  let parity=(lane.y+lane.z+params.bounds_flags.y)&1u;
+  let gid=vec3<u32>(2u*lane.x+parity,lane.yz);
   let nx = params.grid_dims.x;
   let ny = params.grid_dims.y;
   let nz = params.grid_dims.z;
@@ -576,9 +582,6 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= fx || gid.y >= fy || gid.z >= fz) {
     return;
   }
-  if (((gid.x + gid.y + gid.z) & 1u) != (params.bounds_flags.y & 1u)) {
-    return;
-  }
 
   let fidx = face_idx(gid.x, gid.y, gid.z, fx, fy);
   let vbits = bitcast<u32>(grid_vel_prev[fidx].w);
@@ -586,14 +589,11 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  var mu = max(params.fluid_phys.z, 0.0);
+  let mu = max(params.fluid_phys.z, 0.0);
   var rho = max(params.fluid_phys.x, 1.0);
   var shear_n = params.rheology.x;
   var yield_stress = params.rheology.y;
-  if (params.densities.x > 0.0) {
-    mu = bitcast<f32>(grid_fixed[8u*fidx]);
-  }
-  if (mu <= 1e-12 && params.densities.x == 0.0) {
+  if (mu <= 1e-12 && (!PHASES || params.densities.x == 0.0)) {
     return;
   }
 
@@ -613,7 +613,7 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
   let inz = i32(nz);
 
   var mu_eff = mu;
-  if (params.densities.x == 0.0) {
+  if ((!PHASES || params.densities.x == 0.0) && (shear_n!=1.0 || yield_stress!=0.0)) {
     mu_eff = apparent_viscosity(gid,cur.xyz,mu,shear_n,yield_stress);
   }
   let alpha = (mu_eff / rho) * dt / max(dx * dx, 1e-12);
@@ -671,6 +671,7 @@ fn material_rho(fi: u32) -> f32 {
 // independently on the red and black iterates. Store it in the now dead
 // P2G x-momentum lane. A shared pair has a single dynamic conductance.
 fn apparent_viscosity(gid:vec3<u32>, centre:vec3<f32>, mu:f32, shear_n:f32, yield_stress:f32)->f32 {
+  if (shear_n==1.0 && yield_stress==0.0) {return mu;}
   let dx = params.domain_min_dx.w;
   let ix = i32(gid.x);
   let iy = i32(gid.y);
@@ -759,5 +760,22 @@ fn seed_head(@builtin(global_invocation_id) q:vec3<u32>){
     head-=params.gravity_dt.z*params.domain_min_dx.w*min_rho/mobility;
     pressure_seed[q.x+d.x*(q.y+d.y*(z-1u))]=head;
     above=v.y;
+  }
+}
+
+// Six unused momentum words cache the three (mu,rho) pairs verbatim.
+// No packing of apparent viscosity: yield terms need the f32 range.
+@compute @workgroup_size(64)
+fn freeze_faces(@builtin(global_invocation_id) q:vec3<u32>) {
+  let d=params.grid_dims.xyz+vec3<u32>(1u);
+  if (any(q>=d)) {return;}
+  let fi=face_idx(q.x,q.y,q.z,d.x,d.y);
+  if ((bitcast<u32>(grid_vel_prev[fi].w)&7u)==0u) {return;}
+  let stride=vec3<u32>(1u,d.x,d.x*d.y);
+  for(var axis=0u;axis<3u;axis++){
+    let props=face_properties(fi,stride[axis],i32(q[axis]));
+    let j=8u*fi+1u+2u*axis;
+    grid_fixed[j]=bitcast<i32>(props.x);
+    grid_fixed[j+1u]=bitcast<i32>(props.y);
   }
 }

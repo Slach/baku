@@ -614,6 +614,10 @@ impl FluidMesh {
         // A wall can consume a sizeable fraction of a one-sample sheet.
         // Project first, then use *free* area for dV: a contact vertex
         // whose normal points through the wall cannot contribute.
+        if walls.is_empty() {
+            self.finish_free_surface(target, dx, floor);
+            return;
+        }
         let mut candidates = vec![0u64; self.vertex_count()];
         for ((p, &near), mask) in self.positions.iter_mut().zip(near).zip(&mut candidates) {
             if !near {
@@ -685,6 +689,50 @@ impl FluidMesh {
             }
         }
         protect_faces(self, &walls, &candidates, dx);
+        self.recompute_normals();
+    }
+
+    // In an obstacle-free domain the volume differential and the signed
+    // volume share all three indexed fetches. No constraint masks, no
+    // projection, no second read of the entire triangle array.
+    fn finish_free_surface(&mut self, target: f64, dx: f32, floor: f32) {
+        let mut gradient = vec![Vec3::ZERO; self.vertex_count()];
+        for pass in 0..3 {
+            if pass > 0 {
+                gradient.fill(Vec3::ZERO);
+            }
+            let mut sum = 0_f64;
+            for &[a, b, c] in self.indices.as_chunks::<3>().0 {
+                let [i, j, k] = [a, b, c].map(|i| i as usize);
+                let [u, v, w] = [i, j, k].map(|p| Vec3::from(self.positions[p]));
+                let area = (v - u).cross(w - u) / 6.;
+                gradient[i] += area;
+                gradient[j] += area;
+                gradient[k] += area;
+                let h = v.as_dvec3().cross(w.as_dvec3());
+                sum += u.as_dvec3().dot(h);
+            }
+            let volume = sum / 6.;
+            if volume <= 0.35 * target || target <= 0. || (volume - target).abs() < 0.001 * target {
+                break;
+            }
+            let mut free_area = 0.;
+            for g in &mut gradient {
+                let len = g.length();
+                *g /= len.max(floor);
+                free_area += f64::from(len * g.length());
+            }
+            if free_area <= 0. {
+                break;
+            }
+            let shift = (((target - volume) / free_area) as f32).clamp(-0.10 * dx, 0.14 * dx);
+            for (point, &g) in self.positions.iter_mut().zip(&gradient) {
+                *point = (Vec3::from(*point) + g * shift).to_array();
+            }
+            if pass == 0 && shift.abs() < 0.08 * dx {
+                break;
+            }
+        }
         self.recompute_normals();
     }
 
@@ -1091,7 +1139,7 @@ fn buffer_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_>
 
 /// Decode directly from the staging view. Avoid making an additional
 /// full-frame copy of the interleaved GPU payload.
-fn map_and_read<T>(
+pub(crate) fn map_and_read<T>(
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,
     size: u64,
@@ -1352,7 +1400,14 @@ impl GpuMesher {
         let sdf_fixed_bytes = header_bytes + cells * SDF_FIXED_STRIDE;
         let sdf_scalar_bytes = cells * SDF_SCALAR_STRIDE;
         let surf_vel_bytes = cells * SURF_VEL_STRIDE;
-        let active_bytes = active_capacity * ACTIVE_CELL_STRIDE;
+        // The inactive ping-pong SDF is dead by MC classification. Reuse
+        // it when a logical cell address + case mask fit in one word.
+        let packed = u64::from(nx) * u64::from(ny) * u64::from(nz) <= 1 << 24;
+        let active_bytes = if packed {
+            0
+        } else {
+            active_capacity * ACTIVE_CELL_STRIDE
+        };
         let vertex_bytes = max_vertices * VERTEX_STRIDE;
         let index_bytes = max_triangles * 3 * INDEX_STRIDE;
         let tri_table_bytes = TRI_TABLE_ENTRIES * size_of::<i32>() as u64;
@@ -1436,9 +1491,29 @@ impl GpuMesher {
             tri_table_bytes,
             storage_usage,
         );
-        let active_cells = make_buffer("fluid-mesher-active-cells", active_bytes, storage_usage);
-        let out_vertices = make_buffer("fluid-mesher-vertices", vertex_bytes, storage_usage);
-        let out_indices = make_buffer("fluid-mesher-indices", index_bytes, storage_usage);
+        let active_cells = if packed {
+            if config.meshing.sdf_smoothing_iters.is_multiple_of(2) {
+                sdf_b.clone()
+            } else {
+                sdf_a.clone()
+            }
+        } else {
+            make_buffer("fluid-mesher-active-cells", active_bytes, storage_usage)
+        };
+        // Preflight the complete author budget above. Grow outputs only on
+        // demand; a failed prefix is never published or used for smoothing.
+        let max_vertices = max_vertices.min(524288);
+        let max_triangles = max_triangles.min(1048576);
+        let out_vertices = make_buffer(
+            "fluid-mesher-vertices",
+            max_vertices * VERTEX_STRIDE,
+            storage_usage,
+        );
+        let out_indices = make_buffer(
+            "fluid-mesher-indices",
+            max_triangles * 3 * INDEX_STRIDE,
+            storage_usage,
+        );
         let counters = make_buffer("fluid-mesher-counters", COUNTERS_BYTES, storage_usage);
         // Written by `build_mc_dispatch`, then read back by the driver as the
         // argument block of `dispatch_workgroups_indirect`, all inside one pass.
@@ -1613,7 +1688,11 @@ impl GpuMesher {
             "fluid-mesher-smooth-sdf",
             &surface_pipeline_layout,
             &surface_module,
-            "smooth_sdf_narrow_band",
+            if scale == 2 {
+                "smooth_page"
+            } else {
+                "smooth_sdf_narrow_band"
+            },
         );
         let field_pass =
             |entry| make_pipeline(entry, &surface_pipeline_layout, &surface_module, entry);
@@ -1730,7 +1809,6 @@ impl GpuMesher {
             &self.sdf_b,
             &self.surf_vel,
             &self.tri_table,
-            &self.active_cells,
             &self.out_vertices,
             &self.out_indices,
             &self.counters,
@@ -1743,6 +1821,11 @@ impl GpuMesher {
         .map(wgpu::Buffer::size)
         .sum::<u64>()
             + self.readback.as_ref().map_or(0, wgpu::Buffer::size)
+            + if self.active_cells == self.sdf_a || self.active_cells == self.sdf_b {
+                0
+            } else {
+                self.active_cells.size()
+            }
     }
     /// The configuration this mesher was built for.
     #[must_use]
@@ -1779,6 +1862,13 @@ impl GpuMesher {
             None,
             &[],
         )
+    }
+
+    pub(crate) fn staging(&self) -> Option<&wgpu::Buffer> {
+        self.readback.as_ref()
+    }
+    pub(crate) fn empty_obstacles(&self) -> wgpu::Buffer {
+        self.no_solids.clone()
     }
 
     pub(crate) fn extract_with_solids(
@@ -1900,6 +1990,14 @@ impl GpuMesher {
             pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
 
             if smooth_iters > 0 {
+                let smoothing = if self.band[2] == 0 {
+                    cell_groups
+                } else {
+                    self.check_workgroups_2d(
+                        (u64::from(self.band[3]) + 1) * u64::from(WORKGROUP_SIZE),
+                        "curvature tiles",
+                    )?
+                };
                 pass.set_pipeline(&self.smooth_pipeline);
                 for iteration in 0..smooth_iters {
                     let group = if iteration.is_multiple_of(2) {
@@ -1908,7 +2006,7 @@ impl GpuMesher {
                         &surface_groups.reverse
                     };
                     pass.set_bind_group(0, group, &[]);
-                    pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
+                    pass.dispatch_workgroups(smoothing.0, smoothing.1, 1);
                 }
             }
 
@@ -1992,6 +2090,35 @@ impl GpuMesher {
         let vertex_overflow = extracted.overflow_flags & COUNTER_VERTEX_OVERFLOW != 0;
         let triangle_overflow = extracted.overflow_flags & COUNTER_TRIANGLE_OVERFLOW != 0;
 
+        let cap = &self.config.meshing;
+        if (vertex_overflow && self.max_vertices < u64::from(cap.max_vertices))
+            || (triangle_overflow && self.max_triangles < u64::from(cap.max_triangles))
+        {
+            self.mc_field_a = None;
+            self.mc_field_b = None;
+            self.max_vertices = u64::from(cap.max_vertices);
+            self.max_triangles = u64::from(cap.max_triangles);
+            let output = |label, size| {
+                self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                })
+            };
+            self.out_vertices = output("full MC vertices", self.max_vertices * VERTEX_STRIDE);
+            self.out_indices = output("full MC indices", self.max_triangles * 3 * INDEX_STRIDE);
+            let mut retry = self.extract_with_solids(
+                particles_buf,
+                particle_count,
+                solids,
+                interior_groups.map(|_| &interior),
+                shapes,
+            )?;
+            retry.extract_ms = started.elapsed().as_secs_f64() * 1000.;
+            return Ok(retry);
+        }
+
         let vertex_count = u64::from(extracted.vertex_count).min(self.max_vertices);
         let triangle_count = u64::from(extracted.triangle_count).min(self.max_triangles);
 
@@ -2031,21 +2158,37 @@ impl GpuMesher {
                 let (vertex_data, index_data) = raw.split_at(vertex_read_bytes as usize);
                 let mut positions = Vec::with_capacity(vertex_count as usize);
                 let mut velocities = Vec::with_capacity(vertex_count as usize);
-                let mut near = Vec::with_capacity(vertex_count as usize);
+                let mut near = if shapes.is_empty() {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(vertex_count as usize)
+                };
                 for row in vertex_data.as_chunks::<{ size_of::<IndexedVertex>() }>().0 {
                     let vertex = pod_read_unaligned::<IndexedVertex>(row);
                     let [x, y, z, contact] = vertex.pos;
                     let [u, v, w, _] = vertex.velocity;
                     positions.push([x, y, z]);
                     velocities.push([u, v, w]);
-                    near.push(contact > 0.0 || self.config.meshing.taubin_iters > 1);
-                }
-                let mut indices = Vec::with_capacity(triangle_count as usize * 3);
-                for row in index_data.as_chunks::<12>().0 {
-                    let tri = pod_read_unaligned::<[u32; 3]>(row);
-                    if tri.iter().all(|&i| u64::from(i) < vertex_count) {
-                        indices.extend_from_slice(&tri);
+                    if !shapes.is_empty() {
+                        near.push(contact > 0.0 || self.config.meshing.taubin_iters > 1);
                     }
+                }
+                let mut indices = bytemuck::cast_slice::<u8, u32>(index_data).to_vec();
+                if vertex_overflow
+                    || indices
+                        .iter()
+                        .copied()
+                        .max()
+                        .is_some_and(|i| u64::from(i) >= vertex_count)
+                {
+                    indices = indices
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .filter(|tri| tri.iter().all(|&i| u64::from(i) < vertex_count))
+                        .flatten()
+                        .copied()
+                        .collect();
                 }
                 (positions, velocities, near, indices)
             })?;
@@ -2134,7 +2277,7 @@ impl GpuMesher {
                 u32::try_from(self.max_vertices).unwrap_or(u32::MAX),
                 u32::try_from(self.max_triangles).unwrap_or(u32::MAX),
                 u32::try_from(self.cells).unwrap_or(u32::MAX),
-                0,
+                u32::from(self.active_cells == self.sdf_a || self.active_cells == self.sdf_b),
             ],
         }
     }
@@ -2162,10 +2305,10 @@ impl GpuMesher {
                 reverse: self.build_surface_bind_group(particles, solids, interior, true),
             });
         }
-        if self.mc_field_a.is_none() {
+        if self.mc_field_a.is_none() && self.active_cells != self.sdf_a {
             self.mc_field_a = Some(self.build_mc_bind_group(&self.sdf_a));
         }
-        if self.mc_field_b.is_none() {
+        if self.mc_field_b.is_none() && self.active_cells != self.sdf_b {
             self.mc_field_b = Some(self.build_mc_bind_group(&self.sdf_b));
         }
     }

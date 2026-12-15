@@ -285,9 +285,8 @@ fn clear_surface(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
   atomicStore(&sdf_fixed[base + 2u], 0);
   atomicStore(&sdf_fixed[base + 3u], 0);
 
-  sdf_a[idx] = params.kernel.y;
-  sdf_b[idx] = params.kernel.y;
-  surf_vel[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  // finalize_moments and finalize_sdf fully overwrite surf_vel and
+  // sdf_a respectively. Each smoothing pass writes the entire live prefix.
 }
 
 // -----------------------------------------------------------------------------
@@ -529,16 +528,14 @@ fn splat_particles_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
   let ez = i32(ceil(ext_vec.z));
   let centre = vec3<i32>(i32(floor(x_hat.x)), i32(floor(x_hat.y)), i32(floor(x_hat.z)));
 
-  for (var oz: i32 = -ez; oz <= ez; oz = oz + 1) {
-    let cz = centre.z + oz;
-    if (cz < 0 || cz > hi.z) { continue; }
-    for (var oy: i32 = -ey; oy <= ey; oy = oy + 1) {
-      let cy = centre.y + oy;
-      if (cy < 0 || cy > hi.y) { continue; }
-      for (var ox: i32 = -ex; ox <= ex; ox = ox + 1) {
-        let cx = centre.x + ox;
-        if (cx < 0 || cx > hi.x) { continue; }
-
+  // Intersect the old integer box with the maximum support sphere's
+  // conservative enclosing box. Avoid 7^3 inner-loop bounds tests.
+  let extent=vec3<i32>(ex,ey,ez);
+  let box_min = max(max(centre-extent,vec3<i32>(0)),vec3<i32>(ceil(x_hat-vec3<f32>(3.001))));
+  let box_max = min(min(centre+extent,hi),vec3<i32>(floor(x_hat+vec3<f32>(3.001))));
+  for(var cz=box_min.z;cz<=box_max.z;cz++){
+    for(var cy=box_min.y;cy<=box_max.y;cy++){
+      for(var cx=box_min.x;cx<=box_max.x;cx++){
         let d = vec3<f32>(f32(cx) - x_hat.x, f32(cy) - x_hat.y, f32(cz) - x_hat.z);
         let gd = vec3<f32>(
           g00 * d.x + g01 * d.y + g02 * d.z,
@@ -699,16 +696,18 @@ fn neighbor_weight(centre: f32, sample_value: f32, centre_v4: vec4<f32>, sample_
 // -----------------------------------------------------------------------------
 // Pass 6: smooth_sdf_narrow_band
 // -----------------------------------------------------------------------------
-@compute @workgroup_size(128)
-fn smooth_sdf_narrow_band(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let nx = params.grid_dims.x;
-  let ny = params.grid_dims.y;
-  let nz = params.grid_dims.z;
-  if (nx == 0u || ny == 0u || nz == 0u) { return; }
+// Reuse the 8³ sparse page and one-cell apron across all nineteen
+// samples of the curvature stencil. Velocity is fetched only for wet pairs.
+var<workgroup> distance_tile: array<f32,1000>;
+var<workgroup> address_tile: array<u32,1000>;
+fn tile_mixed(i:u32,u:u32,v:u32)->f32{
+  return 0.25*(distance_tile[i+u+v]-distance_tile[i+u-v]-distance_tile[i-u+v]+distance_tile[i-u-v]);
+}
 
-  let idx = gid.x + gid.y * (nwg.x * 128u);
-  if (idx >= surface_cell_count(nx, ny, nz)) { return; }
-
+fn filter_sample(idx:u32,local:u32) {
+  let nx=params.grid_dims.x;
+  let ny=params.grid_dims.y;
+  let nz=params.grid_dims.z;
   let c = sdf_a[idx];
   let smooth_weight = clamp(params.kernel.w, 0.0, 1.0);
   if (abs(c) > NARROW_BAND_HALF_WIDTH || !(smooth_weight > 0.0)) {
@@ -723,13 +722,28 @@ fn smooth_sdf_narrow_band(@builtin(global_invocation_id) gid: vec3<u32>, @builti
     return;
   }
 
-  let i_xm = cell_index(co.x - 1u, co.y, co.z, nx, ny);
-  let i_xp = cell_index(co.x + 1u, co.y, co.z, nx, ny);
-  let i_ym = cell_index(co.x, co.y - 1u, co.z, nx, ny);
-  let i_yp = cell_index(co.x, co.y + 1u, co.z, nx, ny);
-  let i_zm = cell_index(co.x, co.y, co.z - 1u, nx, ny);
-  let i_zp = cell_index(co.x, co.y, co.z + 1u, nx, ny);
+  var i_xm: u32;
+  var i_xp: u32;
+  var i_ym: u32;
+  var i_yp: u32;
+  var i_zm: u32;
+  var i_zp: u32;
+  if (params.band.z>0u){
+    i_xm=address_tile[local-1u];
+    i_xp=address_tile[local+1u];
+    i_ym=address_tile[local-10u];
+    i_yp=address_tile[local+10u];
+    i_zm=address_tile[local-100u];
+    i_zp=address_tile[local+100u];
+  } else {
+    i_xm = cell_index(co.x - 1u, co.y, co.z, nx, ny);
+    i_xp = cell_index(co.x + 1u, co.y, co.z, nx, ny);
+    i_ym = cell_index(co.x, co.y - 1u, co.z, nx, ny);
+    i_yp = cell_index(co.x, co.y + 1u, co.z, nx, ny);
+    i_zm = cell_index(co.x, co.y, co.z - 1u, nx, ny);
+    i_zp = cell_index(co.x, co.y, co.z + 1u, nx, ny);
 
+  }
   let v_xm = sanitize_sdf(sdf_a[i_xm]);
   let v_xp = sanitize_sdf(sdf_a[i_xp]);
   let v_ym = sanitize_sdf(sdf_a[i_ym]);
@@ -774,7 +788,12 @@ fn smooth_sdf_narrow_band(@builtin(global_invocation_id) gid: vec3<u32>, @builti
   let ex=vec3<u32>(1u,0u,0u);
   let ey=vec3<u32>(0u,1u,0u);
   let ez=vec3<u32>(0u,0u,1u);
-  let off=vec3<f32>(mixed(co,ey,ez), mixed(co,ez,ex), mixed(co,ex,ey));
+  var off:vec3<f32>;
+  if (params.band.z>0u) {
+    off=vec3<f32>(tile_mixed(local,10u,100u),tile_mixed(local,100u,1u),tile_mixed(local,1u,10u));
+  }else{
+    off=vec3<f32>(mixed(co,ey,ez),mixed(co,ez,ex),mixed(co,ex,ey));
+  }
   let curvature = dot(vec3<f32>(1.0)-n*n,diag) - 2.0*dot(n.yzx*n.zxy,off);
   let confidence = smoothstep(0.001,0.025,g2);
   let tangential = mix(0.65*mean_dev, 0.18*curvature, confidence);
@@ -794,6 +813,43 @@ fn smooth_sdf_narrow_band(@builtin(global_invocation_id) gid: vec3<u32>, @builti
   sdf_b[idx] = result;
 }
 
+@compute @workgroup_size(128)
+fn smooth_sdf_narrow_band(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let nx = params.grid_dims.x;
+  let ny = params.grid_dims.y;
+  let nz = params.grid_dims.z;
+  if (nx == 0u || ny == 0u || nz == 0u) { return; }
+
+  let idx = gid.x + gid.y * (nwg.x * 128u);
+  if (idx >= surface_cell_count(nx, ny, nz)) { return; }
+
+  if(params.band.z==0u){ filter_sample(idx,0u); }
+}
+
+@compute @workgroup_size(128)
+fn smooth_page(@builtin(workgroup_id) group:vec3<u32>,@builtin(num_workgroups) ng:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+  let page=group.x+ng.x*group.y;
+  let n=params.grid_dims.xyz;
+  let live=page<=min(params.band.w,u32(atomicLoad(&sdf_fixed[0])));
+  let base=512u*page;
+  if (live && page!=0u) {
+    let origin=cell_coord(base,n.x,n.y);
+    for(var k=lane;k<1000u;k+=128u) {
+      let p=origin+vec3<u32>(k%10u,(k/10u)%10u,k/100u)-vec3<u32>(1u);
+      var index=0u;
+      if (all(p<n)) { index=cell_index(p.x,p.y,p.z,n.x,n.y); }
+      address_tile[k]=index;
+      distance_tile[k]=sdf_a[index];
+    }
+  }
+  workgroupBarrier();
+  if (!live) {return;}
+  for(var j=lane;j<512u;j+=128u){
+    let coord=111u+(j&7u)+10u*((j>>3u)&7u)+100u*(j>>6u);
+    filter_sample(base+j,coord);
+  }
+}
+
 // Volume matching is done on the smoothed density, before triangulation.
 // Histogram 2x2x2 trilinear samples per cube. The integral of density
 // itself is NOT the volume of the 0.48 level set. Even a normalized splat
@@ -806,6 +862,7 @@ const THRESHOLD: u32 = 514u;
 const VOLUME_SCALE: f32 = 196608.0; // exact for 1,2,3,4,6,8,... samples/cell
 
 fn clearance(idx: u32) -> f32 {
+  if (arrayLength(&solids)==1u) {return 1e6;}
   if (params.band.z == 0u) {
     if (idx >= arrayLength(&solids)) { return 1e6; }
     return solids[idx].w / params.domain_min_dx.w;
@@ -832,6 +889,10 @@ fn volume_histogram(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
   let a = vec4<f32>(density(idx), density(cell_index(x, y + 1u, z, n.x, n.y)), density(cell_index(x, y, z + 1u, n.x, n.y)), density(cell_index(x, y + 1u, z + 1u, n.x, n.y)));
   let b = vec4<f32>(density(cell_index(x + 1u, y, z, n.x, n.y)), density(cell_index(x + 1u, y + 1u, z, n.x, n.y)), density(cell_index(x + 1u, y, z + 1u, n.x, n.y)), density(cell_index(x + 1u, y + 1u, z + 1u, n.x, n.y)));
   if (all(max(a, b) < vec4<f32>(0.05))) { return; }
+  if (all(min(a,b)>=vec4<f32>(1.0))) {
+    atomicAdd(&volume[BINS-1u],8u);
+    return;
+  }
   for (var i = 0; i < 2; i++) {
     let yz = mix(a, b, 0.25 + 0.5 * f32(i));
     for (var j = 0; j < 2; j++) {
@@ -888,5 +949,5 @@ fn apply_volume_and_solids(@builtin(global_invocation_id) gid: vec3<u32>, @built
   // the exact contact on the solid-facing edge follows in the mesher.
   let capped = select(field_value, max(field_value, (0.035 - d) * 0.70), d <= 0.035);
   sdf_a[idx] = select(capped, max(capped, 0.05), border);
-  if (clearance(idx) < 3.0) { surf_vel[idx].w = -max(surf_vel[idx].w, 1e-8); }
+  if (d < 3.0) { surf_vel[idx].w = -max(surf_vel[idx].w, 1e-8); }
 }

@@ -8,7 +8,7 @@ struct GpuDispatchArgs {
 
 @group(0) @binding(0) var<storage, read_write> counters: array<atomic<u32>>;
 @group(0) @binding(1) var<storage, read_write> dispatch_args: GpuDispatchArgs;
-@group(0) @binding(2) var<storage, read> active_cells: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> active_cells: array<u32>;
 
 const WORKGROUP_SIZE: u32 = 128u;
 // max_compute_workgroups_per_dimension on every backend wgpu targets; a grid

@@ -203,6 +203,7 @@ pub mod shaders {
             &[
                 "grid_normalize_and_forces",
                 "freeze_stress",
+                "freeze_faces",
                 "seed_head",
                 "grid_viscosity_rb",
             ],
@@ -274,6 +275,7 @@ pub mod shaders {
                 "splat_particles_sdf",
                 "finalize_sdf",
                 "smooth_sdf_narrow_band",
+                "smooth_page",
                 "volume_histogram",
                 "match_volume",
                 "apply_volume_and_solids",

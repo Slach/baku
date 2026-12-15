@@ -147,15 +147,20 @@ fn flow_fields(
     let t = (time / period).fract();
     let alpha = 0.5 + 0.5 * (std::f32::consts::TAU * t).cos();
     let mut ripple = Vec::with_capacity(count);
-    let mut foam = Vec::with_capacity(count);
+    let mut foam = if has_foam {
+        Vec::new()
+    } else {
+        Vec::with_capacity(count)
+    };
     let mut coords = Vec::with_capacity(count);
     for (i, &angle) in bending.iter().enumerate() {
         let speed = Vec3::from(mesh.velocities[i]).length();
         let bend = (3. * angle).clamp(0., 1.);
         let energy = (speed / (speed + 0.5)).clamp(0., 1.);
         ripple.push((0.035 + energy * (0.7 + 0.45 * bend)).min(1.));
-        let normal = mesh.normals[i];
-        foam.push((bend * energy * (normal[2] * 1.2 + 0.13)).clamp(0., 1.));
+        if !has_foam {
+            foam.push((bend * energy * (mesh.normals[i][2] * 1.2 + 0.13)).clamp(0., 1.));
+        }
     }
     for (name, phase) in [("flow_a", t), ("flow_b", (t + 0.5).fract())] {
         let dt = (phase - 0.5) * period;
@@ -183,11 +188,13 @@ fn upload(
     time: f32,
     mixed: bool,
     foam: bool,
+    skip_legacy: bool,
 ) -> Result<R, String> {
-    let has_foam = surface
-        .scalars
-        .iter()
-        .any(|(key, _)| *key == "foam" || *key == "foam_density");
+    let has_foam = skip_legacy
+        || surface
+            .scalars
+            .iter()
+            .any(|(key, _)| *key == "foam" || *key == "foam_density");
     let scalars = std::mem::take(&mut surface.scalars);
     let objects = R::data()?.ptr("objects")?;
     if let Some(ob) = objects.named(name)? {
@@ -232,6 +239,25 @@ fn upload(
             "FLOAT_VECTOR",
             mesh.velocities.as_flattened_mut(),
         )?;
+        // Preserve droplet volume while stretching fast airborne spray
+        // along the velocity vector. Foam and bubbles remain spherical.
+        if let (Some((_, radii)), Some((_, kinds))) = (
+            scalars.iter().find(|v| v.0 == "radius"),
+            scalars.iter().find(|v| v.0 == "kind"),
+        ) {
+            let mut axes = Vec::with_capacity(mesh.vertex_count());
+            for ((&r, &kind), &v) in radii.iter().zip(kinds).zip(&mesh.velocities) {
+                let speed = glam::Vec3::from(v).length();
+                let stretch = if kind == 0. {
+                    1. + ((speed - 0.9).max(0.) * 0.8).min(3.5)
+                } else {
+                    1.
+                };
+                let width = r / stretch.sqrt();
+                axes.push([width, width, r * stretch]);
+            }
+            field(data, "drop_axes", "FLOAT_VECTOR", axes.as_flattened_mut())?;
+        }
         upload_scalars(data, scalars, mixed, foam)?;
     }
     Ok(object)
@@ -262,6 +288,7 @@ pub(super) fn last(
             seq.sample_time(seq.frame_end),
             mixed,
             foam,
+            layer == Layer::Liquid && !seq.legacy_foam(),
         )
         .map_err(error)?;
         materials.bind(ob, layer, Some(ob)).map_err(error)?;
@@ -410,6 +437,7 @@ pub(super) fn keyed(
                     seq.sample_time(sample.frame),
                     mixed,
                     foam,
+                    layer == Layer::Liquid && !seq.legacy_foam(),
                 )?;
                 materials.bind(ob, layer, prior)?;
                 let after = sample
@@ -519,6 +547,7 @@ pub(super) fn load(
         seq.sample_time(frame),
         mixed,
         foam,
+        layer == Layer::Liquid && !seq.legacy_foam(),
     )
     .map_err(error)?;
     materials.bind(ob, layer, Some(ob)).map_err(error)?;

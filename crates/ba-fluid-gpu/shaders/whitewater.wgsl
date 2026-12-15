@@ -76,6 +76,12 @@ fn attraction(c: vec3<u32>, g: vec3<f32>) -> vec3<f32> {
   return moment/max(1.0,total);
 }
 
+// Truncated n(r) proportional to r^-2. Drawing in inverse radius
+// avoids piling an entire interval of the distribution at a clamp.
+fn spectrum(u:f32,lo:f32,hi:f32)->f32 {
+  return 1.0/mix(1.0/min(lo,hi),1.0/hi,u);
+}
+
 fn hash32(n: u32) -> u32 {
   var h = n;
   h = (h ^ (h >> 16u)) * 2146121005u;
@@ -118,7 +124,7 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
       // turbulent entrainment leaves a short-lived buoyant population.
       if (hash32(slot) % 5u == 0u) {
         kind = 2.0;
-        radius = clamp(params.foam_b.w * 0.001, 1e-5, max_r);
+        radius = spectrum(f32(hash32(slot+11u)&65535u)/65536.0, 0.15*max_r,max_r);
       } else {
         life = 0.0;
       }
@@ -133,6 +139,7 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
       radius = min(max_r, radius * (1.0 + 0.35 * clump));
     } else if (kind == 1.0 && mass < 0.12) {
       kind = 0.0;
+      radius *= 0.68;
     }
     if (kind == 1.0 && mass > 0.93) { kind = 2.0; }
   } else if (mass > 0.68 && age > 0.04) {
@@ -225,35 +232,35 @@ fn spawn_whitewater(@builtin(global_invocation_id) gid: vec3<u32>,
       let p = particles[pid];
       let seed = hash32(pid ^ tick ^ 426917u);
       let rand = vec3<f32>(f32(seed & 255u), f32((seed >> 8u) & 255u), f32((seed >> 16u) & 255u)) / 255.0;
-      let size = f32(seed >> 24u) / 255.0;
+      let size = f32(hash32(seed+789u)&65535u)/65536.0;
       // At high strain bias the spectrum towards finer beads. Use the
       // same local strain Weber number as G2P, not absolute jet speed.
       let dx = params.domain_min_dx.w;
       let strain2 = dot(p.c0_wet.xyz, p.c0_wet.xyz) + dot(p.c1_age.xyz, p.c1_age.xyz)
                   + dot(p.c2_flags.xyz, p.c2_flags.xyz);
       let we = params.fluid_phys.x * dx * dx * dx * strain2 / (16.0 * max(1e-6, params.fluid_phys.w));
-      let spectrum = size * size * size * mix(1.0, size, smoothstep(12.0, 80.0, we));
+      let fine = mix(size,sqrt(size)*size,smoothstep(12.0,80.0,we));
       let speed = length(p.vel_vol.xyz);
-      var radius = min(0.14 * dx, mix(params.extra.y, params.witness_max.w, spectrum));
+      let max_r = max(1e-5,min(0.14*dx,params.witness_max.w));
+      var radius = spectrum(fine, params.extra.y,max_r);
       var lifetime = params.extra.w;
       var kind = 0.0;
       if (params.foam_b.w > 0.0) {
         let flags = bitcast<u32>(p.c2_flags.w);
         let kind_bits = (flags >> 19u) & 3u;
         let edge_spawn = (flags & (1u << 21u)) != 0u;
-        let max_r = max(1e-5, min(0.14 * dx, max(params.extra.y, params.witness_max.w)));
+        let bubble_r = clamp(params.foam_b.w*0.001,1e-5,max_r);
         kind = 0.0;
         if (kind_bits == 1u) { kind = 1.0; } else if (kind_bits == 2u) { kind = 2.0; }
         if (kind == 2.0) {
-          let bubble_r = clamp(params.foam_b.w * 0.001, 1e-5, max_r);
-          radius = clamp(bubble_r * mix(0.75, 1.25, size), 1e-5, max_r);
+          radius = spectrum(size,0.22*bubble_r,bubble_r);
           lifetime = max(params.extra.w, params.gravity_dt.w);
         } else if (kind == 1.0) {
           let foam_life = clamp(1.0 / max(params.foam_b.z, 1e-5), 0.05, 30.0);
           let edge_gain = select(1.0, 1.0 + 0.25 * params.foam_b.y, edge_spawn);
           let calm_gain = select(1.0, 1.25, edge_spawn && speed < max(params.foam_a.w, 0.0));
           lifetime = min(params.extra.w, foam_life * edge_gain * calm_gain);
-          radius = clamp(params.foam_b.w * 0.001 * mix(0.65,1.25,size),1e-5,max_r);
+          radius = spectrum(size,0.17*bubble_r,bubble_r);
         }
       }
       let vel = p.vel_vol.xyz + (rand - vec3<f32>(0.5)) * (select(0.08,0.35,kind==0.0) * speed);

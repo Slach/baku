@@ -52,6 +52,7 @@ fn socket_output(node: R, name: &str) -> Result<R, String> {
 struct Variant {
     mixed: bool,
     foam: Option<ba_fluid_gpu::FoamConfig>,
+    legacy: bool,
 }
 
 impl Variant {
@@ -59,6 +60,7 @@ impl Variant {
         Self {
             mixed: false,
             foam: None,
+            legacy: true,
         }
     }
 
@@ -66,11 +68,12 @@ impl Variant {
         Self {
             mixed: seq.mixed,
             foam: seq.foam,
+            legacy: seq.legacy_foam(),
         }
     }
 
     fn is_legacy(&self) -> bool {
-        !self.mixed && self.foam.is_none()
+        self.legacy
     }
 }
 
@@ -90,8 +93,7 @@ fn volume(tree: R, kind: &str, color: [f32; 3], density: f32, y: f32) -> Result<
 /// texture by velocity * time forever. The two noise octaves are in metres,
 /// independent of the domain and of each frame's changing bounding box.
 ///
-/// Enhanced sequences add spatial mixed optics and two-scale lacy Voronoi
-/// distance-to-edge froth. Legacy sequences keep the previous graph verbatim.
+/// Surface optics and three radii of advected spherical films.
 fn surface_detail(
     tree: R,
     bsdf: R,
@@ -116,6 +118,7 @@ fn surface_detail(
     };
     let connect =
         |from: R, slot, to: R, index| link(tree, from, slot, to.ptr("inputs")?.at(index)?);
+    let mut ripple_normal = None;
     if look.micro_ripple_strength > 0. {
         let octave = |coord: &str, y: f32| -> Result<R, String> {
             let flow = attribute(coord, y)?;
@@ -153,6 +156,7 @@ fn surface_detail(
             "default_value",
             Arg::Num((0.23 * look.micro_ripple_scale / scale).into()),
         )?;
+        ripple_normal = Some(bump);
         link(tree, bump, 0, input(bsdf, "Normal")?)?;
         link(tree, bump, 0, input(bsdf, "Coat Normal")?)?;
     }
@@ -221,83 +225,161 @@ fn surface_detail(
     }
 
     if let Some(foam) = variant.foam.as_ref() {
-        // Two-scale lacy bubble froth. Bubble radius sets the fine Voronoi
-        // cell scale in metre coordinates; clumping blends in a coarser
-        // Voronoi web. Cell walls are distance-to-edge thresholds, gated by
-        // foam density/edge, aged by dissolve_rate_s, and faded by look.
-        let flow_a = attribute("flow_a", 280.)?;
-        let flow_b = attribute("flow_b", -540.)?;
-        let phase = attribute("flow_mix", -720.)?;
-        let radius_m = (foam.bubble_radius_mm * 0.001).max(1e-6);
-        let fine_scale = scale / radius_m;
-        let clumping = foam.clumping.clamp(0.0, 1.0);
-        let coarse_scale = fine_scale / (2.0 + 4.0 * clumping);
-        let voronoi = |flow: R, vor_scale: f32, y: f32| -> Result<R, String> {
-            let n = node(tree, "ShaderNodeTexVoronoi", -1720., y)?;
-            n.set_str("feature", "DISTANCE_TO_EDGE")?;
-            n.set_str("distance", "EUCLIDEAN")?;
-            input(n, "Scale")?.write("default_value", Arg::Num(vor_scale.into()))?;
-            link(tree, flow, 1, input(n, "Vector")?)?;
-            Ok(n)
-        };
-        let wall = |from: R, width: f32, x: f32, y: f32| -> Result<R, String> {
+        // Three sections through 3-D spheres, not cell boundaries. A
+        // low-frequency warp breaks up the rafts. Limit the backtrace in
+        // high shear so round menisci stay round at an overturning crest.
+        let map = |source: R, lo: f32, hi: f32, x: f32, y: f32| -> Result<R, String> {
             let n = node(tree, "ShaderNodeMapRange", x, y)?;
             n.set_bool("clamp", true)?;
-            link(tree, from, 0, input(n, "Value")?)?;
-            input(n, "From Min")?.write("default_value", Arg::Num(0.0))?;
-            input(n, "From Max")?.write("default_value", Arg::Num(width.into()))?;
-            input(n, "To Min")?.write("default_value", Arg::Num(1.0))?;
-            input(n, "To Max")?.write("default_value", Arg::Num(0.0))?;
+            n.set_str("interpolation_type", "SMOOTHERSTEP")?;
+            connect(source, 0, n, 0)?;
+            constant(n, 1, lo)?;
+            constant(n, 2, hi)?;
             Ok(n)
         };
-        // Crossfade the two advected webs, never the coordinates:
-        // interpolating positions would make the cells swim at the reset.
-        let web_at = |flow: R, y: f32| -> Result<R, String> {
-            let fine = wall(voronoi(flow, fine_scale, y)?, 0.064, -1480., y)?;
-            let coarse = wall(
-                voronoi(flow, coarse_scale, y - 370.)?,
-                0.085,
-                -1480.,
-                y - 370.,
-            )?;
-            let blend = node(tree, "ShaderNodeMixRGB", -1150., y)?;
-            constant(blend, 0, clumping)?;
-            connect(fine, 0, blend, 1)?;
-            connect(coarse, 0, blend, 2)?;
-            Ok(blend)
+        let product = |a: R, b: R, x: f32, y: f32| -> Result<R, String> {
+            let n = math("MULTIPLY", x, y)?;
+            connect(a, 0, n, 0)?;
+            connect(b, 0, n, 1)?;
+            Ok(n)
         };
-        let web = node(tree, "ShaderNodeMixRGB", -980., 240.)?;
-        connect(phase, 2, web, 0)?;
-        connect(web_at(flow_a, 520.)?, 0, web, 1)?;
-        connect(web_at(flow_b, -440.)?, 0, web, 2)?;
-        let density = attribute("foam_density", 900.)?;
-        let edge = attribute("foam_edge", 760.)?;
-        let age = attribute("foam_age", 620.)?;
-        let edge_gain = math("MULTIPLY_ADD", -1480., 840.)?;
-        connect(edge, 2, edge_gain, 0)?;
-        constant(edge_gain, 1, 0.75)?;
-        constant(edge_gain, 2, 0.8)?;
-        let age_arg = math("MULTIPLY", -1480., 620.)?;
-        connect(age, 2, age_arg, 0)?;
-        constant(age_arg, 1, -foam.dissolve_rate_s)?;
-        let decay = math("EXPONENT", -1280., 620.)?;
-        connect(age_arg, 0, decay, 0)?;
-        let coverage = math("MULTIPLY", -1280., 840.)?;
-        connect(density, 2, coverage, 0)?;
-        connect(edge_gain, 0, coverage, 1)?;
-        let aged = math("MULTIPLY", -1080., 760.)?;
-        connect(coverage, 0, aged, 0)?;
-        connect(decay, 0, aged, 1)?;
-        let intensity = math("MULTIPLY", -880., 760.)?;
-        connect(aged, 0, intensity, 0)?;
-        constant(intensity, 1, 4.0 * look.foam_strength)?;
-        let froth_raw = math("MULTIPLY", -880., 400.)?;
-        connect(web, 0, froth_raw, 0)?;
-        connect(intensity, 0, froth_raw, 1)?;
-        let froth = math("MINIMUM", -700., 400.)?;
-        connect(froth_raw, 0, froth, 0)?;
-        constant(froth, 1, 1.0)?;
-
+        let affine = |a: R, slot, scale: f32, bias: f32, x: f32, y: f32| -> Result<R, String> {
+            let n = math("MULTIPLY_ADD", x, y)?;
+            connect(a, slot, n, 0)?;
+            constant(n, 1, scale)?;
+            constant(n, 2, bias)?;
+            Ok(n)
+        };
+        let geometry = node(tree, "ShaderNodeNewGeometry", -3950., -780.)?;
+        let phase = attribute("flow_mix", -1170.)?;
+        let radius = (foam.bubble_radius_mm * 0.001 / scale).max(1e-6);
+        let raft = |coord: &str, y: f32| -> Result<(R, R, R), String> {
+            let advect = node(tree, "ShaderNodeMixRGB", -3550., y)?;
+            constant(advect, 0, 0.085)?;
+            connect(geometry, 0, advect, 1)?;
+            connect(attribute(coord, y)?, 1, advect, 2)?;
+            let warp = node(tree, "ShaderNodeTexNoise", -3350., y)?;
+            link(tree, advect, 0, input(warp, "Vector")?)?;
+            input(warp, "Scale")?.write("default_value", Arg::Num((0.16 / radius).into()))?;
+            input(warp, "Detail")?.write("default_value", Arg::Num(2.0))?;
+            let shift = node(tree, "ShaderNodeVectorMath", -3100., y)?;
+            shift.set_str("operation", "SCALE")?;
+            connect(warp, 1, shift, 0)?;
+            input(shift, "Scale")?.write("default_value", Arg::Num((radius * 1.35).into()))?;
+            let uv = node(tree, "ShaderNodeVectorMath", -2880., y)?;
+            uv.set_str("operation", "ADD")?;
+            connect(advect, 0, uv, 0)?;
+            connect(shift, 0, uv, 1)?;
+            let mut rings = None;
+            let mut pores = None;
+            for (i, ratio) in [1.45, 0.55, 0.16].into_iter().enumerate() {
+                let row = y - i as f32 * 310.;
+                let cell = node(tree, "ShaderNodeTexVoronoi", -2640., row)?;
+                cell.set_str("feature", "F1")?;
+                cell.set_str("distance", "EUCLIDEAN")?;
+                input(cell, "Scale")?
+                    .write("default_value", Arg::Num((0.31 / (ratio * radius)).into()))?;
+                link(tree, uv, 0, input(cell, "Vector")?)?;
+                // A soft annulus around each local maximum. The hollow
+                // interior transmits light until multiple films overlap.
+                let d = affine(cell, 0, 1., -0.31, -2420., row)?;
+                // Keep a hollow wet lens inside the large rings even in
+                // deep foam. Small pores only modulate the creamy core.
+                let pit = map(cell, 0.305, 0.075, -2120., row - 160.)?;
+                let shade = affine(pit, 0, [0.58, 0.38, 0.24][i], 0., -1880., row - 160.)?;
+                pores = Some(if let Some(prev) = pores {
+                    let union = math("MAXIMUM", -1640., row - 160.)?;
+                    connect(prev, 0, union, 0)?;
+                    connect(shade, 0, union, 1)?;
+                    union
+                } else {
+                    shade
+                });
+                let absolute = math("ABSOLUTE", -2250., row)?;
+                connect(d, 0, absolute, 0)?;
+                let section = map(absolute, 0.065 + 0.023 * i as f32, 0.002, -2050., row)?;
+                let pore = affine(section, 0, [1., 0.81, 0.56][i], 0., -1850., row)?;
+                rings = Some(if let Some(old) = rings {
+                    let union = math("MAXIMUM", -1680., row)?;
+                    connect(old, 0, union, 0)?;
+                    connect(pore, 0, union, 1)?;
+                    union
+                } else {
+                    pore
+                });
+            }
+            Ok((rings.unwrap(), warp, pores.unwrap()))
+        };
+        let (a, na, pa) = raft("flow_a", -1500.)?;
+        let (b, nb, pb) = raft("flow_b", -2700.)?;
+        let cross = |a: R, b: R, y: f32| -> Result<R, String> {
+            let n = node(tree, "ShaderNodeMixRGB", -1390., y)?;
+            connect(phase, 2, n, 0)?;
+            connect(a, 0, n, 1)?;
+            connect(b, 0, n, 2)?;
+            Ok(n)
+        };
+        let rings = cross(a, b, -1600.)?;
+        let grain = cross(na, nb, -2070.)?;
+        let pores = cross(pa, pb, -2470.)?;
+        let edge = affine(attribute("foam_edge", 760.)?, 2, 0.24, 0.86, -1650., 840.)?;
+        let age = affine(
+            attribute("foam_age", 620.)?,
+            2,
+            -0.52 * foam.dissolve_rate_s,
+            0.,
+            -1650.,
+            620.,
+        )?;
+        let drainage = math("EXPONENT", -1410., 620.)?;
+        connect(age, 0, drainage, 0)?;
+        let density = affine(
+            attribute("foam_density", 920.)?,
+            2,
+            look.foam_strength.sqrt() * 1.12,
+            0.,
+            -1650.,
+            1060.,
+        )?;
+        let aerated = product(density, edge, -1400., 900.)?;
+        let aged = product(aerated, drainage, -1170., 800.)?;
+        let breakup = affine(grain, 0, 2.0, 0.025, -1140., 510.)?;
+        let thickness = product(aged, breakup, -960., 800.)?;
+        let depth = map(thickness, 0.29, 1.18, -760., 980.)?;
+        let core = product(
+            depth,
+            affine(pores, 0, -1., 1., -1120., -2450.)?,
+            -660.,
+            920.,
+        )?;
+        let raft_mask = map(thickness, 0.02, 0.48, -760., 620.)?;
+        let film = product(raft_mask, rings, -540., 620.)?;
+        let opacity = affine(core, 0, -0.49, 0.89, -540., 980.)?;
+        let froth = math("MULTIPLY_ADD", -340., 750.)?;
+        froth.set_bool("use_clamp", true)?;
+        connect(opacity, 0, froth, 0)?;
+        connect(film, 0, froth, 1)?;
+        connect(affine(core, 0, 0.78, 0., -540., 1230.)?, 0, froth, 2)?;
+        let bump = node(tree, "ShaderNodeBump", -320., -1460.)?;
+        input(bump, "Distance")?.write("default_value", Arg::Num((0.24 * radius).into()))?;
+        input(bump, "Strength")?.write("default_value", Arg::Num(0.59))?;
+        if let Some(normal) = ripple_normal {
+            link(tree, normal, 0, input(bump, "Normal")?)?;
+        }
+        link(tree, film, 0, input(bump, "Height")?)?;
+        link(tree, bump, 0, input(bsdf, "Normal")?)?;
+        link(tree, bump, 0, input(bsdf, "Coat Normal")?)?;
+        let scatter = affine(
+            core,
+            0,
+            0.11 - look.subsurface,
+            look.subsurface,
+            -360.,
+            1060.,
+        )?;
+        link(tree, scatter, 0, input(bsdf, "Subsurface Weight")?)?;
+        input(bsdf, "Subsurface Scale")?
+            .write("default_value", Arg::Num((radius * 0.21).into()))?;
         let foam_mix = node(tree, "ShaderNodeMixRGB", -520., 520.)?;
         foam_mix.set_str("blend_type", "MIX")?;
         connect(froth, 0, foam_mix, 0)?;
@@ -323,7 +405,7 @@ fn surface_detail(
         link(tree, trans, 0, input(bsdf, "Transmission Weight")?)?;
 
         let rough_delta = math("SUBTRACT", -700., 20.)?;
-        constant(rough_delta, 0, 0.82)?;
+        constant(rough_delta, 0, 0.39)?;
         if let Some(attr) = mixed_rough {
             connect(attr, 2, rough_delta, 1)?;
         } else {
@@ -374,7 +456,7 @@ fn dielectric(look: &BeerLambertLiquidShader, variant: &Variant) -> Result<R, St
         )
         .to_hex()
     };
-    let revision = if variant.is_legacy() { "v4" } else { "v5" };
+    let revision = if variant.is_legacy() { "v4" } else { "v6" };
     let name = format!(
         "BA Fluid {revision} · {:.22} · {}",
         look.name,
@@ -459,7 +541,7 @@ fn dielectric(look: &BeerLambertLiquidShader, variant: &Variant) -> Result<R, St
 }
 
 /// 3D droplet shader shared by spray/embedded whitewater instances. The kind
-/// POINT attribute selects liquid spray (0), opaque froth bubbles (1), or
+/// POINT attribute selects airborne liquid (0), floating films (1), or
 /// clear air bubbles (2) without adding surface froth to other layers.
 fn droplet_material(look: &BeerLambertLiquidShader, variant: &Variant) -> Result<R, String> {
     let materials = R::data()?.ptr("materials")?;
@@ -475,7 +557,7 @@ fn droplet_material(look: &BeerLambertLiquidShader, variant: &Variant) -> Result
         &serde_json::to_vec(&(look, scale, variant.mixed, foam_key)).map_err(|e| e.to_string())?,
     )
     .to_hex();
-    let name = format!("BA V5 drops · {:.16} · {}", look.name, &digest[..16]);
+    let name = format!("BA V6 drops · {:.16} · {}", look.name, &digest[..16]);
     if let Some(mat) = materials.named(&name)?
         && tagged(mat, &name)
     {
@@ -528,68 +610,40 @@ fn droplet_material(look: &BeerLambertLiquidShader, variant: &Variant) -> Result
     constant(bubble_fac, 1, 2.0)?;
     constant(bubble_fac, 2, 0.5)?;
 
-    let tint = variant
-        .foam
-        .as_ref()
-        .map(|f| [f.tint[0], f.tint[1], f.tint[2], 1.0])
-        .unwrap_or([0.93, 0.96, 0.98, 1.0]);
-    let foam_mix = node(tree, "ShaderNodeMixRGB", -900., 760.)?;
-    foam_mix.set_str("blend_type", "MIX")?;
-    connect(foam_fac, 0, foam_mix, 0)?;
-    input(foam_mix, "Color1")?.write("default_value", Arg::Array(&look.base_color))?;
-    input(foam_mix, "Color2")?.write("default_value", Arg::Array(&tint))?;
-    link(tree, foam_mix, 0, input(bsdf, "Base Color")?)?;
-
-    let one_minus_foam = math("SUBTRACT", -1400., 400.)?;
-    constant(one_minus_foam, 0, 1.0)?;
-    connect(foam_fac, 0, one_minus_foam, 1)?;
-    let trans_foam = math("MULTIPLY", -1180., 400.)?;
-    connect(one_minus_foam, 0, trans_foam, 0)?;
-    constant(trans_foam, 1, look.transmission_weight)?;
-    let one_minus_bubble = math("SUBTRACT", -1400., 220.)?;
-    constant(one_minus_bubble, 0, 1.0)?;
-    connect(bubble_fac, 0, one_minus_bubble, 1)?;
-    let trans_spray = math("MULTIPLY", -980., 400.)?;
-    connect(trans_foam, 0, trans_spray, 0)?;
-    connect(one_minus_bubble, 0, trans_spray, 1)?;
-    let bubble_trans = math("MULTIPLY", -980., 220.)?;
-    connect(bubble_fac, 0, bubble_trans, 0)?;
-    constant(bubble_trans, 1, 0.95)?;
-    let trans = math("ADD", -760., 320.)?;
-    connect(trans_spray, 0, trans, 0)?;
-    connect(bubble_trans, 0, trans, 1)?;
-    link(tree, trans, 0, input(bsdf, "Transmission Weight")?)?;
-
-    let rough_foam = math("MULTIPLY_ADD", -1180., 60.)?;
-    connect(foam_fac, 0, rough_foam, 0)?;
-    constant(rough_foam, 1, 0.68 - look.roughness)?;
-    constant(rough_foam, 2, look.roughness)?;
-    let rough_spray = math("MULTIPLY", -980., 60.)?;
-    connect(rough_foam, 0, rough_spray, 0)?;
-    connect(one_minus_bubble, 0, rough_spray, 1)?;
-    let bubble_rough = math("MULTIPLY", -980., -100.)?;
-    connect(bubble_fac, 0, bubble_rough, 0)?;
-    constant(bubble_rough, 1, 0.04)?;
-    let rough = math("ADD", -760., 10.)?;
-    connect(rough_spray, 0, rough, 0)?;
-    connect(bubble_rough, 0, rough, 1)?;
-    link(tree, rough, 0, input(bsdf, "Roughness")?)?;
-
-    let ior = math("MULTIPLY_ADD", -1180., -180.)?;
+    // A droplet is a thin refracting lens. Do not give it the opaque
+    // color or subsurface thickness of an entire column of the carrier.
+    let tint = variant.foam.map_or([1.; 3], |f| f.tint);
+    let dye = look.base_color.map(|c| 0.84 + 0.16 * c);
+    let surface = node(tree, "ShaderNodeMixRGB", -860., 750.)?;
+    connect(foam_fac, 0, surface, 0)?;
+    input(surface, "Color1")?.write("default_value", Arg::Array(&dye))?;
+    input(surface, "Color2")?.write(
+        "default_value",
+        Arg::Array(&[tint[0], tint[1], tint[2], 1.]),
+    )?;
+    let clear = node(tree, "ShaderNodeMixRGB", -580., 750.)?;
+    connect(bubble_fac, 0, clear, 0)?;
+    connect(surface, 0, clear, 1)?;
+    input(clear, "Color2")?.write("default_value", Arg::Array(&[1.; 4]))?;
+    link(tree, clear, 0, input(bsdf, "Base Color")?)?;
+    for (key, lo, hi, y) in [
+        ("Transmission Weight", 0.985, 0.64, 440.),
+        ("Roughness", 0.036, 0.145, 180.),
+    ] {
+        let v = math("MULTIPLY_ADD", -820., y)?;
+        connect(foam_fac, 0, v, 0)?;
+        constant(v, 1, hi - lo)?;
+        constant(v, 2, lo)?;
+        link(tree, v, 0, input(bsdf, key)?)?;
+    }
+    input(bsdf, "Subsurface Weight")?.write("default_value", Arg::Num(0.0))?;
+    input(bsdf, "Coat Weight")?.write("default_value", Arg::Num(0.32))?;
+    input(bsdf, "Coat Roughness")?.write("default_value", Arg::Num(0.026))?;
+    let ior = math("MULTIPLY_ADD", -820., -60.)?;
     connect(bubble_fac, 0, ior, 0)?;
-    constant(ior, 1, 1.0 - look.ior)?;
+    constant(ior, 1, 1. / look.ior - look.ior)?;
     constant(ior, 2, look.ior)?;
     link(tree, ior, 0, input(bsdf, "IOR")?)?;
-    link(tree, foam_fac, 0, input(bsdf, "Sheen Weight")?)?;
-
-    let absorption = volume(
-        tree,
-        "ShaderNodeVolumeAbsorption",
-        look.volume_absorption_color,
-        look.volume_absorption_density * scale,
-        -320.0,
-    )?;
-    link(tree, absorption, 0, input(output, "Volume")?)?;
     link(tree, bsdf, 0, input(output, "Surface")?)?;
     mat.custom(GRAPH, Arg::Str(&name))?;
     Ok(mat)
@@ -745,8 +799,15 @@ fn droplet_instances(mat: Option<R>) -> Result<R, String> {
     let out = node(tree, "NodeGroupOutput", 350.0, 200.0)?;
     let points = node(tree, "GeometryNodeInstanceOnPoints", 50.0, 200.0)?;
     let radius = node(tree, "GeometryNodeInputNamedAttribute", -250.0, -300.0)?;
-    radius.set_str("data_type", "FLOAT")?;
-    input(radius, "Name")?.set_str("default_value", "radius")?;
+    radius.set_str("data_type", "FLOAT_VECTOR")?;
+    input(radius, "Name")?.set_str("default_value", "drop_axes")?;
+    let velocity = node(tree, "GeometryNodeInputNamedAttribute", -720., -410.)?;
+    velocity.set_str("data_type", "FLOAT_VECTOR")?;
+    input(velocity, "Name")?.set_str("default_value", "velocity")?;
+    let align = node(tree, "FunctionNodeAlignRotationToVector", -460., -410.)?;
+    align.set_str("axis", "Z")?;
+    link(tree, velocity, 0, input(align, "Vector")?)?;
+    link(tree, align, 0, input(points, "Rotation")?)?;
     let ball = node(tree, "GeometryNodeMeshIcoSphere", -750.0, 0.0)?;
     input(ball, "Radius")?.write("default_value", Arg::Num(1.0))?;
     input(ball, "Subdivisions")?.set_int("default_value", 2)?;
