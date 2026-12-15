@@ -39,6 +39,21 @@ const SCALAR_MAGIC: [u8; 4] = *b"BSAT";
 const SCALAR_VERSION: u32 = 1;
 const MAX_SCALAR_COLUMNS: usize = 32;
 
+/// Local playback semi-axes for a filtered spray, film or bubble record.
+/// Clamp stretch before computing width so a wall cannot shrink the
+/// volume of an already filtered sphere (radius <= wall_limit).
+pub fn droplet_axes(radius: f32, kind: f32, speed: f32, wall_limit: f32) -> [f32; 3] {
+    let cap = wall_limit.max(0.);
+    let radius = radius.min(cap);
+    if kind != 0. || radius <= 0. {
+        return [radius; 3];
+    }
+    let stretch = 1. + ((speed - 0.9).max(0.) * 0.8).min(3.5);
+    let actual = stretch.min(cap / radius);
+    let width = radius / actual.sqrt();
+    [width, width, (radius * actual).min(cap)]
+}
+
 /// Liquid point attributes whose names are also part of the persisted
 /// sidecar format. Aliases are accepted when reading existing takes.
 const LIQUID_SCALARS: [&str; 16] = [
@@ -1498,6 +1513,18 @@ mod tests {
             },
         ] {
             assert!(Sequence::new(&session, 1, 3, output).is_err());
+        }
+    }
+    #[test]
+    fn wall_clipped_spray_keeps_volume() {
+        let [x, y, z] = droplet_axes(1., 0., 6., 2.);
+        assert_eq!(z, 2.);
+        assert_eq!(x, y);
+        assert!((x * y * z - 1.).abs() <= f32::EPSILON);
+        assert_eq!(droplet_axes(1., 0., 6., 0.), [0.; 3]);
+        assert_eq!(droplet_axes(1., 0., 6., 0.5), [0.5; 3]);
+        for kind in [1., 2.] {
+            assert_eq!(droplet_axes(1., kind, 6., 2.), [1.; 3]);
         }
     }
 }

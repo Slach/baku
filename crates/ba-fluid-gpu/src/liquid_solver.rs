@@ -3226,12 +3226,16 @@ mod tests {
         assert_eq!(sanitize_speed(0), 0.0);
     }
 }
+
 #[cfg(test)]
 mod sealed_links {
     use super::*;
 
     #[test]
-    fn sealed_face() {
+    fn sealed_face_blocks_pressure_gradient() {
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
         let ctx = GpuContext::acquire().unwrap();
         let mut d = DomainConfig {
             resolution: [12; 3],
@@ -3281,12 +3285,14 @@ mod sealed_links {
             .read_buffer_typed::<[f32; 4]>(&s.grid.vel, face)
             .unwrap();
         let u = vel[5 + 13 * (6 + 13 * 6)][0];
-        eprintln!("BUG03 sealed face u={u}");
         assert_eq!(u, 0.);
     }
 
     #[test]
-    fn sealed_exchange() {
+    fn sealed_face_blocks_dye_exchange() {
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
         use crate::session::FluidSession;
         use serde_json::json;
         let mut d = DomainConfig {
@@ -3312,9 +3318,24 @@ mod sealed_links {
             } else {
                 json!({"color":[1,1,0]})
             };
-            s.add_emitter(serde_json::from_value(json!({"id":format!("{i}"),"shape":{"Box":{"min":[x,0.06,0.06],"max":[x+0.01,0.07,0.07]}},"initial_velocity":[0,0,0],"continuous":false,"particles_per_cell":1,"jitter":0,"start_frame":0,"enabled":true,"phase":phase})).unwrap()).unwrap();
+            let emitter = json!({
+                "id": i.to_string(),
+                "shape": {"Box": {"min": [x, 0.06, 0.06], "max": [x + 0.01, 0.07, 0.07]}},
+                "initial_velocity": [0, 0, 0], "continuous": false,
+                "particles_per_cell": 1, "jitter": 0, "start_frame": 0,
+                "enabled": true, "phase": phase
+            });
+            s.add_emitter(serde_json::from_value(emitter).unwrap())
+                .unwrap();
         }
-        s.add_obstacle(serde_json::from_value(json!({"id":"pane","shape":{"Box":{"center":[0.05,0.06,0.06],"half_extents":[0.001,0.06,0.06]}},"linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"sticky":false,"enabled":true})).unwrap()).unwrap();
+        let pane = json!({
+            "id": "pane",
+            "shape": {"Box": {"center": [0.05, 0.06, 0.06], "half_extents": [0.001, 0.06, 0.06]}},
+            "linear_velocity": [0, 0, 0], "angular_velocity": [0, 0, 0],
+            "sticky": false, "enabled": true
+        });
+        s.add_obstacle(serde_json::from_value(pane).unwrap())
+            .unwrap();
         s.step_frame().unwrap();
         let p = s.read_particles().unwrap();
         assert_eq!(p.len(), 2);
@@ -3322,7 +3343,6 @@ mod sealed_links {
             .iter()
             .map(|v| (v.phase_fractions()[1] * 1023.).round() as u32)
             .collect();
-        eprintln!("BUG04 per-chamber dye={dye:?}");
         assert_eq!(dye, [0, 1023]);
     }
 }

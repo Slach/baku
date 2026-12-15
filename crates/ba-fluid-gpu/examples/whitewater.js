@@ -93,7 +93,7 @@ function latte() {
     });
   }
   return {
-    frames, fps, preroll: 56, resolution: [88, 88, 88], domain_max: [0.055, 0.055, 0.11],
+    metered_inlet: true, frames, fps, preroll: 56, resolution: [88, 88, 88], domain_max: [0.055, 0.055, 0.11],
     max_particles: 1850000, viscosity_iters: 5, output_object: "Latte",
     rest_density: 1005, viscosity: 0.0018, mixing_rate: 9.5, flip_ratio: 0.32,
     whitewater: { enabled: true, max_particles: 280000, velocity_threshold: 1.85, radius_max_m: 0.00028 },
@@ -168,7 +168,7 @@ if (!Object.hasOwn(recipes, shot)) throw Error("Choose beer, latte, plunge or ma
 const config = recipes[shot]();
 const [x, y] = config.domain_max;
 return ba.fluid.solve({
-  preset: "water", metered_inlet: true, frames: 36, domain_min: [-x, -y, 0], emitters, colliders,
+  preset: "water", frames: 36, domain_min: [-x, -y, 0], emitters, colliders,
   narrow_band: true, max_particles: 1900000, surface_particles_per_cell: 6,
   meshing: { surface_scale: 2 }, viscosity_iters: 4, receivers: [], playback: "none",
   sequence_dir: params.cache ?? shot, output_object: "Flow", ...config,

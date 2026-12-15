@@ -3324,3 +3324,138 @@ fn lake_reset() {
     .seed(0x0510_0247)
     .check();
 }
+
+/// A delayed start, oblique velocity and fractional lots distinguish
+/// integrated nozzle flux from speed-based or per-tick rounding.
+#[tear_pbt::test(profile = "pr")]
+fn metered_jet_flux() {
+    use ba_fluid_gpu::LiquidRecipe;
+    use serde_json::json;
+    property(r#gen::u32_range(60..=300), |_, hz| {
+        let mut d = valid_domain(24, SolverMode::Liquid);
+        d.fps = hz as f32;
+        let mut jet = valid_liquid_emitter();
+        jet.shape = LiquidEmitterShape::Jet {
+            origin: [0.; 3],
+            direction: [0., 0., 1.],
+            radius: 0.08,
+        };
+        jet.initial_velocity = [0.45, 0., 0.65];
+        jet.continuous = true;
+        jet.start_frame = 7;
+        jet.end_frame = None;
+        jet.particles_per_cell = 4;
+        let base = LiquidRecipe::resolve(None, json!({"preset":"water","foam":false})).unwrap();
+        prop_assert!(!base.physics.metered_inlet);
+        prop_assert!(
+            serde_json::to_value(base.physics)
+                .unwrap()
+                .get("metered_inlet")
+                .is_none()
+        );
+        base.clone().apply(&mut d);
+        let bytes = d.estimate_vram_bytes();
+        LiquidRecipe::resolve(Some(base), json!({"metered_inlet":true}))
+            .unwrap()
+            .apply(&mut d);
+        prop_assert_eq!(d.estimate_vram_bytes(), bytes);
+        prop_assert!(!d.liquid.uses_whitewater());
+        let lot = f64::from(d.voxel_size()).powi(3) / 4.;
+        let flux = std::f64::consts::PI * 0.08_f64.powi(2) * 0.65;
+        let mut volume = 0.;
+        for tick in 0..hz {
+            let p = jet.emit_particles(&d, 7 + tick, 42, 100).unwrap();
+            volume += p.iter().map(|v| f64::from(v.vel_vol[3])).sum::<f64>();
+            let expected = flux * f64::from(tick + 1) / f64::from(hz);
+            prop_assert!((volume - expected).abs() <= 0.501 * lot);
+        }
+        jet.initial_velocity[2] = -0.65;
+        prop_assert!(jet.emit_particles(&d, 7, 42, 100).unwrap().is_empty());
+    })
+    .runs(16)
+    .property_id("P-FLUID-METERED-JET")
+    .seed(0x0570_0001)
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn spray_wall_volume() {
+    use ba_fluid_gpu::sequence::droplet_axes;
+    let cases = r#gen::tuple((f32_in(0.00001..=0.005), f32_in(1.0..=6.), f32_in(0.0..=14.)));
+    property(cases, |_, (radius, clearance, speed)| {
+        let limit = radius * clearance;
+        let [x, y, z] = droplet_axes(radius, 0., speed, limit);
+        prop_assert!(x > 0. && x == y && x <= z && z <= limit);
+        prop_assert!((x * y * z / radius.powi(3) - 1.).abs() < 1e-6);
+        if speed > 6. && clearance > 1.1 {
+            prop_assert!(z > radius);
+        }
+    })
+    .example((0.0003, 1.5, 9.))
+    .runs(64)
+    .property_id("P-FLUID-SPRAY-VOLUME")
+    .seed(0x0570_0009)
+    .check();
+}
+
+/// Both cell centres stay in liquid. Only the intervening face is solid.
+/// The open control must exchange pigment on this exact matching tick.
+#[tear_pbt::test(profile = "pr")]
+fn sealed_dye_transport() {
+    if !gpu_available() {
+        return;
+    }
+    let _ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    let chamber = |half_width: f32| {
+        let mut d = valid_domain(16, SolverMode::Liquid);
+        d.domain_min = [0.; 3];
+        d.domain_max = [0.16; 3];
+        d.gravity = [0.; 3];
+        d.fps = 100.;
+        d.liquid.whitewater.enabled = false;
+        d.liquid.enable_morton_sort = false;
+        d.liquid.mixing_rate = 10.;
+        d.liquid.viscosity_iters = 0;
+        d.liquid.pressure_iters = 0;
+        d.liquid.surface_tension = 0.;
+        let mut s = FluidSession::new();
+        s.init_domain(d).unwrap();
+        for (i, x) in [0.04, 0.05].into_iter().enumerate() {
+            let mut e = valid_liquid_emitter();
+            e.id = i.to_string();
+            e.shape = LiquidEmitterShape::Box {
+                min: [x, 0.06, 0.06],
+                max: [x + 0.01, 0.07, 0.07],
+            };
+            e.initial_velocity = [0.; 3];
+            e.jitter = 0.;
+            if i == 1 {
+                e.phase =
+                    Some(serde_json::from_value(serde_json::json!({"color":[1,1,0]})).unwrap());
+            }
+            s.add_emitter(e).unwrap();
+        }
+        if half_width > 0. {
+            let pane = serde_json::json!({
+                "id":"pane","shape":{"Box":{"center":[0.05,0.08,0.08],"half_extents":[half_width,0.08,0.08]}},
+                "linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"sticky":false,"enabled":true
+            });
+            s.add_obstacle(serde_json::from_value(pane).unwrap())
+                .unwrap();
+        }
+        s.step_frame().unwrap();
+        let p = s.read_particles().unwrap();
+        assert_eq!(p.len(), 2);
+        [p[0].phase_fractions()[1], p[1].phase_fractions()[1]]
+    };
+    let open = chamber(0.);
+    assert!(open[0] > 0. && open[1] < 1.);
+    property(f32_in(0.0002..=0.002), |_, half_width| {
+        prop_assert_eq!(chamber(half_width), [0., 1.]);
+    })
+    .runs(4)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-FLUID-SEALED-DYE")
+    .seed(0x0570_0004)
+    .check();
+}
