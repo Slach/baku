@@ -494,10 +494,12 @@ impl ThinFilmSolver {
         colliders: &[crate::collider::Collider],
     ) -> FluidResult<ThinFilmStats> {
         let started = Instant::now();
+        let substeps = self.config.substeps_per_frame.max(1);
         self.sheet.prepare(
             &self.ctx,
             self.config.capillary.as_ref(),
             frame_dt,
+            substeps,
             colliders,
         )?;
         if !frame_dt.is_finite() || frame_dt <= 0.0 {
@@ -505,7 +507,6 @@ impl ThinFilmSolver {
                 "thin-film frame_dt must be finite and positive".into(),
             ));
         }
-        let substeps = self.config.substeps_per_frame.max(1);
         let dt = frame_dt / substeps as f32;
 
         let (part_buf, part_count) = match particles {
@@ -539,7 +540,6 @@ impl ThinFilmSolver {
                 timestamp_writes: None,
             });
 
-            self.sheet.drive(&mut pass, self.front_is_a, cell_wg);
             // Clear deposit & initialize wall-fixed pin heterogeneity once
             let init_bg = if self.front_is_a { &bg_ab } else { &bg_ba };
             pass.set_pipeline(&self.clear_pipe);
@@ -556,7 +556,8 @@ impl ThinFilmSolver {
                 pass.dispatch_workgroups(cell_wg, 1, 1);
             }
 
-            for _ in 0..substeps {
+            for step in 0..substeps {
+                self.sheet.drive(&mut pass, self.front_is_a, cell_wg, step);
                 let bg = if self.front_is_a { &bg_ab } else { &bg_ba };
                 pass.set_pipeline(&self.pressure_pipe);
                 pass.set_bind_group(0, bg, &[]);
@@ -567,8 +568,9 @@ impl ThinFilmSolver {
                 pass.dispatch_workgroups(cell_wg, 1, 1);
 
                 self.front_is_a = !self.front_is_a;
+                self.sheet
+                    .advance(&mut pass, self.front_is_a, cell_wg, step);
             }
-            self.sheet.advance(&mut pass, self.front_is_a, cell_wg);
         }
         self.ctx.queue.submit(Some(encoder.finish()));
         self.pin_initialized = true;

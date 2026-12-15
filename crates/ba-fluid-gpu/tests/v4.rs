@@ -1,7 +1,8 @@
 //! V4 physical regression. Use the same authored 3D take for baseline and
 //! treatment; measure geometry in world space, never shaded pixel variance.
 use ba_fluid_gpu::{
-    config::{DomainConfig, LiquidConfig, LiquidPreset},
+    LiquidRecipe,
+    config::{DomainConfig, LiquidPreset},
     emitter::{LiquidEmitter, LiquidEmitterShape as Shape},
     mesher::FluidMesh,
     session::FluidSession,
@@ -23,15 +24,15 @@ fn source(id: &str, shape: Shape, initial_velocity: [f32; 3], jitter: f32) -> Li
 
 fn splash() -> FluidSession {
     let mut s = FluidSession::new();
-    s.init_domain(DomainConfig {
+    let mut domain = DomainConfig {
         resolution: [128, 96, 80],
         domain_min: [-0.576, -0.432, 0.],
         domain_max: [0.576, 0.432, 0.72],
         fps: 144.,
-        liquid: LiquidConfig::from_preset(LiquidPreset::ArterialBlood),
         ..Default::default()
-    })
-    .unwrap();
+    };
+    LiquidRecipe::from_preset(LiquidPreset::ArterialBlood).apply(&mut domain);
+    s.init_domain(domain).unwrap();
     for e in [
         source(
             "pool",

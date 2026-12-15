@@ -136,7 +136,14 @@ fn spawn_whitewater(@builtin(global_invocation_id) gid: vec3<u32>,
       let seed = hash32(pid ^ tick ^ 426917u);
       let rand = vec3<f32>(f32(seed & 255u), f32((seed >> 8u) & 255u), f32((seed >> 16u) & 255u)) / 255.0;
       let size = f32(seed >> 24u) / 255.0;
-      let radius = min(0.14 * params.domain_min_dx.w, mix(params.extra.y, params.witness_max.w, size * size * size));
+      // At high strain bias the spectrum towards finer beads. Use the
+      // same local strain Weber number as G2P, not absolute jet speed.
+      let dx = params.domain_min_dx.w;
+      let strain2 = dot(p.c0_wet.xyz, p.c0_wet.xyz) + dot(p.c1_age.xyz, p.c1_age.xyz)
+                  + dot(p.c2_flags.xyz, p.c2_flags.xyz);
+      let we = params.fluid_phys.x * dx * dx * dx * strain2 / (16.0 * max(1e-6, params.fluid_phys.w));
+      let spectrum = size * size * size * mix(1.0, size, smoothstep(12.0, 80.0, we));
+      let radius = min(0.14 * dx, mix(params.extra.y, params.witness_max.w, spectrum));
       let foam = p.c0_wet.w > 0.15 && length(p.vel_vol.xyz) < 1.45 * params.whitewater_cfg.x;
       let lifetime = params.extra.w;
       let vel = p.vel_vol.xyz + (rand - vec3<f32>(0.5)) * (0.35 * length(p.vel_vol.xyz));

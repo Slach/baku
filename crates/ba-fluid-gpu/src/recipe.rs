@@ -192,6 +192,7 @@ impl LiquidRecipe {
         let mut meshing = MeshingConfig::default();
         match preset {
             LiquidPreset::Water => meshing.particle_radius_voxels = 1.60,
+            LiquidPreset::ArterialBlood => meshing.particle_radius_voxels = 1.52,
             LiquidPreset::Milk => meshing.anisotropic_kr = 2.7,
             LiquidPreset::Oil => meshing.sdf_smoothing_iters = 4,
             LiquidPreset::Slime

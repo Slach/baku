@@ -210,7 +210,8 @@ fn discharge(i:u32,j:u32,a:u32,d:f32)->f32{
   let k=select(1u,params.dims.x,a==1u);
   let u0=p[a+1u]/max(h,1e-6);
   let courant=(abs(u0)+sqrt(g*h))*dt/d;
-  let visc=min(0.22,params.impact_pos.z*dt/(d*d)+0.17*courant);
+  let shear=0.06*d*(f.w*length(f.xy)+b.w*length(b.xy));
+  let visc=min(0.22,(params.impact_pos.z+shear)*dt/(d*d)+0.17*courant);
   var curvature=0.;
   if(select(i%params.dims.x>0u,i>=k,a==1u)){curvature+=state_a[i-k][a+1u]-p[a+1u];}
   if(select(j%params.dims.x+1u<params.dims.x,j+k<arrayLength(&state_a),a==1u)){

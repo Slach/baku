@@ -383,7 +383,7 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
             let extinction = if thick {
                 [46.0, 1680.0, 2000.0]
             } else {
-                [32.0, 1500.0, 1800.0]
+                [32.0, 1750.0, 1900.0]
             };
             // Split the desired direct-beam wedge between absorption and
             // scatter. Cycles adds these coefficients in the volume closure.
@@ -888,10 +888,10 @@ mod tests {
         let expected = (-sigma * 0.1_f32).exp();
         assert!(approx(shader.transmittance(0.1)[0], expected, 1e-6));
         for (d, expected) in [
-            (0.0005, [0.984, 0.472, 0.407]),
-            (0.001, [0.969, 0.223, 0.165]),
-            (0.002, [0.938, 0.0498, 0.0273]),
-            (0.005, [0.852, 0.00055, 0.00012]),
+            (0.0005, [0.984, 0.4169, 0.3867]),
+            (0.001, [0.969, 0.1738, 0.1496]),
+            (0.002, [0.938, 0.0302, 0.0224]),
+            (0.005, [0.852, 0.00016, 0.000075]),
             (0.05, [0.202, 0.0, 0.0]),
             (0.1, [0.041, 0.0, 0.0]),
         ] {

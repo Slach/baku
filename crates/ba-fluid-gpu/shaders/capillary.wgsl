@@ -4,10 +4,10 @@ struct Sheet {
   dims: vec4<u32>,             // nx, ny, film mode, number of wave substeps
   grid: vec4<f32>,             // origin xy, pitch xy
   physics: vec4<f32>,          // gravity, sigma/rho, effective depth, damping
-  time: vec4<f32>,             // substep dt, frame dt, reserved, wake coupling
+  time: vec4<f32>,             // wave dt, bulk dt, time back from pose, wake coupling
   body: vec4<f32>,             // centre in chart coordinates, cos and sin
   tool: vec4<f32>,             // half extents, bottom relative to bed, omega
-  motion: vec4<f32>,           // linear velocity.xy, enabled, reserved
+  motion: vec4<f32>,           // linear velocity.xy, enabled, vertical velocity
   impact: vec4<f32>,           // centre, radius, peak deposited thickness
   kick: vec4<f32>,             // initial vertical velocity, twice kinematic viscosity
 };
@@ -29,6 +29,22 @@ fn laplacian(f:f32, adjacent:vec4<f32>) -> f32 {
   let h=params.grid.zw;
   return (adjacent.x-2.0*f+adjacent.y)/(h.x*h.x)
        + (adjacent.z-2.0*f+adjacent.w)/(h.y*h.y);
+}
+
+// Inverse rigid motion at t seconds before the keyed end pose.
+fn contact(p:vec2<f32>, t:f32, pitch:f32) -> f32 {
+  let q=p-params.body.xy+t*params.motion.xy;
+  let a=t*params.tool.w;
+  let u=cos(a)*params.body.zw+sin(a)*vec2<f32>(params.body.w,-params.body.z);
+  let local=vec2<f32>(dot(q,u),dot(q,vec2<f32>(-u.y,u.x)));
+  // Small continuous edge variation in blade space, fixed across frames.
+  let along=select(local.x,local.y,params.tool.y>params.tool.x)/(9.*pitch);
+  let k=floor(along)+vec2<f32>(0.,1.);
+  let noise=fract(sin(k*12.9898)*43758.5453);
+  let jitter=(mix(noise.x,noise.y,smoothstep(0.,1.,fract(along)))-0.5)*0.32*pitch;
+  let r=vec2<f32>(3.6*pitch);
+  let cover=smoothstep(-r,r,params.tool.xy+vec2<f32>(jitter)-abs(local));
+  return cover.x*cover.y;
 }
 
 @compute @workgroup_size(128)
@@ -54,23 +70,22 @@ fn drive_sheet(@builtin(global_invocation_id) gid:vec3<u32>) {
   // A keyed box sweeps a finite footprint, not an infinite line. Force
   // is nonzero only where the lower face intersects this column of fluid.
   var drive=vec4<f32>(0.);
-  if(params.motion.z>0.0) {
-    let u=params.body.zw;
-    let v=vec2<f32>(-u.y,u.x);
-    let q=p-params.body.xy;
+  if(params.motion.z>0.0 && bulk[i].x>0.) {
+    let pitch=max(params.grid.z,params.grid.w);
+    let dt=params.time.y;
+    let t=params.time.z;
+    let mid=t+0.5*dt;
+    let q=p-params.body.xy+mid*params.motion.xy;
     let velocity=params.motion.xy+params.tool.w*vec2<f32>(-q.y,q.x);
-    let half_move=0.5*params.time.y*velocity;
-    let local=vec2<f32>(dot(q+half_move,u),dot(q+half_move,v));
-    let extent=params.tool.xy+abs(vec2<f32>(dot(half_move,u),dot(half_move,v)));
-    let delta=abs(local)-extent;
-    let sdf=length(max(delta,vec2<f32>(0.)))+min(max(delta.x,delta.y),0.);
-    let r=2.25*max(params.grid.z,params.grid.w);
-    let cover=1.-smoothstep(-r,r,sdf);
-    let depth=max(bulk[i].x-max(0.,params.tool.z-bed[i]),0.);
+    let depth=max(bulk[i].x-max(0.,params.tool.z-mid*params.motion.w-bed[i]),0.);
     let immersed=smoothstep(0.,max(0.001,bulk[i].x),depth);
-    let n=select(sign(local.y)*v,sign(local.x)*u,delta.x>delta.y);
-    let distance=sdf/(2.4*r);
-    impulse+=params.time.w*dot(n,velocity)*exp(-distance*distance)*immersed*params.time.y;
+    // Integral of the moving profile's normal flux is exactly the
+    // difference in coverage. Opposing edges cancel without a sign
+    // discontinuity at the centre. Average pressure over the same sweep.
+    let start=contact(p,t+dt,pitch);
+    let end=contact(p,t,pitch);
+    let cover=(start+4.*contact(p,mid,pitch)+end)/6.;
+    impulse+=params.time.w*immersed*(end-start)*(4.8*pitch);
     drive=vec4<f32>(velocity*immersed,depth*cover,cover*immersed);
   }
   forcing[i]=drive;
@@ -102,7 +117,10 @@ fn step_sheet(@builtin(global_invocation_id) gid:vec3<u32>){
   // Bound its contribution by the explicit diffusion stability interval.
   let v_lap=laplacian(old.y,vec4<f32>(wave_in[j.x].y,wave_in[j.y].y,wave_in[j.z].y,wave_in[j.w].y));
   let k=4.*dot(1./params.grid.zw,1./params.grid.zw);
-  let accel=h*(params.physics.x*lap[i]-params.physics.y*bend)+min(params.kick.y,0.3/(dt*k))*v_lap;
+  // Mixing-length diffusivity only in the moving contact layer.
+  let f=forcing[i];
+  let shear=0.12*min(params.grid.z,params.grid.w)*length(f.xy)*f.w;
+  let accel=h*(params.physics.x*lap[i]-params.physics.y*bend)+min(params.kick.y+shear,0.3/(dt*k))*v_lap;
   let edge=smoothstep(0.00001,0.0004,depth);
   let rate=(old.y+dt*accel)*exp(-dt*(params.physics.w+40.*(1.-edge)))*edge;
   let limit=0.45*h;

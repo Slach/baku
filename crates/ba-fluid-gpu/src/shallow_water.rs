@@ -423,6 +423,7 @@ impl ShallowWaterSolver {
             &self.ctx,
             self.config.capillary.as_ref(),
             frame_dt,
+            substeps,
             colliders,
         )?;
 
@@ -453,8 +454,8 @@ impl ShallowWaterSolver {
         let mut enc = self.ctx.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            self.sheet.drive(&mut pass, self.front_is_a, wg);
-            for _ in 0..substeps {
+            for step in 0..substeps {
+                self.sheet.drive(&mut pass, self.front_is_a, wg, step);
                 let bg = if self.front_is_a {
                     &self.bg_ab
                 } else {
@@ -471,8 +472,8 @@ impl ShallowWaterSolver {
                 }
                 pass.dispatch_workgroups(wg, 1, 1);
                 self.front_is_a = !self.front_is_a;
+                self.sheet.advance(&mut pass, self.front_is_a, wg, step);
             }
-            self.sheet.advance(&mut pass, self.front_is_a, wg);
         }
         self.ctx.queue.submit(Some(enc.finish()));
 
@@ -627,6 +628,55 @@ impl ShallowWaterConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blade_wake_is_independent_of_frame_grouping() {
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
+        let ctx = GpuContext::acquire().unwrap();
+        // Identical trajectory and physical substep, two output cadences.
+        // Frame-wise impulse stamping leaves different ridge spacing here.
+        let run = |rate: u32| {
+            let mut sw = ShallowWaterSolver::new(
+                ctx.clone(),
+                ShallowWaterConfig {
+                    resolution: [96; 2],
+                    origin_xy: [-0.048; 2],
+                    size_xy: [0.096; 2],
+                    surface_z: 0.0032,
+                    base_depth_m: 0.0032,
+                    substeps_per_frame: 12 / rate,
+                    capillary: Some(crate::capillary::CapillaryConfig {
+                        driver: Some("blade".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let blade = serde_json::from_value(serde_json::json!({
+                "id":"blade", "shape":{"Box":{
+                    "center":[-0.016,0,0.011], "half_extents":[0.003,0.025,0.01]
+                }},
+                "keyframes":[{"frame":rate},{"frame":9*rate,"translation":[0.032,0,0]}],
+                "linear_velocity":[0,0,0], "angular_velocity":[0,0,0], "sticky":false, "enabled":true
+            })).unwrap();
+            for _ in 0..9 * rate {
+                sw.step_with_colliders(1. / (128 * rate) as f32, std::slice::from_ref(&blade))
+                    .unwrap();
+            }
+            sw.wave_state().unwrap()
+        };
+        let (a, b) = (run(1), run(2));
+        let peak = a.iter().map(|w| w[0].abs()).fold(0., f32::max);
+        assert!(peak > 1e-5);
+        assert!(
+            a.iter()
+                .zip(b)
+                .all(|(x, y)| (x[0] - y[0]).abs() < 0.001 * peak)
+        );
+    }
 
     #[test]
     fn default_shallow_water_presets_validate() {

@@ -172,6 +172,10 @@ struct Uniforms {
     kick: [f32; 4],
 }
 
+// Each dispatch sees its own immutable pose within a single submission.
+// WebGPU allows at most 256-byte uniform alignment; both solvers cap at 256 steps.
+const POSE_STRIDE: u32 = 256;
+
 struct Waves {
     chart: Grid,
     uniform: wgpu::Buffer,
@@ -183,6 +187,7 @@ struct Waves {
     phase: usize,
     params: Uniforms,
     frame: u32,
+    bulk_steps: u32,
 }
 
 pub(crate) struct Sheet {
@@ -270,7 +275,7 @@ impl Sheet {
         let laplacian = make("capillary Laplacian", 4 * count);
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("capillary parameters"),
-            size: size_of::<Uniforms>() as u64,
+            size: u64::from(POSE_STRIDE) * 256,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -282,7 +287,7 @@ impl Sheet {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: None,
                     },
                     count: None,
@@ -302,7 +307,14 @@ impl Sheet {
                     label: Some("capillary time levels"),
                     layout: &layout,
                     entries: &[
-                        entry(0, &uniform),
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &uniform,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(size_of::<Uniforms>() as u64),
+                            }),
+                        },
                         entry(1, field),
                         entry(2, &states[phase]),
                         entry(3, &states[1 - phase]),
@@ -354,6 +366,7 @@ impl Sheet {
             advance: pipeline("step_sheet"),
             phase: 0,
             frame: 0,
+            bulk_steps: 1,
             params,
         };
         if let Some(e) = pollster::block_on(scope.pop()) {
@@ -373,6 +386,7 @@ impl Sheet {
         ctx: &GpuContext,
         cfg: Option<&CapillaryConfig>,
         dt: f32,
+        substeps: u32,
         colliders: &[Collider],
     ) -> FluidResult<()> {
         let (Some(w), Some(cfg)) = (&mut self.waves, cfg) else {
@@ -390,9 +404,13 @@ impl Sheet {
                 "capillary CFL: use a higher fps or larger spacing".into(),
             ));
         }
-        p.dims[3] = steps;
-        p.time[0] = dt / steps as f32;
-        p.time[1] = dt;
+        // A moving contact drives both layers on the bulk clock. Drop-only
+        // sheets keep their independent CFL cadence and single injection.
+        w.bulk_steps = substeps;
+        let drives = if cfg.driver.is_some() { substeps } else { 1 };
+        p.dims[3] = steps.div_ceil(drives);
+        p.time[1] = dt / drives as f32;
+        p.time[0] = p.time[1] / p.dims[3] as f32;
         p.impact = [0.; 4];
         p.kick = [0., 2. * cfg.viscosity / cfg.density_kg_m3, 0., 0.];
         let frame = w.frame + 1;
@@ -462,25 +480,52 @@ impl Sheet {
                 centre.z - half_extents[2],
                 (local * pose.angular_velocity).z,
             ];
-            p.motion = [velocity.x, velocity.y, 1., 0.];
+            p.motion = [velocity.x, velocity.y, 1., velocity.z];
         }
         w.frame = frame;
-        ctx.queue.write_buffer(&w.uniform, 0, bytes_of(p));
+        let mut records = vec![[0u8; POSE_STRIDE as usize]; drives as usize];
+        for (i, record) in records.iter_mut().enumerate() {
+            // Keyframe interpolation is linear with constant angular velocity
+            // between consecutive integer frames. Time runs back from the end.
+            p.time[2] = (drives - 1 - i as u32) as f32 * p.time[1];
+            record[..size_of::<Uniforms>()].copy_from_slice(bytes_of(p));
+            p.impact = [0.; 4];
+        }
+        ctx.queue.write_buffer(&w.uniform, 0, cast_slice(&records));
         Ok(())
     }
 
-    pub fn drive(&self, pass: &mut wgpu::ComputePass<'_>, a: bool, wg: u32) {
+    pub fn drive(&self, pass: &mut wgpu::ComputePass<'_>, a: bool, wg: u32, step: u32) {
         if let Some(w) = &self.waves {
+            if step != 0 && w.params.motion[2] == 0. {
+                return;
+            }
             pass.set_pipeline(&w.drive);
-            pass.set_bind_group(0, &w.groups[usize::from(!a) * 2 + w.phase], &[]);
+            pass.set_bind_group(
+                0,
+                &w.groups[usize::from(!a) * 2 + w.phase],
+                &[step * POSE_STRIDE],
+            );
             pass.dispatch_workgroups(wg, 1, 1);
         }
     }
-    pub fn advance(&mut self, pass: &mut wgpu::ComputePass<'_>, a: bool, wg: u32) {
+    pub fn advance(&mut self, pass: &mut wgpu::ComputePass<'_>, a: bool, wg: u32, step: u32) {
         if let Some(w) = &mut self.waves {
+            let step = if w.params.motion[2] == 0. {
+                if step + 1 != w.bulk_steps {
+                    return;
+                }
+                0
+            } else {
+                step
+            };
             for _ in 0..w.params.dims[3] {
                 pass.set_pipeline(&w.lap);
-                pass.set_bind_group(0, &w.groups[usize::from(!a) * 2 + w.phase], &[]);
+                pass.set_bind_group(
+                    0,
+                    &w.groups[usize::from(!a) * 2 + w.phase],
+                    &[step * POSE_STRIDE],
+                );
                 pass.dispatch_workgroups(wg, 1, 1);
                 pass.set_pipeline(&w.advance);
                 pass.dispatch_workgroups(wg, 1, 1);

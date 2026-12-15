@@ -284,7 +284,7 @@ pub struct LiquidConfig {
     pub shear_thinning_index: f32,
     /// Bingham plastic bulk yield stress (Pa) for thick blood/mud/ooze.
     pub yield_stress: f32,
-    /// Surface tension coefficient (N/m: water 0.072, blood 0.058).
+    /// Surface tension coefficient (N/m: water 0.072, blood 0.052).
     pub surface_tension: f32,
     /// APIC/FLIP blend factor (0.0 = pure APIC, 0.95 = FLIP-dominant; 1.0 = FLIP velocity increments).
     pub flip_ratio: f32,
@@ -348,12 +348,12 @@ impl LiquidConfig {
                 preset,
                 rest_density: 1060.0,
                 bulk_modulus: 4500.0,
-                // High-shear bulk. Strong adhesion / yield belong to the wall film.
+                // Retain more filament motion as the high-shear rim thins.
                 viscosity: 0.0045,
-                shear_thinning_index: 1.0,
+                shear_thinning_index: 0.90,
                 yield_stress: 0.0,
-                surface_tension: 0.058,
-                flip_ratio: 0.45,
+                surface_tension: 0.052,
+                flip_ratio: 0.73,
                 pressure_iters: 24,
                 sor_omega: 1.72,
                 viscosity_iters: 1,
@@ -362,7 +362,11 @@ impl LiquidConfig {
                 surface_particles_per_cell: 12,
                 enable_morton_sort: true,
                 adhesion: AdhesionConfig::arterial_blood(),
-                whitewater: WhitewaterConfig::blood_splatter(),
+                whitewater: WhitewaterConfig {
+                    velocity_threshold: 1.25,
+                    crest_threshold: 0.085,
+                    ..WhitewaterConfig::blood_splatter()
+                },
             },
             LiquidPreset::ThickBlood => Self {
                 preset,
