@@ -1204,3 +1204,55 @@ fn p_job_queue_model() {
         .id("p_job_queue_model")
         .check();
 }
+
+/// Model progress using synthetic timestamps, so neither scheduler latency nor
+/// the speed of a particular renderer can decide the verdict.
+#[tear_pbt::test(profile = "pr")]
+fn sparse_watchdog() {
+    use ba_daemon::renderer::RenderWatch;
+    use ba_protocol::ProgressEvent;
+    use std::time::Duration;
+    property(r#gen::vec(r#gen::i32_range(2..=12), 1..=8), |_, steps| {
+        let ms = Duration::from_millis;
+        let mut watch = RenderWatch::new(ms(30), Some((1, 1)));
+        let mut plan = vec![1];
+        for delta in steps {
+            plan.push(plan.last().unwrap() + delta);
+        }
+        watch.begin(ms(0));
+        watch.plan(plan.clone());
+        prop_assert!(!watch.expired(ms(1000)));
+        let mut event = ProgressEvent {
+            job_id: "sequence".into(),
+            frame: 1,
+            frames_done: 1,
+            total_frames: *plan.last().unwrap(),
+            progress: 0.,
+            stage: "render".into(),
+        };
+        for (i, frame) in plan.iter().enumerate() {
+            let now = ms(i as u64 + 1);
+            event.frame = *frame;
+            event.frames_done = *frame;
+            watch.progress(now, &event, false);
+            prop_assert_eq!(watch.frame(), plan.get(i + 1).copied());
+            prop_assert!(!watch.expired(now + ms(30)));
+            prop_assert!(watch.expired(now + ms(31)));
+            watch.progress(now, &event, true);
+            prop_assert!(!watch.expired(now + ms(1000)));
+        }
+        let mut cached = RenderWatch::new(ms(30), Some((1, 1)));
+        cached.begin(ms(0));
+        cached.plan(vec![]);
+        event.stage = "cache_hit".into();
+        cached.progress(ms(10), &event, false);
+        prop_assert_eq!(cached.frame(), None);
+        prop_assert!(cached.expired(ms(41)));
+        event.stage = "encode".into();
+        cached.progress(ms(20), &event, false);
+        prop_assert!(!cached.expired(ms(1000)));
+    })
+    .property_id("P-RENDER-STALL")
+    .seed(0x0510_0195)
+    .check();
+}

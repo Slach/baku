@@ -848,3 +848,132 @@ fn p_edit_13_studio_print() {
     .runs(4)
     .check();
 }
+
+/// A cut inside the dialogue detector's hold must not reset its envelope.
+/// Keep voice on the right and music on the left for independent sample oracles.
+#[tear_pbt::test(profile = "pr")]
+fn stem_envelope() {
+    use serde_json::json;
+    property(r#gen::tuple((r#gen::i32_range(-30..=-1), r#gen::i32_range(-24..=-1), r#gen::usize_range(100..=370))), |_, (trim, duck, cut)| {
+        let stems: Vec<Stem> = serde_json::from_value(json!([
+            {"id":"key","role":"dialogue","source":"a.wav","sha256":"0".repeat(64),"at":120,"samples":80},
+            {"id":"bed","role":"music","source":"b.wav","sha256":"1".repeat(64),"samples":480,"source_in":8,
+            "gain_db":trim,"fade_in_ms":2,"fade_out_ms":2,"silence":[[170,190]],
+            "duck":{"duck_db":duck,"hold_ms":2,"attack_ms":0,"release_ms":0}}
+        ]))
+        .unwrap();
+        mix::validate(&stems).unwrap();
+        let mut bed = [1., 0.].repeat(488);
+        bed[..16].fill(0.);
+        let media = BTreeMap::from([("key".into(), [0., 0.5].repeat(80)), ("bed".into(), bed)]);
+        let all = mix::mix_block(&stems, &media, 0, 480, &mut MixState::default()).unwrap();
+        let mut state = MixState::default();
+        let a = mix::mix_block(&stems, &media, 0, cut, &mut state).unwrap();
+        let b = mix::mix_block(&stems, &media, cut as u64, 480 - cut, &mut state).unwrap();
+        prop_assert_eq!(a.duck_events + b.duck_events, 1);
+        prop_assert_eq!([a.pcm, b.pcm].concat(), all.pcm);
+        for i in 0..480 {
+            let db = trim + if (120..296).contains(&i) { duck } else { 0 };
+            let fade = if i < 96 {
+                i as f32 / 96.
+            } else if i >= 384 {
+                (479 - i) as f32 / 95.
+            } else {
+                1.
+            };
+            let expected = if (170..190).contains(&i) { 0. } else { fade * 10f32.powf(db as f32 / 20.) };
+            prop_assert!((all.pcm[2 * i] - expected).abs() < 1e-6, "sample {i}");
+        }
+    })
+    .example((-6, -12, 220))
+    .runs(16)
+    .seed(0x0510_0244)
+    .property_id("P-EDIT-14")
+    .check();
+}
+
+/// Follow numbered PNGs through conform, decode the hold and padded tail,
+/// then retake only the second shot. Compare packet bytes, not just counters.
+#[tear_pbt::test(profile = "pr")]
+fn conform_retake() {
+    use ba_edit::request;
+    use serde_json::{Value, json};
+    use std::path::Path;
+    property(r#gen::tuple((r#gen::usize_range(10..=14), r#gen::u8_range(4..=240))), |_, (hold, tone)| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (name, id) in [("img10.png", 2), ("img9.png", 1), ("tail.png", 3)] {
+            edit::bars(id).save(root.join(name)).unwrap();
+        }
+        let mut wav = hound::WavWriter::create(
+            root.join("cue.wav"),
+            hound::WavSpec {
+                sample_rate: 48000,
+                channels: 1,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..48000 {
+            let v = if i < 4800 {
+                0
+            } else if i == 18000 {
+                32000
+            } else {
+                (4000. * (i as f64 * 0.13).sin()) as i16
+            };
+            wav.write_sample(v).unwrap();
+        }
+        wav.finalize().unwrap();
+        let conform = |pad| {
+            json!({"action":"build","args":{"conform":{
+                "canvas":edit::SIZE,"rate":[24,1],
+                "clips":[{"images":"img*.png","range":[9,11],"hold_frames":hold},{"still":"tail.png","duration":12}],
+                "audio":{"path":"cue.wav","trim_start":0.1,"trim_end":0.9,"fade_out_ms":50,"pad_to_video":pad}
+            }}})
+        };
+        prop_assert!(request(root, conform(false)).unwrap_err().to_string().contains("pad_to_video"));
+        let first = request(root, conform(true)).unwrap();
+        let path = |b: &Value| Path::new(b["directory"].as_str().unwrap()).join("sdr.mp4");
+        let t = Project::open(root).unwrap().snapshot().unwrap();
+        let mut ids = vec![1];
+        ids.extend(vec![2; hold + 1]);
+        ids.extend([3; 12]);
+        let pcm = edit::check_movie("conform", &path(&first), ba_edit::Profile::Sdr.video(&t), &ids);
+        let peak = |a: usize, b: usize| pcm[2 * a..2 * b].iter().map(|v| v.abs()).fold(0f32, f32::max);
+        prop_assert!(peak(400, 2800) > 0.04 && peak(35000, 35500) > 0.04);
+        prop_assert!(peak(38200, 38400) < 0.035 && peak(41500, 44000) < 0.001);
+        let apply = |rev: &Value, id: &str, ops: Value| request(root, json!({"action":"apply","rev":rev,"id":id,"args":{"ops":ops}})).unwrap();
+        apply(&first["revision"], "mix", json!([{"op":"mastering.set","mastering":{"loudness_lufs":-16,"true_peak_dbtp":-1.5}}]));
+        let build = || request(root, json!({"action":"build"})).unwrap();
+        let mastered = build();
+        let before = edit::packets::inspect(&path(&mastered)).unwrap();
+        apply(
+            &mastered["revision"],
+            "retake",
+            json!([
+                {"op":"take.add","shot":"clip2","take":"b","media":{"available":[0,12],"source":{"kind":"solid","rgb":[tone,51,172]}}},
+                {"op":"take.pick","shot":"clip2","take":"b"}
+            ]),
+        );
+        let retake = build();
+        let verified = request(root, json!({"action":"verify"})).unwrap();
+        let m = &verified["movies"][0];
+        prop_assert!((m["integrated_lufs"].as_f64().unwrap() + 16.).abs() <= 0.2);
+        prop_assert!(m["true_peak_dbtp"].as_f64().unwrap() <= -1.5);
+        prop_assert_eq!(retake["remixed_blocks"], 0);
+        prop_assert_eq!(retake["aac_encoded"], false);
+        prop_assert!(retake["movies"][0]["copied_gops"].as_u64().unwrap() > 0);
+        let after = edit::packets::inspect(&path(&retake)).unwrap();
+        prop_assert_eq!(before.audio, after.audio);
+        let cut = hold + 2;
+        prop_assert_eq!(&before.video[..cut], &after.video[..cut]);
+        prop_assert!(before.video[cut..] != after.video[cut..]);
+    })
+    .runs(2)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .seed(0x0510_0210)
+    .property_id("P-EDIT-15")
+    .check();
+}

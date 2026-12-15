@@ -176,7 +176,7 @@ fn command_link(options: &Options, name: &str, stage: &Path) -> Result<Option<(P
 }
 
 #[cfg(unix)]
-fn point(prefix: &Path, version: &str, stage: &Path) -> Result<()> {
+pub fn point(prefix: &Path, version: &str, stage: &Path) -> Result<()> {
     let link = stage.join("current");
     std::os::unix::fs::symlink(Path::new("versions").join(version), &link)?;
     fs::rename(link, prefix.join("current"))?;
@@ -184,7 +184,7 @@ fn point(prefix: &Path, version: &str, stage: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn point(prefix: &Path, version: &str, stage: &Path) -> Result<()> {
+pub fn point(prefix: &Path, version: &str, stage: &Path) -> Result<()> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::{
         Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},

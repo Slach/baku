@@ -24,6 +24,8 @@ use ba_protocol::transport::Stream;
 mod output;
 mod parent;
 mod stall;
+#[cfg(feature = "test-hooks")]
+pub use stall::Watch as RenderWatch;
 mod worker_log;
 use output::Output;
 use stall::{Clock, Watch};

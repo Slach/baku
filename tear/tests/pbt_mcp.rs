@@ -1052,3 +1052,43 @@ fn p_mcp_2_transport_frames_arbitrary_bytes() {
     })
     .check();
 }
+
+/// Oversize handling must retain request identity and the tool result kind,
+/// without copying the original payload or replying to a notification.
+#[tear_pbt::test(profile = "pr")]
+fn reply_envelope() {
+    use ba_mcp::result::{CODE_REPLY_TOO_LARGE, MAX_REPLY_BYTES, oversized_reply};
+    property(r#gen::tuple((r#gen::u32_range(1..=u32::MAX), r#gen::usize_range(1..=65536))), |_, (id, excess)| {
+        let size = MAX_REPLY_BYTES + excess;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.jpg");
+        let mut jpeg = vec![0xff,0xd8,0xff];
+        jpeg.resize(3+excess%500,0);
+        std::fs::write(&path,jpeg).unwrap();
+        let paths = [path.display().to_string()];
+        let full = ba_mcp::image::attach(&paths,MAX_REPLY_BYTES,0);
+        let cost = ba_mcp::image::serialized_len(&full.images[0].1)+1;
+        let base = MAX_REPLY_BYTES-cost;
+        prop_assert_eq!(ba_mcp::image::attach(&paths,MAX_REPLY_BYTES,base).images.len(),1);
+        let tight = ba_mcp::image::attach(&paths,MAX_REPLY_BYTES,base+1);
+        prop_assert!(tight.images.is_empty());
+        prop_assert_eq!(tight.omitted, paths);
+        let mut frame = json!({"jsonrpc":"2.0","id":id,"result":{"content":[],"resultType":"tool","data":"discard me"}});
+        let tool = oversized_reply(&frame, size).unwrap();
+        prop_assert_eq!(tool["id"], id);
+        prop_assert_eq!(tool["result"]["resultType"], "tool");
+        prop_assert_eq!(tool["result"]["isError"], true);
+        prop_assert!(tool.to_string().contains(CODE_REPLY_TOO_LARGE));
+        prop_assert!(!tool.to_string().contains("discard me"));
+        frame["result"] = json!({});
+        let rpc = oversized_reply(&frame, size).unwrap();
+        prop_assert_eq!(rpc["id"], id);
+        prop_assert!(rpc["error"].is_object());
+        frame.as_object_mut().unwrap().remove("id");
+        prop_assert!(oversized_reply(&frame, size).is_none());
+    })
+    .example((1, 1))
+    .property_id("P-MCP-4")
+    .seed(0x0510_0171)
+    .check();
+}

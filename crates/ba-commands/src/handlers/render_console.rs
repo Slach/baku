@@ -222,7 +222,7 @@ pub(crate) fn apply(
 
 /// Enforce policy on the finished result, after staging files have been published.
 /// Only severe console diagnostics count, never e.g. a CPU fallback or a cache miss.
-pub(super) fn strict(mut result: Value, params: &Value) -> Result<Value, CommandError> {
+pub fn strict(mut result: Value, params: &Value) -> Result<Value, CommandError> {
     let Some(first) = result["degraded_warnings"]
         .as_array()
         .and_then(|rows| rows.first())

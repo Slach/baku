@@ -47,7 +47,7 @@ impl Clock {
 }
 
 /// One render's progress deadline.
-pub(super) struct Watch {
+pub struct Watch {
     floor: Duration,
     frames: Option<(i32, i32)>,
     /// After source lookup the renderer, not the author, knows which
@@ -65,7 +65,7 @@ pub(super) struct Watch {
 }
 impl Watch {
     /// `floor` zero disables the deadline.
-    pub(super) fn new(floor: Duration, frames: Option<(i32, i32)>) -> Self {
+    pub fn new(floor: Duration, frames: Option<(i32, i32)>) -> Self {
         Self {
             floor,
             frames,
@@ -80,17 +80,17 @@ impl Watch {
         }
     }
     /// The render was sent at `now`.
-    pub(super) fn begin(&mut self, now: Duration) {
+    pub fn begin(&mut self, now: Duration) {
         self.started = now;
         self.since = now;
     }
-    pub(super) fn plan(&mut self, frames: Vec<i32>) {
+    pub fn plan(&mut self, frames: Vec<i32>) {
         self.pending = Some(frames.into_iter());
     }
     /// A progress event from the renderer; `queued` while it waits for GPU admission. Admission
     /// and the encode pause the clock; a written frame sets the pace; any other step resets the
     /// clock without changing it.
-    pub(super) fn progress(&mut self, now: Duration, event: &ProgressEvent, queued: bool) {
+    pub fn progress(&mut self, now: Duration, event: &ProgressEvent, queued: bool) {
         #[cfg(feature = "farm")]
         match event.stage.as_str() {
             crate::farm::WAIT_STAGE => {
@@ -135,7 +135,7 @@ impl Watch {
         self.floor.max(self.slowest * MULTIPLE)
     }
     /// Whether the render, past its first frame, has gone over its limit without progress.
-    pub(super) fn expired(&self, now: Duration) -> bool {
+    pub fn expired(&self, now: Duration) -> bool {
         #[cfg(feature = "farm")]
         if self.farm_wait.is_some() {
             return false;
@@ -146,7 +146,7 @@ impl Watch {
             && now.saturating_sub(self.since) > self.limit()
     }
     /// Prefer the actual pending list, including a known-empty one.
-    pub(super) fn frame(&self) -> Option<i32> {
+    pub fn frame(&self) -> Option<i32> {
         if let Some(plan) = &self.pending {
             return plan.as_slice().first().copied();
         }

@@ -820,8 +820,9 @@ fn p_farm_calibration_quantile() {
             r#gen::u8_range(0..=4),
             r#gen::u8_range(0..=4),
             r#gen::bool(),
+            r#gen::constant_from(vec![32u8, 33, 84]),
         )),
-        |_, (width, count, base, alpha)| {
+        |_, (width, count, base, alpha, peak)| {
             let (channels, color) = if alpha {
                 (4, ExtendedColorType::Rgba8)
             } else {
@@ -836,19 +837,24 @@ fn p_farm_calibration_quantile() {
             };
             let n = width as usize * channels;
             let mut samples = vec![base; n];
-            samples[..count as usize].fill(84);
+            samples[..count as usize].fill(peak);
             let m =
                 ba_farm::png::compare(&encode(&vec![0; n]), &encode(&samples), [width, 1]).unwrap();
             samples.sort_unstable();
             assert_eq!(m.p99_99, samples[(9999 * n).div_ceil(10_000) - 1]);
-            assert_eq!(m.outliers_gt32, u32::from(count));
-            assert_eq!(
-                m.acceptable(),
-                samples.iter().map(|&x| x as usize).sum::<usize>() <= 2 * n
-                    && count as usize * 10_000 <= n
-            );
+            let outliers = if peak > 32 { u32::from(count) } else { 0 };
+            assert_eq!(m.outliers_gt32, outliers);
+            use ba_protocol::farm::Calibration;
+            let mean_ok = samples.iter().map(|&x| x as usize).sum::<usize>() <= 2 * n;
+            prop_assert_eq!(m.passes(Calibration::Strict), mean_ok && outliers == 0);
+            prop_assert!(m.passes(Calibration::Off));
+            prop_assert_eq!(m.passes(Calibration::Default), m.acceptable());
+            assert_eq!(m.acceptable(), mean_ok && outliers as usize * 10_000 <= n);
         },
     )
+    .example((2500, 1, 0, true, 32))
+    .example((2500, 1, 0, true, 33))
+    .example((2499, 1, 0, true, 33))
     .check();
 }
 
@@ -919,4 +925,137 @@ fn farm_fetch_includes_only_the_referenced_bfluid_samples() {
     let payload = driver.fetch(&offer).unwrap();
     assert_eq!(&payload[offset..offset + expected.len()], expected);
     assert!(!payload.windows(18).any(|w| w == b"unrequested filler"));
+}
+
+/// Drive the streaming entry with a short reader at the 64 GiB boundary.
+/// An in-range short read consumes input; an oversized declaration must not.
+#[tear_pbt::test(profile = "pr")]
+fn mixed_stream() {
+    use ba_farm::{
+        broker::Cohort,
+        home::testing::Driver,
+        trust::{Role, Trust},
+    };
+    use farm_fixture::{COHORT, GENERATION, address, peer, sequence};
+    property(
+        r#gen::tuple((r#gen::bool(), r#gen::vec(r#gen::u8_range(0..=255), 1..=64))),
+        |_, (enabled, data)| {
+            let dir = tempfile::tempdir().unwrap();
+            let trust = Trust::fixture(&dir.path().join("home"), Role::Home, [10; 32]).unwrap();
+            let gpu = Cohort {
+                device: Device::Optix,
+                ..COHORT
+            };
+            let mut driver = Driver::new(trust, dir.path().join("runs"), gpu).unwrap();
+            driver.home = driver.home.with_mixed_gpu_profiles(enabled);
+            let home = driver.home.clone();
+            let mut other = peer(
+                1,
+                Cohort {
+                    device: Device::Metal,
+                    profile: [23; 32],
+                    ..gpu
+                },
+            );
+            let mut local = peer(2, gpu);
+            let mut cpu = peer(3, COHORT);
+            let mut wrong = peer(
+                4,
+                Cohort {
+                    abi: [42; 32],
+                    ..gpu
+                },
+            );
+            for (worker, expected) in [
+                (&mut other, enabled),
+                (&mut cpu, false),
+                (&mut wrong, false),
+                (&mut local, true),
+            ] {
+                let invite = home
+                    .host(worker.id, GENERATION, address(home.id()))
+                    .unwrap()
+                    .unwrap();
+                prop_assert_eq!(
+                    driver.connect(worker, Some(&invite.encode())).unwrap(),
+                    expected
+                );
+            }
+            let mut spec = sequence(vec![1, 2, 3]);
+            spec.recipe.device = Device::Optix;
+            for size in [64u64 << 30, (64u64 << 30) + 1] {
+                let mut input = Cursor::new(&data);
+                prop_assert!(
+                    home.start_stream(spec.clone(), GENERATION, size, &mut input)
+                        .is_err()
+                );
+                prop_assert_eq!(
+                    input.position(),
+                    if size == 64 << 30 {
+                        data.len() as u64
+                    } else {
+                        0
+                    }
+                );
+                prop_assert_eq!(home.snapshot()["jobs"], serde_json::json!([]));
+            }
+            let mut source = Cursor::new([data.as_slice(), b"trailer"].concat());
+            let _run = home
+                .start_stream(spec, GENERATION, data.len() as u64, &mut source)
+                .unwrap()
+                .unwrap();
+            prop_assert_eq!(source.position(), data.len() as u64);
+            let offer = driver
+                .offer(if enabled { other } else { local })
+                .unwrap()
+                .unwrap();
+            prop_assert_eq!(driver.fetch(&offer).unwrap(), data);
+        },
+    )
+    .example((true, vec![9; 16]))
+    .example((false, vec![1]))
+    .runs(4)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-FARM-10")
+    .seed(0x0510_0211)
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn shared_slots() {
+    use ba_supervisor::gpu_slot::{farm_busy, slot_states, try_acquire_as};
+    property(
+        r#gen::tuple((r#gen::usize_range(1..=3), r#gen::vec(r#gen::bool(), 2..=16))),
+        |_, (slots, trace)| {
+            let dir = tempfile::tempdir().unwrap();
+            let prefix = dir.path().join("gpu");
+            let config = ba_protocol::BaConfig {
+                gpu_slot_prefix: Some(prefix.clone()),
+                gpu_slots: slots,
+                gpu_slots_for_cpu_renders: false,
+                ..Default::default()
+            };
+            let mut held = vec![];
+            for acquire in trace {
+                if acquire {
+                    let grant = try_acquire_as(&prefix, slots, Some("author"), None).unwrap();
+                    prop_assert_eq!(grant.is_some(), held.len() < slots);
+                    held.extend(grant);
+                } else {
+                    held.pop();
+                }
+                let visible = slot_states(&prefix, slots);
+                prop_assert_eq!(visible.iter().filter(|s| s.taken).count(), held.len());
+                prop_assert_eq!(farm_busy(&config, true), held.len() == slots);
+                prop_assert!(!farm_busy(&config, false));
+            }
+            drop(held);
+            prop_assert!(!farm_busy(&config, true));
+        },
+    )
+    .example((2, vec![true, true, true, false, true]))
+    .runs(12)
+    .property_id("P-GPU-1")
+    .seed(0x0510_0150)
+    .check();
 }

@@ -5,9 +5,9 @@
 //!   ba extension verify [--project DIR]
 //!   ba extension remove <id> [--project DIR]
 
+use crate::args::Globals;
+use crate::error::CliError;
 use crate::output;
-use ba_cli::args::Globals;
-use ba_cli::error::CliError;
 use std::path::PathBuf;
 
 const USAGE: &str =
@@ -72,7 +72,7 @@ fn take_flag_value(args: &[String], i: &mut usize, flag: &str) -> Result<String,
     Ok(val.clone())
 }
 
-fn run_install(args: &[String]) -> Result<serde_json::Value, CliError> {
+pub fn run_install(args: &[String]) -> Result<serde_json::Value, CliError> {
     let mut source: Option<PathBuf> = None;
     let mut project: Option<PathBuf> = None;
     let mut grants: Option<Vec<String>> = None;
@@ -114,7 +114,7 @@ fn run_install(args: &[String]) -> Result<serde_json::Value, CliError> {
     serde_json::to_value(receipt).map_err(|e| CliError::internal(e.to_string()))
 }
 
-fn run_list(args: &[String]) -> Result<serde_json::Value, CliError> {
+pub fn run_list(args: &[String]) -> Result<serde_json::Value, CliError> {
     let mut query: Option<String> = None;
     let mut limit: usize = ba_ext::MAX_SEARCH_LIMIT;
     let mut project: Option<PathBuf> = None;
@@ -220,7 +220,7 @@ fn run_verify(args: &[String]) -> Result<serde_json::Value, CliError> {
     serde_json::to_value(receipt).map_err(|e| CliError::internal(e.to_string()))
 }
 
-fn run_remove(args: &[String]) -> Result<serde_json::Value, CliError> {
+pub fn run_remove(args: &[String]) -> Result<serde_json::Value, CliError> {
     let mut id: Option<String> = None;
     let mut project: Option<PathBuf> = None;
     let mut i = 0;

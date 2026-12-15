@@ -110,7 +110,7 @@ const PRIMS: [&str; 8] = [
 const MODS: [&str; 5] = ["SUBSURF", "BEVEL", "ARRAY", "SOLIDIFY", "SIMPLE_DEFORM"];
 const LIGHTS: [&str; 4] = ["POINT", "SUN", "SPOT", "AREA"];
 const VIEWS: [&str; 3] = ["Standard", "AgX", "Filmic"];
-const MODES: [&str; 3] = ["workbench", "eevee_fast", "eevee_full"];
+const MODES: [&str; 4] = ["workbench", "eevee_fast", "eevee_full", "wireframe"];
 /// Render sizes: tiny, wide and square so tile maths and percentages get exercised.
 const SIZES: [(i64, i64); 4] = [(32, 18), (48, 27), (40, 40), (64, 36)];
 const FEATURES: [&str; 8] = [
@@ -1451,6 +1451,12 @@ impl Render {
     ) -> Result<Value, Failure> {
         let c = &mut app.ca;
         let before = settings(c)?;
+        let mode = MODES[mode % MODES.len()];
+        let device = if mode.starts_with("eevee") {
+            "GPU"
+        } else {
+            "AUTO"
+        };
         let (w, h) = SIZES[size % SIZES.len()];
         ctx.state.renders += 1;
         let out = app
@@ -1460,10 +1466,17 @@ impl Render {
         let r = c
             .call(
                 "render.frame",
-                json!({ "preset": MODES[mode % MODES.len()], "width": w, "height": h,
+                json!({ "preset": mode, "device": device, "width": w, "height": h,
                         "samples": samples, "frame": fr, "path": out }),
             )?
             .ok()?;
+        if r["device"] != "GPU" {
+            return Err(mismatch(
+                "M-REN-2@preview-device",
+                json!("GPU"),
+                r["device"].clone(),
+            ));
+        }
         let img = Img::read(&out)?;
         check_stats(&r, &img, ctx.bug(BUG_BLANK))?;
         if (img.w as i64, img.h as i64) != (w, h) {
@@ -1613,7 +1626,7 @@ impl Render {
         // Each tile equals render.frame (same preset) of its frame alone.
         let shift = if ctx.bug(BUG_TILE) { 1 } else { 0 };
         // Sheet and previews come from the same daemon: exact.
-        let tol = if mode == "workbench" {
+        let tol = if matches!(mode, "workbench" | "wireframe") {
             Engine::Workbench.tolerance()
         } else {
             Engine::Eevee.tolerance()

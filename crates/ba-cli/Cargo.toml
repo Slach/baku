@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+test-hooks = []
 default = ["farm"]
 farm = ["ba-protocol/farm", "ba-supervisor/farm", "ba-mcp/farm", "dep:rpassword"]
 

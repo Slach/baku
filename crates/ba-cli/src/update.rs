@@ -1,10 +1,10 @@
 //! CLI-only signed update. No installer scripts, shell commands or daemon calls.
-mod install;
+pub mod install;
 mod release;
 
+use crate::args::Globals;
 use crate::{error::CliError, output};
 use anyhow::{Context, Result, bail, ensure};
-use ba_cli::args::Globals;
 use ba_protocol::platform::expand_home;
 #[cfg(unix)]
 use ba_protocol::platform::home_dir;
@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-struct Options {
+pub struct Options {
     prefix: PathBuf,
     bin: PathBuf,
     channel: String,
@@ -68,7 +68,7 @@ fn default_prefix() -> Result<PathBuf> {
 }
 
 impl Options {
-    fn parse(args: &[String]) -> Result<Self> {
+    pub fn parse(args: &[String]) -> Result<Self> {
         let (mut check, mut force) = (false, false);
         let (mut channel, mut prefix, mut bin) = (None, None, None);
         let mut iter = args.iter();
@@ -150,7 +150,7 @@ impl Options {
         })
     }
 
-    fn execute(&self, fetch: &release::Fetch<'_>) -> Result<Value> {
+    pub fn execute(&self, fetch: &release::Fetch<'_>) -> Result<Value> {
         let latest = release::resolve(&self.channel, fetch)?;
         let current = install::current(&self.prefix)?;
         let required = current.as_deref() != Some(&latest.version);

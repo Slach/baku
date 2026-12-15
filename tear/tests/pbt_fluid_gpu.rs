@@ -3233,3 +3233,94 @@ fn p_fluid_v54_glass_support() {
     .suppress_health_check(HealthCheck::TooSlow)
     .check();
 }
+
+/// Measure the marginal allocation, not wall time or the cache's 48-byte ABI.
+/// Blood retains ballistic spray even when the froth layer is disabled.
+#[tear_pbt::test(profile = "pr")]
+fn layered_foam() {
+    use ba_fluid_gpu::LiquidRecipe;
+    use serde_json::json;
+    property(r#gen::tuple((r#gen::u32_range(128..=65536),f32_in(0.0..=1.0))),|_,(cap,clumping)|{
+        for preset in LiquidPreset::ALL {
+            let base=LiquidRecipe::from_preset(preset);
+            let patched=LiquidRecipe::resolve(None,json!({"preset":preset,"foam":{"clumping":clumping},"meshing":{"surface_scale":2}})).unwrap();
+            let mut expected=base;
+            expected.physics.foam.clumping=clumping;
+            expected.meshing.surface_scale=2;
+            prop_assert_eq!(patched,expected);
+            let mut d=valid_domain(24,SolverMode::Liquid);
+            LiquidRecipe::resolve(Some(patched),json!({"foam":false,"whitewater":{"enabled":true,"max_particles":cap}})).unwrap().apply(&mut d);
+            prop_assert!(!d.liquid.uses_foam());
+            prop_assert_eq!(d.liquid.foam.clumping,clumping);
+            let off=d.estimate_vram_bytes();
+            d.liquid.whitewater.enabled=false;
+            let bare=d.estimate_vram_bytes();
+            let packed=24*u64::from(cap);
+            prop_assert_eq!(off-bare,if preset==LiquidPreset::ArterialBlood {packed}else{0});
+            d.liquid.whitewater.enabled=true;
+            d.liquid.foam.enabled=true;
+            prop_assert!(d.liquid.uses_foam());
+            prop_assert_eq!(d.estimate_vram_bytes()-bare,packed);
+        }
+        prop_assert!(LiquidRecipe::resolve(None,json!({"foam":{"clumping":1.1}})).is_err());
+    }).runs(8).example((4096,0.)).property_id("P-FLUID-FOAM").seed(0x0510_0245).check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn lake_reset() {
+    use ba_fluid_gpu::{
+        bench_scene::{ScenarioPreset, build_scenario},
+        shallow_water::ShallowWaterConfig,
+    };
+    if !gpu_available() {
+        return;
+    }
+    let _ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    property(r#gen::u32_range(4..=15), |_, start| {
+        let mut domain = valid_domain(16, SolverMode::Liquid);
+        domain.fps = 60.;
+        domain.liquid.narrow_band = Some(true);
+        domain.liquid.whitewater.enabled = false;
+        let mut session = FluidSession::new();
+        session.init_domain(domain).unwrap();
+        session
+            .attach_shallow_water(ShallowWaterConfig {
+                resolution: [64; 2],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut source = build_scenario(ScenarioPreset::BloodSpray, [16; 3], 10000)
+            .liquid_emitters
+            .remove(0);
+        source.start_frame = start;
+        source.end_frame = Some(start + 2);
+        source.shape = LiquidEmitterShape::Sphere {
+            center: [0.; 3],
+            radius: 0.2,
+        };
+        session.add_emitter(source.clone()).unwrap();
+        let crest = |s: &mut FluidSession| {
+            s.step_frame()
+                .unwrap()
+                .shallow_water
+                .unwrap()
+                .max_wave_amplitude_m
+        };
+        prop_assert!(crest(&mut session) < 1e-6);
+        session.clear_emitters();
+        source.start_frame = 0;
+        session.add_emitter(source).unwrap();
+        session.reset().unwrap();
+        let first = crest(&mut session);
+        prop_assert!(first > 0.01);
+        crest(&mut session);
+        session.reset().unwrap();
+        prop_assert!(session.band_summary().is_none());
+        prop_assert_eq!(crest(&mut session), first);
+    })
+    .runs(2)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-FLUID-RESET")
+    .seed(0x0510_0247)
+    .check();
+}

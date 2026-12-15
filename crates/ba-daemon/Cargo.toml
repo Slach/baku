@@ -25,6 +25,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
+test-hooks = []
 farm = [
     "dep:memmap2", "dep:ba-farm", "dep:anyhow", "dep:tokio", "dep:tempfile", "dep:sha2",
     "ba-protocol/farm", "ba-supervisor/farm", "ba-commands/farm",

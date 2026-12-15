@@ -346,3 +346,36 @@ fn refresh_model_selectors(proj: &Path, model: &mut Model) {
         model.installed.get_mut(&id).unwrap().selector = reply.items[0].module.clone();
     }
 }
+
+/// Same package identity, two unrelated projects. Exercise the CLI argument
+/// handlers, not just the catalog: a remove in one must never affect the other.
+#[tear_pbt::test(profile = "pr")]
+fn project_isolation() {
+    use ba_cli::extension_cmd::{run_install, run_list, run_remove};
+    property(r#gen::u8_range(0..=254), |_, salt| {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = ["one", "two"].map(|name| dir.path().join(name));
+        let project = |i: usize| format!("--project={}", projects[i].display());
+        let query =
+            |i| run_list(&[project(i), "--query=tag:mbt".into(), "--limit=1".into()]).unwrap();
+        for (i, path) in projects.iter().enumerate() {
+            fs::create_dir(path).unwrap();
+            let files = build_pkg_variant("mbt.a", "1.0.0", salt + i as u8);
+            let pkg = path.join("fixture.tar");
+            fs::write(&pkg, ba_ext::archive::write_tar_bytes(&files).unwrap()).unwrap();
+            let receipt = run_install(&[pkg.display().to_string(), project(i)]).unwrap();
+            prop_assert_eq!(receipt["generation"], 1);
+            prop_assert!(run_list(&[project(i)]).is_err());
+            prop_assert_eq!(query(i)["items"][0]["id"], "mbt.a");
+        }
+        let other = query(1);
+        run_remove(&["mbt.a".into(), project(0)]).unwrap();
+        prop_assert_eq!(query(0)["items"], json!([]));
+        prop_assert_eq!(query(1), other);
+        prop_assert!(run_remove(&[project(0), "mbt.a".into()]).is_err());
+    })
+    .runs(4)
+    .property_id("M-EXT-2")
+    .seed(0x0510_0189)
+    .check();
+}

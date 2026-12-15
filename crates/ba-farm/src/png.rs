@@ -126,7 +126,7 @@ impl Metrics {
         self.mae_milli <= MAE_MILLI_LIMIT && self.p99_99 <= MAX_SAMPLE_LIMIT
     }
 
-    pub(crate) fn passes(self, policy: ba_protocol::farm::Calibration) -> bool {
+    pub fn passes(self, policy: ba_protocol::farm::Calibration) -> bool {
         use ba_protocol::farm::Calibration;
         match policy {
             Calibration::Default => self.acceptable(),

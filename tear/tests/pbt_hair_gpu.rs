@@ -1,5 +1,5 @@
-//! The guide geometry, CCD certificate and Blender bridge are GPU-free.
-//! Hardware-only properties live in the crate's ignored integration test.
+//! Geometry, CCD and playback are GPU-free. The tied-guide property
+//! follows the fluid suite and uses an available hardware adapter.
 use ba_hair_gpu::{Contact, Guide, POINTS, PointCache, Pose, SEGMENTS, swept_segment};
 use tear_pbt::prelude::*;
 
@@ -520,3 +520,53 @@ audit!(
             && swept_triangle([e, e], [face, low], 35e-6) == Contact::Clear
     }
 );
+
+/// Horizontal rods sharing an anchor model a tied tuft. In still air the
+/// first step must sag below rest, and a duplicate guide must not depend on
+/// which side of an unrelated guide it occupies in the batch.
+#[tear_pbt::test(profile = "pr")]
+fn tied_guides() {
+    use ba_fluid_gpu::gpu_context::{GpuContext, gpu_available};
+    use ba_hair_gpu::Solver;
+    if !gpu_available() {
+        return;
+    }
+    let gpu = GpuContext::acquire().unwrap();
+    property(r#gen::f64_range(0.26..=0.42), |_, length| {
+        let rod = |dir: Vec3| {
+            Rod::straight(
+                (0..=32)
+                    .map(|i| (dir * (i as f32 * length as f32 / 32.)).to_array())
+                    .collect(),
+            )
+        };
+        let rods = [rod(Vec3::X), rod(Vec3::Y), rod(Vec3::X)];
+        let pose = Pose::default();
+        let settings = Settings {
+            air_density: 0.,
+            viscosity: 5.,
+            iterations: 7,
+            substeps: 10,
+            ..Default::default()
+        };
+        let mut solver =
+            Solver::new_rods(&gpu.device, &gpu.queue, &rods, &pose, settings, None, None).unwrap();
+        let f = solver.advance(&pose).unwrap();
+        prop_assert_eq!(f.relative.len(), 99);
+        prop_assert_eq!(&f.relative[..33], &f.relative[66..]);
+        for guide in f.relative.as_chunks::<33>().0 {
+            prop_assert_eq!(guide[0], [0.; 3]);
+            prop_assert!(guide[32][2] < 0.);
+            let arc = guide
+                .windows(2)
+                .map(|w| Vec3::from(w[0]).distance(Vec3::from(w[1])))
+                .sum::<f32>();
+            prop_assert!((f64::from(arc) / length - 1.).abs() < 0.001);
+        }
+    })
+    .runs(3)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-HAIR-GPU-21")
+    .seed(0x0510_0227)
+    .check();
+}

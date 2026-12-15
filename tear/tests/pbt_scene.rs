@@ -1,0 +1,702 @@
+//! Real Blender transactions. Each generated (and shrunk) case starts from a
+//! reset session on the shared engine thread, with a private filesystem.
+use ba_commands::{HandlerRegistry, SessionState, handlers::script};
+use ba_protocol::{BaConfig, CommandError, GpuMode};
+use ba_spec::SpecRegistry;
+use blender_sys::{BlenderEngine, shared_engine};
+use serde_json::{Value, json};
+use std::fs;
+use tear_pbt::prelude::*;
+
+struct Scene<'a> {
+    engine: &'a BlenderEngine,
+    handlers: HandlerRegistry,
+    specs: SpecRegistry,
+    state: SessionState,
+    config: BaConfig,
+}
+
+impl<'a> Scene<'a> {
+    fn new(engine: &'a BlenderEngine) -> Self {
+        let mut s = Self {
+            engine,
+            handlers: HandlerRegistry::new(),
+            specs: SpecRegistry::load_all(),
+            state: SessionState::new("tear-recent"),
+            config: BaConfig {
+                gpu: GpuMode::Off,
+                cycles_device: "CPU".into(),
+                ..Default::default()
+            },
+        };
+        s.ok("session.reset", json!({"width":32,"height":32,"samples":1}));
+        s
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn call(&mut self, cmd: &str, params: Value) -> Result<Value, CommandError> {
+        self.handlers.dispatch(
+            cmd,
+            &params,
+            self.engine,
+            &mut self.state,
+            &mut self.config,
+            &self.specs,
+        )
+    }
+
+    fn ok(&mut self, cmd: &str, params: Value) -> Value {
+        self.call(cmd, params)
+            .unwrap_or_else(|e| panic!("{cmd}: {e:?}"))
+    }
+
+    fn js(&mut self, code: &str) -> Value {
+        self.ok("script.run", json!({"code":code}))["result"].take()
+    }
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn limits() {
+    property(r#gen::u64_range(0..=u32::MAX as u64 + 1), |_, n| {
+        let empty = json!({});
+        prop_assert_eq!(script::max_heap_mb(&empty), 4096);
+        prop_assert_eq!(script::max_objects(&empty), 20_000_000);
+        prop_assert_eq!(script::max_array_length(&empty), 67_108_864);
+        let custom = json!({"max_heap_mb":n,"max_objects":n,"max_array_length":n});
+        prop_assert_eq!(script::max_heap_mb(&custom), n.max(1));
+        for cap in [
+            script::max_objects(&custom),
+            script::max_array_length(&custom),
+        ] {
+            prop_assert_eq!(cap, n.clamp(1, u32::MAX as u64));
+        }
+    })
+    .example(0)
+    .example(u32::MAX as u64 + 1)
+    .property_id("P-SCR-5")
+    .seed(0x0510_0235)
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn binary_rollback() {
+    property(r#gen::tuple((r#gen::vec(r#gen::u8_range(0..=255), 1..=64), r#gen::u8_range(0..=1))), |_, (bytes, slot)| {
+        shared_engine(move |eng| {
+            let mut s = Scene::new(eng);
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("output");
+            fs::create_dir(&root).unwrap();
+            let entry = dir.path().join("solver.js");
+            let original = [0, 255, 128, 10];
+            fs::write(root.join("old"), original).unwrap();
+            fs::write(
+                &entry,
+                r#"
+                const data=new Uint8Array(params.bytes);
+                fs.write_bytes('old',new Uint8Array([0]));
+                fs.write_bytes('old',data);
+                fs.write_bytes('new',fs.read_bytes('old'));
+                D.images.new("Audit",4,4);
+                await ba.image.save({image:"Audit",path:params.image});
+                if (!fs.exists("audit.png")) throw new Error("missing saved image");
+                const ob=D.objects.new("Quad",D.meshes.new("Quad"));
+                C.scene.collection.objects.link(ob);
+                ob.data.materials.append(D.materials.new("A"));
+                ob.data.materials.append(D.materials.new("B"));
+                const u=params.bytes[0]/256;
+                bulk.mesh_upload({object:"Quad",positions:new Float32Array([0,0,0,1,0,0,1,1,0,0,1,0]),
+                    face_vertices:new Int32Array([0,1,2,3]),face_sizes:new Int32Array([4]),
+                    material_indices:new Int32Array([params.slot]),uvs:new Float32Array([u,0,1,0,1,1,0,1]),
+                    colors:new Float32Array(params.invalid?15:16).fill(u)});
+                ob.modifiers.new("smooth","SUBSURF").levels=1;
+                const raw=bulk.mesh_read({object:"Quad",evaluated:false});
+                const m=bulk.mesh_read({object:"Quad",evaluated:true});
+                return [[...fs.read_bytes('new')],raw.uvs[0]===u,Math.abs(raw.colors[0]-u)<1e-6,
+                    raw.positions.length,m.positions.length,m.uvs.length,m.colors.length,[...m.material_indices]];
+            "#,
+            )
+            .unwrap();
+            let probe = "return [D.objects.length,D.meshes.length,D.materials.length,C.scene.frame_current]";
+            let before = s.js(probe);
+            let dirty = s.state.dirty;
+            for invalid in [false, true] {
+                let result = s.call(
+                    "script.run",
+                    json!({"path":entry,"root":root,"rollback":!invalid,"atomic":true,
+                    "params":{"image":root.join("audit.png"),"bytes":bytes,"slot":slot,"invalid":invalid}}),
+                );
+                if invalid {
+                    let err = result.unwrap_err();
+                    assert!(err.message.contains("colors"), "{err:?}");
+                } else {
+                    assert_eq!(result.unwrap()["result"], json!([bytes, true, true, 12, 27, 32, 64, [slot, slot, slot, slot]]));
+                }
+                assert_eq!(s.state.dirty, dirty);
+                assert_eq!(s.js(probe), before);
+                assert_eq!(fs::read(root.join("old")).unwrap(), original);
+                assert!(!root.join("new").exists());
+                assert!(!root.join("audit.png").exists());
+                assert!(s.state.snapshots.is_empty());
+            }
+            let fail = dir.path().join("outside.js");
+            fs::write(&fail, "fs.write_bytes('../solver.js',new Uint8Array([1]));").unwrap();
+            let saved = fs::read(&entry).unwrap();
+            assert_eq!(s.js("return D.images.get('Audit')===null;"),true);
+            assert!(s.call("script.run", json!({"path":fail,"root":root})).is_err());
+            assert_eq!(fs::read(entry).unwrap(), saved);
+        });
+    })
+    .example((vec![0, 255, 128], 1))
+    .runs(4)
+    .property_id("P-SCR-6")
+    .seed(0x0510_0226)
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn post_reload() {
+    property(
+        r#gen::tuple((r#gen::u8_range(2..=25), r#gen::constant_from(vec!["wm.context_toggle", "node.add_node", "script.execute_preset"]))),
+        |_, (frame, op)| {
+            shared_engine(move |engine| {
+                let mut s = Scene::new(engine);
+                let missing = s.call("script.run", json!({"code":format!("await bpy.ops.{op}();")})).unwrap_err();
+                assert!(missing.message.contains("Operator not found"), "{missing:?}");
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().canonicalize().unwrap().join(format!("take {frame}.blend"));
+                let reply = s.ok(
+                    "script.run",
+                    json!({"root":dir.path(),"params":{"frame":frame},"code":r#"
+                const t=D.node_groups.new('Review','CompositorNodeTree');
+                t.interface.new_socket('Image',{in_out:'OUTPUT',socket_type:'NodeSocketColor'});
+                const src=t.nodes.new('CompositorNodeRLayers'),out=t.nodes.new('NodeGroupOutput');
+                t.links.new(src.outputs.get('Image'),out.inputs.get('Image'));
+                C.scene.compositing_node_group=t;
+                C.scene.frame_current=params.frame;
+            "#,"post":{"save":path}}),
+                );
+                let display = reply["post"]["save"]["path"].as_str().unwrap_or_else(|| panic!("{reply}"));
+                assert!(!display.starts_with(r"\\?\"));
+                assert_eq!(fs::canonicalize(display).unwrap(), path);
+                let probe = "const t=C.scene.compositing_node_group; return [t.name,t.links.length,t.interface.items_tree[0].name,C.scene.frame_current]";
+                let before = s.js(probe);
+                assert_eq!(before, json!(["Review", 1, "Image", frame]));
+                let digest = s.ok("session.info", json!({"digest":true}))["digest"].clone();
+                assert!(digest["scene"].is_string());
+                for _ in 0..2 {
+                    s.ok("session.open", json!({"path":display}));
+                    assert_eq!(s.ok("session.info", json!({"digest":true}))["digest"], digest);
+                    assert_eq!(s.js(probe), before);
+                }
+            });
+        },
+    )
+    .runs(3)
+    .property_id("P-SCR-7")
+    .seed(0x0510_0241)
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn inspection_views() {
+    property(r#gen::i32_range(4..=12), |_, z| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            s.js(r#"
+                const sc=C.scene;
+                sc.render.engine='CYCLES'; sc.cycles.samples=1; sc.cycles.use_denoising=false;
+                const cam=D.objects.new('Camera',D.cameras.new('Camera'));
+                sc.collection.objects.link(cam); cam.location=[0,0,8]; sc.camera=cam;
+                bpy.ops.mesh.primitive_cube_add();
+            "#);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("view.png");
+            let pose = json!({"location":[0,0,z],"target":[0,0,0]});
+            let probe = "return [D.objects.length,D.cameras.length,C.scene.camera.name,C.scene.frame_current,C.scene.render.engine,D.is_dirty]";
+            let before = s.js(probe);
+            let revision = (s.state.mirror.revision(), s.state.dirty);
+            for (cmd, params) in [
+                ("render.frame", json!({"path":path,"view":pose})),
+                (
+                    "render.contact_sheet",
+                    json!({"path":path,"views":[pose,{"location":[z,0,0],"target":[0,0,0],"frame":3}],"cols":2,"tile_width":64,"tile_height":64}),
+                ),
+            ] {
+                let reply = s.ok(cmd, params.clone());
+                if cmd == "render.frame" {
+                    assert_eq!(reply["camera_source"], "view");
+                } else {
+                    assert_eq!(reply["frames"], json!([1, 3]));
+                }
+                assert!(image::open(&path).is_ok());
+                assert_eq!((s.state.mirror.revision(), s.state.dirty), revision);
+                assert_eq!(s.js(probe), before);
+                for preset in ["workbench", "wireframe"] {
+                    let mut denied = params.clone();
+                    denied["preset"] = json!(preset);
+                    assert!(s.call(cmd, denied).is_err());
+                    assert_eq!((s.state.mirror.revision(), s.state.dirty), revision);
+                    assert_eq!(s.js(probe), before);
+                }
+            }
+        });
+    })
+    .runs(2)
+    .property_id("P-VIEW-1")
+    .seed(0x0510_0228)
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn support_and_budget() {
+    property(r#gen::i32_range(1..=20), |_, gap| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("box.glb");
+            s.js("bpy.ops.mesh.primitive_plane_add({size:10}); C.active_object.name='Floor'; bpy.ops.mesh.primitive_cube_add({size:1}); C.active_object.name='Box';");
+            s.js(r#"
+                const mat=D.materials.new('Paint');
+                mat.use_nodes=true;
+                const tree=mat.node_tree, tex=tree.nodes.new('ShaderNodeTexImage');
+                tex.image=D.images.new('Albedo',64,32);
+                tex.image.pixels.foreach_set(new Float32Array(64*32*4).fill(0.5));
+                tree.links.new(tex.outputs['Color'],tree.nodes.get('Principled BSDF').inputs['Base Color']);
+                D.objects.get('Box').data.materials.append(mat);
+            "#);
+            s.js("const key=D.objects.new('Key',D.lights.new('Key','SPOT')); C.scene.collection.objects.link(key); key.location=[0,0,5];");
+            for (angle, expected) in [(0., 1.), (std::f64::consts::PI, 0.)] {
+                s.js(&format!("D.objects.get('Key').rotation_euler.x={angle};"));
+                let report = s.ok("scene.validate", json!({"targets":[{"subject":"Box","light":"Key"}]}));
+                assert_eq!(report["targets"][0]["in_cone_ratio"].as_f64(), Some(expected));
+            }
+            for (sign, state) in [(1, "floating"), (0, "resting"), (-1, "penetrating")] {
+                let z = f64::from(sign * gap) / 100.;
+                s.js(&format!("D.objects.get('Box').location.z={};", 0.5 + z));
+                let report = s.ok("scene.validate", json!({"targets":[{"subject":"Box","support":"Floor"}]}));
+                let target = &report["targets"][0];
+                assert_eq!(target["state"], state, "{target}");
+                assert!((target["clearance"].as_f64().unwrap() - z).abs() < 1e-5);
+            }
+            assert!(s.call("asset.export", json!({"path":path,"budget":{"triangles":13}})).is_err());
+            assert!(!path.exists());
+            let ok = s.ok("asset.export", json!({"path":path,"budget":{"triangles":14},"max_texture_edge":16}));
+            assert_eq!(ok["gltf"]["triangles"], 14);
+            assert_eq!(ok["gltf"]["max_texture_edge"],16);
+            let compressed = s.ok("asset.export",json!({"path":dir.path().join("packed.glb"),"gltf_compression":"meshopt"}));
+            assert_eq!(compressed["gltf"]["triangles"],ok["gltf"]["triangles"]);
+            assert_eq!(s.js("return Array.from(D.images.get('Albedo').size);"),json!([64,32]));
+            let bytes = fs::read(&path).unwrap();
+            assert!(s.call("asset.export", json!({"path":path,"format":"FBX"})).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        });
+    })
+    .runs(3)
+    .property_id("P-VIEW-2")
+    .seed(0x0510_0191)
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn sequence_inputs() {
+    property(r#gen::u8_range(2..=7), |_, n| {
+        shared_engine(move |engine| {
+            ba_commands::render_executor::install(Some(Box::new(InputLane)));
+            let _reset = ResetLane;
+            let mut s = Scene::new(engine);
+            let dir = tempfile::tempdir().unwrap();
+            let png = |i| dir.path().join(format!("plate_{i:04}.png"));
+            for i in 1..=n {
+                image::RgbImage::from_pixel(8, 8, image::Rgb([i, 20, 60]))
+                    .save(png(i))
+                    .unwrap();
+            }
+            s.ok(
+                "script.run",
+                json!({"code":"D.images.load(params.path);","params":{"path":png(1)}}),
+            );
+            image::RgbImage::new(16, 8).save(png(n)).unwrap();
+            s.state.inputs.verify().expect("still reads no siblings");
+            s.js("D.images.get('plate_0001.png').source='SEQUENCE';");
+            let err = s.state.inputs.verify().unwrap_err();
+            assert!(
+                err.message.contains(&format!("plate_{n:04}.png")),
+                "{err:?}"
+            );
+            s.js("D.images.get('plate_0001.png').reload();");
+            s.state.inputs.verify().unwrap();
+            fs::remove_file(png(n)).unwrap();
+            assert!(s.state.inputs.verify().is_err());
+        });
+    })
+    .runs(3)
+    .property_id("P-VIEW-3")
+    .seed(0x0510_0229)
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn cycles_policy() {
+    property(r#gen::i32_range(1..=5), |_, frame| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("frame.png");
+            s.js(r#"
+                const sc=C.scene;
+                sc.render.engine='CYCLES'; sc.cycles.device='GPU'; sc.cycles.samples=1;
+                sc.cycles.use_denoising=true; sc.cycles.denoiser='OPTIX';
+                const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+                sc.collection.objects.link(cam); sc.camera=cam;
+            "#);
+            for device in ["AUTO", "CPU"] {
+                let r = s.ok(
+                    "render.frame",
+                    json!({"frame":frame,"device":device,"path":path,"strict_warnings":true}),
+                );
+                assert_eq!(r["device"], "CPU");
+                if device == "AUTO" {
+                    assert!(
+                        r["device_fallback_reason"]
+                            .as_str()
+                            .is_some_and(|v| v.contains("disabled")),
+                        "{r}"
+                    );
+                } else {
+                    assert!(r.get("device_fallback_reason").is_none());
+                }
+                assert!(
+                    r["warnings"].to_string().contains("OPENIMAGEDENOISE"),
+                    "{r}"
+                );
+                assert_eq!(
+                    s.js("return [C.scene.cycles.device,C.scene.cycles.denoiser]"),
+                    json!(["GPU", "OPTIX"])
+                );
+            }
+        });
+    })
+    .runs(2)
+    .property_id("P-VIEW-4")
+    .seed(0x0510_0235)
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn keyed_order() {
+    property(r#gen::i32_range(2..=20), |_, frame| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            for trap in [true, false] {
+                let reply = s.ok(
+                    "script.run",
+                    json!({"params":{"trap":trap,"frame":frame},"code":r#"
+                    const ob=D.objects.new('Jump',null);
+                    C.scene.collection.objects.link(ob);
+                    C.scene.frame_set(1);
+                    ob.location.z=1;
+                    ob.keyframe_insert("location",2);
+                    if (params.trap) ob.location.z=2;
+                    C.scene.frame_set(params.frame);
+                    if (!params.trap) ob.location.z=2;
+                    ob.keyframe_insert("location",2);
+                    return ob.location.z;
+                "#}),
+                );
+                assert_eq!(reply["result"].as_f64(), Some(if trap { 1. } else { 2. }));
+                assert_eq!(
+                    reply["warnings"]
+                        .to_string()
+                        .contains("F-curve's old value"),
+                    trap,
+                    "{reply}"
+                );
+            }
+        });
+    })
+    .runs(3)
+    .property_id("P-SCR-8")
+    .seed(0x0510_0155)
+    .check();
+}
+
+// Input verification is enabled only for sessions with a render lane.
+struct InputLane;
+impl ba_commands::render_executor::RenderExecutor for InputLane {
+    fn reserve(&mut self, _: &BaConfig) -> Result<bool, CommandError> {
+        Ok(true)
+    }
+    fn configure(&mut self, _: &str) -> Result<(), CommandError> {
+        Ok(())
+    }
+    fn execute(
+        &mut self,
+        task: ba_commands::render_executor::Task,
+    ) -> Result<ba_commands::render_executor::Outcome, CommandError> {
+        use ba_commands::render_executor::{Outcome, Scene};
+        let kind = match task.scene {
+            Scene::Exact { .. } => "exact",
+            Scene::Patch(_) => "patch",
+        };
+        Ok(Outcome::Rendered(json!({"sync":kind})))
+    }
+    fn tick(&mut self) {}
+    fn identity(&self) -> Option<Value> {
+        None
+    }
+}
+struct ResetLane;
+impl Drop for ResetLane {
+    fn drop(&mut self) {
+        ba_commands::render_executor::install(None);
+    }
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn edit_mesh() {
+    property(r#gen::u8_range(1..=4), |_, cuts| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            s.ok(
+                "script.run",
+                json!({"params":{"cuts":cuts},"code":r#"
+                C.scene.tool_settings.snap_elements=['VERTEX','EDGE'];
+                bpy.ops.mesh.primitive_cube_add();
+                bpy.ops.object.mode_set({mode:'EDIT'});
+                bpy.ops.mesh.select_all({action:'SELECT'});
+                bpy.ops.mesh.subdivide({number_cuts:params.cuts});
+            "#}),
+            );
+            let err = s
+                .call(
+                    "script.run",
+                    json!({"atomic":true,"code":r#"
+                bpy.ops.mesh.delete({type:'VERT'});
+                C.scene.tool_settings.snap_elements='VERTEX';
+            "#}),
+                )
+                .unwrap_err();
+            assert!(err.message.contains("snap_elements"), "{err:?}");
+            let restored = s.js(r#"
+                const mode=C.active_object.mode;
+                bpy.ops.object.mode_set({mode:'OBJECT'});
+                return [mode,C.active_object.data.vertices.length,Array.from(C.scene.tool_settings.snap_elements).sort()];
+            "#);
+            // Six n×n grids share the original cube's edges and corners.
+            let n = u32::from(cuts) + 1;
+            assert_eq!(restored, json!(["EDIT", 6 * n * n + 2, ["EDGE", "VERTEX"]]));
+        });
+    })
+    .runs(3)
+    .property_id("P-SCR-9")
+    .seed(0x0510_0166)
+    .check();
+}
+
+/// The farm gets only the numbered volume samples touched by the shot,
+/// including repeated frames. Compare the actual bytes past the blend.
+#[tear_pbt::test(profile = "pr")]
+fn vdb_transfer() {
+    use ba_commands::render_export::fluids::Bundle;
+    use ba_fluid_gpu::{
+        gas_solver::{GasBrickData, GasVolumeFrame},
+        vdb_writer::write_vdb_bytes,
+    };
+    property(r#gen::i32_range(0..=6), |_, offset| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let file = |n| base.join(format!("mist_{n:04}.vdb"));
+            let mut expected = vec![];
+            for i in [1, 3] {
+                let mut brick = GasBrickData::new([0; 3], 300.);
+                brick.density[0] = i as f32;
+                let data = write_vdb_bytes(
+                    &GasVolumeFrame {
+                        frame: i as u32,
+                        resolution: [16; 3],
+                        domain_min: [0.; 3],
+                        voxel_size: 1.,
+                        active_bricks: vec![brick],
+                        total_density: i as f64,
+                        max_temp_k: 300.,
+                        step_ms: 0.25,
+                    },
+                    false,
+                )
+                .unwrap();
+                fs::write(file(offset + i), &data).unwrap();
+                expected.extend(data);
+            }
+            s.ok(
+                "script.run",
+                json!({"params":{"offset":offset},"code":r#"
+                C.scene.render.engine='CYCLES';
+                const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+                C.scene.collection.objects.link(cam); C.scene.camera=cam;
+                const v=D.volumes.new('Cloud');
+                C.scene.collection.objects.link(D.objects.new('Cloud',v));
+                v.filepath='//mist_0001.vdb'; v.is_sequence=true;
+                v.frame_start=1; v.frame_duration=3; v.frame_offset=params.offset; v.sequence_mode='REPEAT';
+            "#}),
+            );
+            s.ok("session.save", json!({"path":base.join("mist.blend")}));
+            let frames = [1, 3, 4, 6];
+            let bundle = Bundle::capture(engine, &base, &frames, true).unwrap().unwrap();
+            let data = &bundle.bytes[bundle.blend().len()..];
+            assert!(data.starts_with(&expected));
+            assert!(data.len() < 2 * expected.len());
+            fs::remove_file(file(offset + 3)).unwrap();
+            assert!(Bundle::capture(engine, &base, &frames, true).is_err());
+        });
+    })
+    .runs(3)
+    .property_id("P-FARM-11")
+    .seed(0x0510_0243)
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn vertex_masks() {
+    property(r#gen::usize_range(0..=7), |_, index| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            s.js("bpy.ops.mesh.primitive_cube_add(); C.active_object.name='B';");
+            let read = "return Array.from(D.objects.get('B').data.vertices).map(v=>v.co.toArray())";
+            for mut op in [
+                json!({"op":"smooth","iterations":2,"factor":0.5}),
+                json!({"op":"gaussian_deform","radius":4.0,"delta":0.1}),
+                json!({"op":"transform","translate":[0,0,1]}),
+            ] {
+                op["selection"] = json!({"verts":[index]});
+                let before = s.js(read);
+                s.ok("mesh.bmesh_ops", json!({"object":"B","ops":[op]}));
+                let after = s.js(read);
+                for i in 0..8 {
+                    assert_eq!(before[i] != after[i], i == index, "{op}");
+                }
+            }
+            let saved = s.js(read);
+            assert!(
+                s.call(
+                    "mesh.bmesh_ops",
+                    json!({"object":"B","ops":[
+                        {"op":"smooth","selection":{"verts":[8]}}
+                    ]})
+                )
+                .is_err()
+            );
+            assert_eq!(s.js(read), saved);
+        });
+    })
+    .runs(4)
+    .property_id("P-SCR-10")
+    .seed(0x0510_0164)
+    .check();
+}
+
+/// A repeated render to one output must not alias a stale preview. Refusal
+/// to publish into a file-as-directory must leave its bytes intact.
+#[tear_pbt::test(profile = "pr")]
+fn preview_identity() {
+    property(r#gen::u8_range(1..=5), |_, power| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("frame.png");
+            s.js(r#"
+                const sc = C.scene;
+                sc.render.engine='CYCLES'; sc.cycles.samples=1; sc.cycles.use_denoising=false;
+                const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+                sc.collection.objects.link(cam); sc.camera=cam;
+                sc.world=D.worlds.new('Sky'); sc.world.use_nodes=true;
+                sc.render.film_transparent=false;
+            "#);
+            let mut previews = Vec::new();
+            for colour in [[power,0,0,1], [0,power,0,1]] {
+                s.ok("script.run", json!({"params":{"colour":colour},"code":
+                    "C.scene.world.node_tree.nodes['Background'].inputs['Color'].default_value=params.colour;"}));
+                let r=s.ok("render.frame",json!({"path":out}));
+                let preview=r["preview"]["path"].as_str().unwrap().to_owned();
+                assert_eq!(fs::read(&preview).unwrap(),fs::read(&out).unwrap());
+                previews.push(preview);
+            }
+            assert_ne!(previews[0],previews[1]);
+            let saved=fs::read(&out).unwrap();
+            assert!(s.call("render.frame",json!({"path":out.join("bad.png")})).is_err());
+            assert_eq!(fs::read(out).unwrap(),saved);
+        });
+    }).runs(2).property_id("P-VIEW-6").seed(0x0510_0130).check();
+}
+
+/// Observe the actual actor dispatch while substituting only the renderer.
+#[tear_pbt::test(profile = "pr")]
+fn warm_save() {
+    property(r#gen::u16_range(101..=500), |_, power| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            let dir = tempfile::tempdir().unwrap();
+            s.js("const o=D.objects.new('Lamp',D.lights.new('Lamp','AREA')); C.scene.collection.objects.link(o); o.data.energy=100;");
+            ba_commands::render_executor::install(Some(Box::new(InputLane)));
+            let _reset = ResetLane;
+            let render = |s: &mut Scene<'_>| s.ok("render.frame",json!({"engine":"BLENDER_EEVEE","device":"GPU"}));
+            assert_eq!(render(&mut s)["sync"], "exact");
+            s.js(&format!("D.lights.get('Lamp').energy={power};"));
+            s.ok("session.save",json!({"copy":true,"path":dir.path().join("copy.blend")}));
+            assert!(s.state.mirror.active());
+            assert_eq!(render(&mut s)["sync"], "patch");
+            s.ok("session.reset", json!({}));
+            assert_eq!(render(&mut s)["sync"], "exact");
+        });
+    }).runs(3).property_id("P-VIEW-7").seed(0x0510_0175).check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn snapshot_bytes() {
+    property(r#gen::vec(r#gen::u8_range(0..=255), 1..=48), |_, bytes| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let file = root.join("capture");
+            let original = vec![0xff; bytes.len() + 1];
+            fs::write(&file, &original).unwrap();
+            s.ok("snapshot.save", json!({"name":"before"}));
+            for external in [false, true] {
+                let reply = s.ok(
+                    "script.run",
+                    json!({"root":root,"params":{"data":bytes},"code":r#"
+                    const padded = new Uint8Array([99,...params.data,88]);
+                    fs.write_bytes('capture',padded.subarray(1,padded.length-1));
+                    return [[...fs.read_bytes('capture',{offset:1})],
+                            fs.read_bytes('capture',{offset:params.data.length}).length];
+                "#}),
+                );
+                assert_eq!(reply["result"], json!([&bytes[1..], 0]));
+                assert_eq!(fs::read(&file).unwrap(), bytes);
+                if external {
+                    fs::write(&file, b"outside").unwrap();
+                }
+                let restored = s.ok("snapshot.restore", json!({"name":"before"}));
+                let key = if external {
+                    "changed_outside"
+                } else {
+                    "restored"
+                };
+                assert_eq!(restored["files"][key].as_array().unwrap().len(), 1);
+                let expected = if external {
+                    b"outside".as_slice()
+                } else {
+                    &original
+                };
+                assert_eq!(fs::read(&file).unwrap(), expected);
+            }
+        });
+    })
+    .example(vec![0])
+    .runs(3)
+    .property_id("P-SCR-11")
+    .seed(0x0510_0182)
+    .check();
+}
