@@ -1,4 +1,4 @@
-//! Sample-exact stereo 48 kHz block mixer: gain/automation -> fades -> voice-keyed duck ->
+//! Sample-exact stereo 48 kHz block mixer: inserts -> gain/automation -> fades -> voice-keyed duck ->
 //! constant-power pan -> sum. Carrying [`MixState`] makes block splits bit-identical; inactive
 //! stems drop their state, so block keys need only [`active`] stems. No limiter or IO.
 use anyhow::{Result, anyhow, ensure};
@@ -39,6 +39,8 @@ pub struct Stem {
     pub silence: Vec<[u64; 2]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub duck_ranges: Vec<DuckRange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fx: Vec<crate::dsp::Fx>,
     pub gain_ratio: [u32; 2],
     pub fade_in: u32,
     pub fade_out: u32,
@@ -94,6 +96,7 @@ impl Default for Stem {
             fade_curve: Fade::Linear,
             silence: vec![],
             duck_ranges: vec![],
+            fx: vec![],
             gain_ratio: [1, 1],
             fade_in: 0,
             fade_out: 0,
@@ -174,6 +177,8 @@ pub struct Knot {
 pub struct MixState {
     pub duck: BTreeMap<String, f64>,
     pub detectors: BTreeMap<String, Detector>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) fx: BTreeMap<String, crate::dsp::Chain>,
 }
 
 // Store floating point checkpoints as bits: JSON decimal round trips must
@@ -245,6 +250,7 @@ pub fn validate(stems: &[Stem]) -> Result<()> {
             "stem {:?}: expected negative duck_db",
             s.id
         );
+        crate::dsp::validate(&s.fx)?;
         for (ks, lo, hi) in [
             (&s.automation.gain, 0.0, 64.0),
             (&s.automation.pan, -1.0, 1.0),
@@ -448,6 +454,24 @@ pub(crate) fn mix_tapped<'a>(
         } else {
             (lo as u64, hi as u64)
         };
+        // Read ahead only within this cue: the content pin and all mapping
+        // parameters are already part of the active block's recipe.
+        let processed = if s.fx.is_empty() {
+            None
+        } else {
+            Some(state.fx.entry(s.id.clone()).or_default().render(
+                &s.fx,
+                (to - from) as usize,
+                |i| {
+                    let t = from.checked_add(i as u64)?;
+                    if t as i128 >= s.at as i128 + s.samples as i128 {
+                        return None;
+                    }
+                    let (l, r) = source_sample(buf, s, t);
+                    Some([l, r])
+                },
+            )?)
+        };
         let base = s.trim();
         let (pl, pr) = pan_gains(s.pan as f64);
         let mut duck = None;
@@ -494,7 +518,10 @@ pub(crate) fn mix_tapped<'a>(
         let mut explicit = 1.;
         for t in from..to {
             let local = (t as i128 - s.at as i128) as u64;
-            let (l, r) = source_sample(buf, s, t);
+            let (l, r) = match &processed {
+                Some(pcm) => pcm[(t - from) as usize].into(),
+                None => source_sample(buf, s, t),
+            };
             let gain =
                 base * if auto_gain {
                     curve(&s.automation.gain, local as f64, 1.0)
@@ -544,6 +571,9 @@ pub(crate) fn mix_tapped<'a>(
         .duck
         .retain(|id, _| order.iter().any(|s| s.duck.is_some() && &s.id == id));
     state.detectors.retain(|id, _| state.duck.contains_key(id));
+    state
+        .fx
+        .retain(|id, _| order.iter().any(|s| !s.fx.is_empty() && &s.id == id));
     Ok(MixBlock {
         duck_events,
         pcm: acc.into_iter().map(|x| x as f32).collect(),

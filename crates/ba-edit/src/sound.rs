@@ -57,6 +57,8 @@ fn checkpoint(state: &MixState) -> Checkpoint {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Envelope {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fx: BTreeMap<String, crate::dsp::Chain>,
     detectors: BTreeMap<String, mix::Detector>,
     events: u64,
 }
@@ -146,6 +148,10 @@ pub(crate) fn wave(project: &Project, s: &Stem) -> Result<Vec<f32>> {
 }
 
 pub(crate) fn decode_wave(bytes: &[u8]) -> Result<Vec<f32>> {
+    Ok(decode_with_channels(bytes)?.0)
+}
+
+pub(crate) fn decode_with_channels(bytes: &[u8]) -> Result<(Vec<f32>, usize)> {
     let mut wav = WavReader::new(Cursor::new(bytes)).context("expected 48 kHz WAV")?;
     let spec = wav.spec();
     ensure!(
@@ -166,11 +172,12 @@ pub(crate) fn decode_wave(bytes: &[u8]) -> Result<Vec<f32>> {
         !pcm.is_empty() && pcm.iter().all(|v| v.is_finite()),
         "invalid PCM"
     );
-    Ok(if spec.channels == 1 {
+    let stereo = if spec.channels == 1 {
         pcm.into_iter().flat_map(|x| [x, x]).collect()
     } else {
         pcm
-    })
+    };
+    Ok((stereo, usize::from(spec.channels)))
 }
 
 pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) -> Result<Sound> {
@@ -207,7 +214,22 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
             .duck
             .retain(|id, _| active.iter().any(|s| s.duck.is_some() && &s.id == id));
         state.detectors.retain(|id, _| state.duck.contains_key(id));
-        let id = if active.iter().any(|s| s.duck.is_some()) {
+        state
+            .fx
+            .retain(|id, _| active.iter().any(|s| !s.fx.is_empty() && &s.id == id));
+        let id = if active.iter().any(|s| !s.fx.is_empty()) {
+            key(
+                "pcm48.stereo:fx1",
+                &(
+                    start,
+                    len,
+                    &active,
+                    checkpoint(&state),
+                    &state.detectors,
+                    &state.fx,
+                ),
+            )?
+        } else if active.iter().any(|s| s.duck.is_some()) {
             key(
                 "pcm48.stereo:v3",
                 &(start, len, &active, checkpoint(&state), &state.detectors),
@@ -240,10 +262,14 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
             Ok(Block {
                 samples: b.pcm,
                 duck: b.max_duck_db,
-                envelope: (!state.detectors.is_empty() || b.duck_events > 0).then(|| Envelope {
-                    events: b.duck_events,
-                    detectors: std::mem::take(&mut state.detectors),
-                }),
+                envelope: (!state.fx.is_empty()
+                    || !state.detectors.is_empty()
+                    || b.duck_events > 0)
+                    .then(|| Envelope {
+                        fx: std::mem::take(&mut state.fx),
+                        events: b.duck_events,
+                        detectors: std::mem::take(&mut state.detectors),
+                    }),
                 state: checkpoint(&state),
             })
         })?;
@@ -257,6 +283,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
         blocks.push(block.value.print_digest(block.digest)?);
         let envelope = block.value.envelope.unwrap_or_default();
         state.detectors = envelope.detectors;
+        state.fx = envelope.fx;
         duck_events += envelope.events;
         depth = depth.max(block.value.duck);
         pcm.extend(block.value.samples);
@@ -268,11 +295,11 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
             .map(|(k, x)| (k, f64::from_bits(x)))
             .collect();
     }
-    let print = master::process(&mut pcm, t.mastering, calibration)?;
+    let print = master::process(&mut pcm, &t.mastering, calibration)?;
     // A time-varying gain cannot be reconstructed by multiplying a seek
     // range by a scalar. Pin the actual mastered blocks for random reads.
-    if t.mastering.limiter() {
-        let recipe = key("master48:v1", &(&blocks, t.mastering, calibration))?;
+    if t.mastering.limiter() || !t.mastering.fx.is_empty() {
+        let recipe = key("master48:v1", &(&blocks, &t.mastering, calibration))?;
         for (i, samples) in pcm.chunks(2 * BLOCK).enumerate() {
             let id = key("master-block:v1", &(&recipe, i))?;
             let block = cache::cached(&project.state, &id, || {
@@ -300,7 +327,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
     )?;
     let aac = cache::cached(&project.state, &id, || codec::audio(&pcm))?;
     let proof = SoundProof {
-        mastering: t.mastering,
+        mastering: t.mastering.clone(),
         samples: n as u64,
         meter: print.meter,
         master_gain_db: print.gain_db,
@@ -359,7 +386,7 @@ impl AudioSource {
                 .samples
                 .get(from * 2..(from + count) * 2)
                 .context("short PCM block")?;
-            if self.proof.mastering.limiter() {
+            if self.proof.mastering.limiter() || !self.proof.mastering.fx.is_empty() {
                 dst.extend_from_slice(data);
             } else {
                 dst.extend(data.iter().map(|s| s * master * gain));

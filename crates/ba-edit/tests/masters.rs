@@ -380,3 +380,59 @@ fn two_sequences_still_and_wav_rebuild_only_the_changed_clip() -> Result<()> {
     assert_eq!(p.undo(1, "restore")?.root, first.root);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the bundled FFmpeg SDK"]
+fn dsp_cache_resume_and_master_seeks_are_sample_exact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let p = Project::open(dir.path())?;
+    let mut wav = hound::WavWriter::create(
+        dir.path().join("voice.wav"),
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for i in 0..144000 {
+        wav.write_sample(
+            ((i as f64 * 0.057).sin() * 3000. + (i as f64 * 0.006).cos() * 1500.) as i16,
+        )?;
+    }
+    wav.finalize()?;
+    p.init(serde_json::from_value(json!({
+        "schema":"baku.edit/1","rate":[24,1],"canvas":[96,64],
+        "shots":{"a":{"pick":"v","takes":{"v":{"available":[0,72],"source":{"kind":"solid","rgb":[80,90,100]}}}}},
+        "clips":[{"id":"a","shot":"a","at":[0,72]}],
+        "stems":[{"id":"vo","source":"voice.wav","fx":[{"kind":"highpass","hz":80},{"kind":"denoise","strength":0.4},{"kind":"compressor","ratio":3,"threshold_db":-30,"attack_ms":5,"release_ms":60}]}]
+    }))?)?;
+    let cold = p.build(None)?;
+    let dry = p.audio_source(None)?.read(0, 144000)?;
+    fs::remove_file(
+        dir.path()
+            .join(".baku-edit/objects")
+            .join(&cold.sound.pcm_keys[3]),
+    )?;
+    let warm = p.build(None)?;
+    assert_eq!(warm.remixed, [[72000, 96000]]);
+    assert_eq!(cold.sound.blocks, warm.sound.blocks);
+    assert_eq!(cold.sound.aac, warm.sound.aac);
+    assert_eq!(p.audio_source(None)?.read(0, 144000)?, dry);
+    p.apply(
+        0,
+        "master",
+        serde_json::from_value(
+            json!([{"op":"mastering.set","mastering":{"fx":[{"kind":"soft_clip","drive_db":6}]}}]),
+        )?,
+    )?;
+    let mastered = p.build(None)?;
+    assert!(mastered.remixed.is_empty());
+    let a = p.audio_source(None)?;
+    let print = a.read(23900, 96001)?;
+    for (&got, &v) in print.iter().zip(&dry[47800..]) {
+        assert_eq!(got, (f64::from(v) * 10f64.powf(0.3)).tanh() as f32);
+    }
+    p.verify(None)?;
+    Ok(())
+}

@@ -15,6 +15,8 @@ mod catalog;
 pub mod codec;
 pub mod color;
 mod conform;
+mod diagnostics;
+pub mod dsp;
 pub mod evidence;
 mod export;
 mod master;

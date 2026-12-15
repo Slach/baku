@@ -209,7 +209,7 @@ impl Project {
             let qa = loop {
                 codec::mux(&path, v, &playlist, &sound.audio, t.samples()?)?;
                 let qa = verify_movie(&t, &path, profile, &segments, &sound.pcm)?;
-                if !calibration.adjust(&qa.decoded_sound, t.mastering)? {
+                if !calibration.adjust(&qa.decoded_sound, &t.mastering)? {
                     break qa;
                 }
                 ensure!(
@@ -326,7 +326,7 @@ impl Project {
             m.qa = verify_movie(&t, &dir.join(&m.file), m.profile, &m.segments, &sound.pcm)?;
             let mut calibration = b.sound.calibration;
             ensure!(
-                !calibration.adjust(&m.qa.decoded_sound, t.mastering)?,
+                !calibration.adjust(&m.qa.decoded_sound, &t.mastering)?,
                 "decoded AAC misses mastering targets"
             );
         }

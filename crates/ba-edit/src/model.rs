@@ -77,9 +77,11 @@ pub struct Grade {
     pub exposure_milli_ev: i32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Mastering {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fx: Vec<crate::dsp::Fx>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loudness_lufs: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,12 +90,12 @@ pub struct Mastering {
     pub ceiling_mdbtp: i32,
 }
 impl Mastering {
-    pub(crate) fn ceiling(self) -> f64 {
+    pub(crate) fn ceiling(&self) -> f64 {
         self.true_peak_dbtp
             .unwrap_or(f64::from(self.ceiling_mdbtp) / 1000.)
     }
 
-    pub(crate) fn limiter(self) -> bool {
+    pub(crate) fn limiter(&self) -> bool {
         self.loudness_lufs.is_some() || self.true_peak_dbtp.is_some()
     }
 }
@@ -102,6 +104,7 @@ impl Default for Mastering {
     fn default() -> Self {
         Self {
             gain_ratio: [1, 1],
+            fx: vec![],
             ceiling_mdbtp: -1000,
             loudness_lufs: None,
             true_peak_dbtp: None,
@@ -433,6 +436,7 @@ impl Timeline {
             self.schema
         );
         self.rate.validate()?;
+        crate::dsp::validate(&self.mastering.fx)?;
         let [gain, scale] = self.mastering.gain_ratio;
         ensure!(
             scale > 0

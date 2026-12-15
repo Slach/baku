@@ -270,18 +270,32 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
             Ok(to_value(p.init(t)?)?)
         }
         "get" | "edit.get" => {
-            if let Some(path) = args.get("wav") {
-                ensure!(
-                    args.as_object().unwrap().len() == 1 && rev.is_none(),
-                    "WAV inspection takes only a project-relative wav path"
-                );
-                let path = path.as_str().context("expected WAV path")?;
-                let bytes = std::fs::read(p.media(path)?)?;
-                let pcm = crate::sound::decode_wave(&bytes)?;
+            if args.get("wav").is_some() {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Inspection {
+                    wav: String,
+                    #[serde(default = "enabled")]
+                    analyze: bool,
+                }
+                fn enabled() -> bool {
+                    true
+                }
+                ensure!(rev.is_none(), "WAV inspection takes no revision");
+                let Inspection { wav: path, analyze } = from_value(args)?;
+                let bytes = std::fs::read(p.media(&path)?)?;
+                let (pcm, channels) = crate::sound::decode_with_channels(&bytes)?;
                 let meter = crate::meter::measure(&pcm)?;
-                return Ok(
-                    json!({"wav":path,"samples":meter.frames,"seconds":meter.frames as f64 / 48_000.,"meter":meter}),
-                );
+                let mut result = if analyze {
+                    crate::diagnostics::inspect(&pcm, channels)
+                } else {
+                    empty()
+                };
+                result["wav"] = json!(path);
+                result["samples"] = json!(meter.frames);
+                result["seconds"] = json!(meter.frames as f64 / 48_000.);
+                result["meter"] = to_value(meter)?;
+                return Ok(result);
             }
             if args == json!({"mix":true}) {
                 let t = p.snapshot()?;

@@ -307,6 +307,7 @@ impl Machine {
             ensure!(
                 t.stems.len() == 1
                     && t.stems[0].sha256 == asset.blob.sha256
+                    && t.stems[0].fx.len() == usize::from(cut.quarter_gain % 2)
                     && 4 * t.stems[0].gain_ratio[0]
                         == u32::from(cut.quarter_gain) * t.stems[0].gain_ratio[1],
                 "M-EDIT-2: {name} audio binding"
@@ -343,7 +344,11 @@ impl Machine {
         let audio = self.p.audio_source(Some(self.rev))?;
         let n = u64::from(cut.end) * 2000;
         ensure!(audio.samples == n, "M-EDIT-3: sound duration");
-        let value = LEVELS[cut.voice as usize] * f32::from(cut.quarter_gain) / 4.;
+        let mut source = f64::from(LEVELS[cut.voice as usize]);
+        if cut.quarter_gain % 2 == 1 {
+            source = source.tanh();
+        }
+        let value = (source * f64::from(cut.quarter_gain) / 4.) as f32;
         for at in [0, n / 2, n - 1] {
             ensure!(
                 audio.read(at, 1)? == [value, value],
@@ -378,7 +383,8 @@ impl Machine {
             "M-EDIT-5: stem format"
         );
         ensure!(
-            stem.samples::<i32>().next().context("empty stem")?? as f32 / 8388608. == value,
+            (stem.samples::<i32>().next().context("empty stem")?? as f32 / 8388608. - value).abs()
+                <= 1. / 8388608.,
             "M-EDIT-5: stem gain"
         );
         Ok(())
@@ -510,7 +516,7 @@ impl Machine {
                         cut.voice = k;
                         cut.quarter_gain = g;
                         serde_json::from_value(json!([
-                            {"op":"stem.set","stem":{"id":"vox","source":format!("v{k}.wav"),"role":"dialogue"}},
+                            {"op":"stem.set","stem":{"id":"vox","source":format!("v{k}.wav"),"role":"dialogue","fx":if g%2==1 {json!([{"kind":"soft_clip"}])}else{json!([])}}},
                             {"op":"audio.set","stem":"vox","gain_ratio":[g,4]}
                         ]))?
                     }
