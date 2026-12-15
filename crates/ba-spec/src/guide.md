@@ -251,6 +251,8 @@ edit
   For radial camera-move supply {map:cameraMapReceipt} as importCamera's second argument, then
   warp the padded pinhole EXRs with that camera-map. renderPass("normal",{frame:1,path}) encodes
   linear XY about 0.5; "stmap" exports UV+coverage in FLOAT32; "aov.Name" uses an existing AOV.
+  Metal refract: renderNormalLayer({frame:1,path:"n.png"}) for the normal painter layer.
+  Use the FLOAT EXR as refract mode "stmap" src. EXR picture layers need --engine linear.
   OPEN_EXR receipts: inclusive file dataWindow/displayWindow, Blender border [xmin,ymin,xmax,ymax]
   from bottom left and gate render_window [x,y,w,h] from top left. For crops feed ROLE.windows.json
   to motion project warp-exr. Live: prepareLive(["beauty","shadow_mult"]) before session.save

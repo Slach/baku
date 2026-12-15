@@ -158,7 +158,38 @@ export function prepareLive(passes = ["beauty"]) {
   setEXR(render.image_settings,"16");
 }
 
+// Metal refract.Normal samples its painter layer. Unlike refract.StMap's
+// high-depth src slot, #17 forbids EXR as that layer. Encode the same
+// linear normal into sRGB for Metal to decode, without a film look.
+export async function renderNormalLayer(frame) {
+  const scene = C.scene, view = scene.view_settings, display = scene.display_settings;
+  const previous = [display.display_device,view.view_transform,view.look,view.exposure,
+    view.gamma,view.use_curve_mapping,scene.render.dither_intensity];
+  try {
+    display.display_device = "sRGB";
+    view.view_transform = "Standard";
+    view.look = "None";
+    view.exposure = 0;
+    view.gamma = 1;
+    view.use_curve_mapping = false;
+    scene.render.dither_intensity = 0;
+    return await render("normal",frame,"PNG");
+  } finally {
+    display.display_device = previous[0];
+    view.view_transform = previous[1];
+    view.look = previous[2];
+    view.exposure = previous[3];
+    view.gamma = previous[4];
+    view.use_curve_mapping = previous[5];
+    scene.render.dither_intensity = previous[6];
+  }
+}
+
 export async function renderPass(role, frame) {
+  return await render(role,frame,"OPEN_EXR");
+}
+
+async function render(role, frame, file_format) {
   const s = C.scene, r = s.render, settings = r.image_settings;
   const old = s.compositing_node_group, enabled = r.use_compositing;
   const format = settings.file_format, depth = settings.color_depth, mode = settings.color_mode, codec = settings.exr_codec;
@@ -167,8 +198,9 @@ export async function renderPass(role, frame) {
       s.compositing_node_group = passGroup(role);
       r.use_compositing = true;
     }
-    setEXR(settings,role === "stmap" ? "32" : "16");
-    return await ba.render.frame({...frame,file_format:"OPEN_EXR",attach:"none"});
+    if (file_format === "OPEN_EXR") setEXR(settings,role === "stmap" ? "32" : "16");
+    else settings.color_mode = "RGBA";
+    return await ba.render.frame({...frame,file_format,attach:"none"});
   } finally {
     settings.exr_codec = codec;
     settings.file_format = format;

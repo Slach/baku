@@ -124,6 +124,17 @@ const a=C.view_layer.aovs.add(); a.name="Heat"; return a.name;"#,
                 exr::prelude::SampleType::F16
             }));
     }
+    let png = dir.path().join("layer.png");
+    let restored = run(
+        r#"import {renderNormalLayer} from "blood_motion";
+C.scene.view_settings.exposure=1.25;
+await renderNormalLayer({frame:8,path:params.path,samples:1});
+return C.scene.view_settings.exposure;"#,
+        json!({"path":png}),
+    );
+    assert_eq!(restored, 1.25);
+    let [r, g, b] = image::open(png).unwrap().into_rgb8().get_pixel(14, 14).0;
+    assert!(r.abs_diff(188) <= 1 && g.abs_diff(188) <= 1 && b == 255);
     let take = run(
         r#"import {renderTake} from "blood_motion";
 return await renderTake({passes:["plate","normal"],range:[7,9],rate:[30000,1001],render:{samples:1}});"#,
