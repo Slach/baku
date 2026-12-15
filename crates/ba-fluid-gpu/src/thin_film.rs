@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize};
 use crate::error::{FluidError, FluidResult};
 use crate::gpu_context::GpuContext;
 use crate::mesher::FluidMesh;
-use crate::sequence::Surface;
 
 const WORKGROUP_SIZE: u32 = 128;
 
@@ -565,124 +564,6 @@ impl ThinFilmSolver {
     }
 }
 
-impl ThinFilmConfig {
-    /// Tessellation shared by the solver and offline playback. A sample is a pair
-    /// of front/back vertices. Adjacent quads share the pair; diagonal-only
-    /// contact must not share a rim edge (that would make it non-manifold).
-    pub(crate) fn surface(
-        &self,
-        state: &[[f32; 4]],
-        min_thickness_m: f32,
-        visual_thickness_scale: f32,
-    ) -> Surface {
-        let started = Instant::now();
-        let [nu, nv] = self.resolution.map(|n| n as usize);
-        let (du, dv) = self.cell_size();
-        let tu = normalize3(self.tangent_u, [1.0, 0.0, 0.0]);
-        let tv = normalize3(self.tangent_v, [0.0, 0.0, 1.0]);
-        let nw = self.normal();
-        let scale = visual_thickness_scale.max(0.1);
-        let mut active = vec![false; nu * nv];
-        let mut count = 0;
-        for v in 0..nv - 1 {
-            for u in 0..nu - 1 {
-                let i = u + v * nu;
-                if [i, i + 1, i + nu, i + nu + 1]
-                    .iter()
-                    .any(|&j| state[j][0] > min_thickness_m || state[j][3] > 0.02)
-                {
-                    active[i] = true;
-                    count += 1;
-                }
-            }
-        }
-        if count == 0 {
-            return Surface {
-                mesh: FluidMesh::default(),
-                scalars: vec![("thickness", vec![]), ("wet_mask", vec![])],
-            };
-        }
-        // Allow for the outer row and column, so even a solid rectangle
-        // needs no reallocations when its boundary is closed.
-        let capacity = 2 * (count + nu + nv);
-        let mut mesh = FluidMesh {
-            positions: Vec::with_capacity(capacity),
-            normals: Vec::with_capacity(capacity),
-            velocities: Vec::with_capacity(capacity),
-            indices: Vec::with_capacity(6 * capacity),
-            active_cells: count as u32,
-            ..FluidMesh::default()
-        };
-        let mut thickness = Vec::with_capacity(capacity);
-        let mut wet = Vec::with_capacity(capacity);
-        let mut front = vec![u32::MAX; nu * nv];
-        // Keep a micron of relief even on dry rim vertices: coincident pairs
-        // would produce zero-area side faces. The attribute is always physical.
-        // The optical residue persists after the mobile film drains. Keep
-        // thickness and wet_mask as separate physical and shading attributes.
-        let height = |i: usize| {
-            (state[i][0] * scale)
-                .max(state[i][3].clamp(0.0, 1.0) * 0.00042)
-                .max(1e-6)
-        };
-        let mut vertex = |u: usize, v: usize, isolated: bool| {
-            let i = u + v * nu;
-            if !isolated && front[i] != u32::MAX {
-                return front[i];
-            }
-            let id = mesh.positions.len() as u32;
-            front[i] = id;
-            let um = (u as f32 + 0.5) * du;
-            let vm = (v as f32 + 0.5) * dv;
-            let wall: [f32; 3] = std::array::from_fn(|k| self.origin[k] + tu[k] * um + tv[k] * vm);
-            let dh_du =
-                (height(i + usize::from(u + 1 < nu)) - height(i - usize::from(u > 0))) / (2.0 * du);
-            let dh_dv = (height(i + nu * usize::from(v + 1 < nv))
-                - height(i - nu * usize::from(v > 0)))
-                / (2.0 * dv);
-            let normal = std::array::from_fn(|k| nw[k] - dh_du * tu[k] - dh_dv * tv[k]);
-            let [h, qu, qv, mask] = state[i];
-            let velocity = std::array::from_fn(|k| (tu[k] * qu + tv[k] * qv) / h.max(1e-5));
-            mesh.positions
-                .extend([std::array::from_fn(|k| wall[k] + nw[k] * height(i)), wall]);
-            mesh.normals
-                .extend([normalize3(normal, nw), nw.map(|n| -n)]);
-            mesh.velocities.extend([velocity, [0.0; 3]]);
-            thickness.extend([h; 2]);
-            wet.extend([mask; 2]);
-            id
-        };
-        for v in 0..nv - 1 {
-            for u in 0..nu - 1 {
-                let i = u + v * nu;
-                if !active[i] {
-                    continue;
-                }
-                let west = u > 0 && active[i - 1];
-                let south = v > 0 && active[i - nu];
-                let east = active[i + 1];
-                let north = active[i + nu];
-                let a = vertex(u, v, !west && !south);
-                let b = vertex(u + 1, v, !south && !east);
-                let c = vertex(u + 1, v + 1, !east && !north);
-                let d = vertex(u, v + 1, !north && !west);
-                mesh.indices
-                    .extend([a, b, c, a, c, d, a + 1, c + 1, b + 1, a + 1, d + 1, c + 1]);
-                for (p, q, shared) in [(a, b, south), (b, c, east), (c, d, north), (d, a, west)] {
-                    if !shared {
-                        mesh.indices.extend([q, p, p + 1, q, p + 1, q + 1]);
-                    }
-                }
-            }
-        }
-        mesh.extract_ms = started.elapsed().as_secs_f64() * 1000.0;
-        Surface {
-            mesh,
-            scalars: vec![("thickness", thickness), ("wet_mask", wet)],
-        }
-    }
-}
-
 impl ThinFilmSolver {
     fn build_params(&self, dt: f32, particle_count: u32, init_pin: bool) -> GpuThinFilmParams {
         let (du, dv) = self.config.cell_size();
@@ -796,5 +677,66 @@ mod tests {
         assert!(cfg.validate().is_ok());
         let n = cfg.normal();
         assert!((n[0] - 1.0).abs() < 1e-5 || (n[0] + 1.0).abs() < 1e-5);
+    }
+    #[test]
+    fn diagonal_film_has_a_continuous_subcell_rim() {
+        let cfg = ThinFilmConfig {
+            resolution: [64, 64],
+            width_m: 0.384,
+            height_m: 0.384,
+            origin: [0.; 3],
+            tangent_u: [1., 0., 0.],
+            tangent_v: [0., 1., 0.],
+            ..Default::default()
+        };
+        let mut cells = vec![[0.; 4]; 64 * 64];
+        for y in 0..64 {
+            for x in 0..64 {
+                let d = y as f32 - 0.63 * x as f32 - 9.37;
+                if d.abs() < 2.8 {
+                    cells[x + y * 64] = [0.0006, 0.0, 0.0, 1.0];
+                }
+            }
+        }
+        let saved = cells.clone();
+        let s = cfg.surface(&cells, 1e-6, 1.);
+        assert_eq!(cells, saved);
+        assert_eq!(s.mesh.open_boundary_stats(), (0, 0));
+        let masks = &s.scalars[1].1;
+        let mut arc = 0.;
+        let mut axial = 0.;
+        let mut off_grid = 0;
+        let mut edge_count = 0;
+        let (du, dv) = cfg.cell_size();
+        for &[a, b, c] in s.mesh.indices.as_chunks::<3>().0 {
+            // A side wall is the only triangle with two front vertices and a back.
+            let mut front = [a, b, c].into_iter().filter(|v| v % 2 == 0);
+            let (Some(p), Some(q), None) = (front.next(), front.next(), front.next()) else {
+                continue;
+            };
+            let [u, v] = [p, q].map(|i| s.mesh.positions[i as usize]);
+            if !(0.05..0.33).contains(&u[0]) {
+                continue;
+            }
+            assert_eq!((masks[p as usize], masks[q as usize]), (0., 0.));
+            let dx = (u[0] - v[0]).abs() / du;
+            let dy = (u[1] - v[1]).abs() / dv;
+            let len = dx.hypot(dy);
+            arc += len;
+            if dx.min(dy) < 0.005 * len {
+                axial += len;
+            }
+            if ((u[0] / du).fract() - 0.5).abs() > 0.01 && ((u[1] / dv).fract() - 0.5).abs() > 0.01
+            {
+                off_grid += 1;
+            }
+            edge_count += 1;
+        }
+        let fractional = masks.iter().filter(|&&m| m > 0.0 && m < 1.).count();
+        eprintln!(
+            "film diagonal: axis-aligned {axial}/{arc} cells, {off_grid}/{edge_count} subcell points, {fractional} fractional masks"
+        );
+        assert!(arc > 100.0 && arc < 117.0 && axial < 0.02 * arc);
+        assert!(off_grid * 2 > edge_count && fractional > 100);
     }
 }

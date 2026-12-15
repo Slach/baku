@@ -261,10 +261,14 @@ physics
   floor, side returns, lintel, both leaves and a moving cart. Use metres and voxel_mm <= 25:
   tighten domain bounds or increase resolution. meshing:{surface_scale:2} refines the surface.
   Example collider (use the same keys on the visible leaf, matching world-space dimensions):
-    {id:"L",shape:{Box:{center:[-.5,0,1],half_extents:[.5,.08,1]}},
+    {id:"L",sticky:true,shape:{Box:{center:[-.5,0,1],half_extents:[.5,.08,1]}},
      keyframes:[{frame:12,translation:[0,0,0]},{frame:35,translation:[-1.1,0,0]}]}
-  At the top level use receivers:[{collider:"L",face:"+y",resolution:[80,160]}] to retain
-  local wetting and runs after contact. Pose keys use source frames, metres from rest and
+  Set sticky:true on each surface that should catch wet blood or water trails, including
+  the inner shaft walls and the back wall. receivers:"auto" is the liquid default: all six
+  box faces, domain planes, outward mesh triangles and analytic curved surfaces. The
+  wetting layer follows the solid's motion. It needs no thin_film solver. Use receivers:[]
+  to disable it, or an explicit list like [{collider:"L",face:"+y",resolution:[80,160]}]
+  to replace auto selection. Pose keys use source frames, metres from rest and
   optional unit rotation:[x,y,z,w] about pivot; preroll and stride preserve the source clock.
   Set dry_witness:{min:[-2,-3,0],max:[2,0,3],through:12} for a downstream -Y box:
   any primary or droplet substep hit or sampled bulk vertex there fails the bake.

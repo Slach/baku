@@ -687,7 +687,8 @@ impl GpuLiquidSolver {
     /// * [`FluidError::InvalidConfig`] when more analytic primitives are
     ///   supplied than the solver's primitive capacity.
     pub fn upload_colliders(&mut self, colliders: &[Collider]) -> FluidResult<()> {
-        let prims = pack_colliders(colliders)?;
+        let mut prims = pack_colliders(colliders)?;
+        wetting::assign_ranges(&self.charts, &mut prims);
         if prims.is_empty() {
             self.queue().write_buffer(
                 &self.collider_prims,
@@ -1254,6 +1255,7 @@ impl GpuLiquidSolver {
                         .iter()
                         .filter_map(|c| c.primitive_at(end, self.domain.frame_dt())),
                 );
+                wetting::assign_ranges(&self.charts, &mut prims[base as usize..]);
             }
             let params = GpuColliderParams {
                 grid_dims: [
@@ -1272,7 +1274,7 @@ impl GpuLiquidSolver {
                     u32::from(self.cpu_band),
                     base,
                     (sweep / steps as f32).to_bits(),
-                    self.charts.len() as u32,
+                    wetting::split(&self.charts),
                 ],
             };
             self.queue().write_buffer(
@@ -1495,14 +1497,13 @@ impl GpuLiquidSolver {
         }
 
         if !self.charts.is_empty() {
-            let x = self.charts.iter().map(|c| c.resolution[0]).max().unwrap();
-            let y = self.charts.iter().map(|c| c.resolution[1]).max().unwrap();
+            let cells = (self.grid.wet_state.size() / 16) as u32;
             dispatch(
                 &mut pass,
                 "wetting-runoff",
                 &self.pipelines.wetting,
                 &self.binds.wetting,
-                (x.div_ceil(8), y.div_ceil(8), self.charts.len() as u32),
+                (cells.div_ceil(128), 1, 1),
             );
         }
         drop(pass);

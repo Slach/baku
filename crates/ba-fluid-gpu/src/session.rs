@@ -10,8 +10,8 @@
 //!   [`GpuMesher`], and [`crate::vdb_writer::write_vdb_file`] with zero shader shims.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -105,7 +105,10 @@ pub struct FluidSession {
     liquid_emitters: Vec<LiquidEmitter>,
     gas_emitters: Vec<GasEmitter>,
     colliders: Vec<Collider>,
-    pub(crate) charts: Vec<Chart>,
+    // Resolve after the complete obstacle rig has been authored. Sequence
+    // preflight (CPU-only) and GPU initialization share the same allocation.
+    charts: OnceLock<Vec<Chart>>,
+    explicit_receivers: bool,
     colliders_dirty: bool,
     frame: u32,
     time_s: f32,
@@ -135,7 +138,8 @@ impl FluidSession {
             liquid_emitters: Vec::new(),
             gas_emitters: Vec::new(),
             colliders: Vec::new(),
-            charts: Vec::new(),
+            charts: OnceLock::new(),
+            explicit_receivers: false,
             colliders_dirty: true,
             frame: 0,
             time_s: 0.0,
@@ -161,6 +165,9 @@ impl FluidSession {
         self.time_s = 0.0;
         self.cancelled.store(false, Ordering::SeqCst);
         self.liquid = None;
+        if !self.explicit_receivers {
+            self.charts.take();
+        }
         self.gas = None;
         self.mesher = None;
         self.thin_film = None;
@@ -170,20 +177,44 @@ impl FluidSession {
         Ok(())
     }
 
-    /// Bind finite wettable box faces only after adding the collision rig,
-    /// before any GPU resources are allocated. All coordinates follow it.
+    /// Override automatic sticky-face discovery with an explicit box list.
+    /// Passing an empty list disables the optical receiver layer.
+    /// Bind after adding the collision rig, before the first step.
     pub fn set_receivers(&mut self, receivers: &[Receiver]) -> FluidResult<()> {
         if self.liquid.is_some() || self.require_domain()?.mode == SolverMode::Gas {
             return Err(FluidError::InvalidState(
                 "set wetting receivers before the first liquid step".into(),
             ));
         }
-        self.charts = wetting::bind(receivers, &self.colliders)?;
+        self.charts = OnceLock::from(wetting::bind(receivers, &self.colliders)?);
+        self.explicit_receivers = true;
         Ok(())
     }
 
+    /// Restore automatic discovery after a manual list. This is the
+    /// default for every new liquid session.
+    pub fn set_auto_receivers(&mut self) -> FluidResult<()> {
+        if self.liquid.is_some() || self.require_domain()?.mode == SolverMode::Gas {
+            return Err(FluidError::InvalidState(
+                "set automatic receivers before the first liquid step".into(),
+            ));
+        }
+        self.explicit_receivers = false;
+        self.charts.take();
+        Ok(())
+    }
+
+    pub(crate) fn receiver_charts(&self) -> FluidResult<&[Chart]> {
+        if let Some(charts) = self.charts.get() {
+            return Ok(charts);
+        }
+        let charts =
+            wetting::automatic(self.require_domain()?, &self.colliders, self.film_config())?;
+        Ok(self.charts.get_or_init(|| charts))
+    }
+
     pub fn wetting_state(&self) -> FluidResult<Vec<[f32; 4]>> {
-        if self.charts.is_empty() {
+        if self.charts.get().is_none_or(Vec::is_empty) {
             return Ok(vec![]);
         }
         self.liquid
@@ -195,6 +226,9 @@ impl FluidSession {
     /// Attach a lazy 2D GPU conservative thin-film rivulet patch (vertical wall/glass/skin).
     pub fn attach_thin_film(&mut self, config: ThinFilmConfig) -> FluidResult<()> {
         config.validate()?;
+        if !self.explicit_receivers && self.liquid.is_none() {
+            self.charts.take();
+        }
         self.thin_film_cfg = Some(config);
         self.thin_film = None;
         Ok(())
@@ -367,6 +401,9 @@ impl FluidSession {
                 "collider limit ({MAX_COLLIDERS}) reached"
             )));
         }
+        if !self.explicit_receivers && self.liquid.is_none() {
+            self.charts.take();
+        }
         self.colliders.push(collider);
         self.colliders_dirty = true;
         Ok(())
@@ -379,7 +416,8 @@ impl FluidSession {
 
     pub fn clear_obstacles(&mut self) {
         self.colliders.clear();
-        self.charts.clear();
+        self.charts.take();
+        self.explicit_receivers = false;
         if let Some(solver) = self.liquid.as_mut() {
             solver.clear_receivers();
         }
@@ -456,8 +494,11 @@ impl FluidSession {
 
         if matches!(domain.mode, SolverMode::Liquid | SolverMode::Coupled) && self.liquid.is_none()
         {
-            let solver =
-                GpuLiquidSolver::with_receivers(Arc::clone(&ctx), domain.clone(), &self.charts)?;
+            let solver = GpuLiquidSolver::with_receivers(
+                Arc::clone(&ctx),
+                domain.clone(),
+                self.receiver_charts()?,
+            )?;
             self.liquid = Some(solver);
             self.colliders_dirty = true;
         }

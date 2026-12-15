@@ -375,6 +375,7 @@ struct SolveOptions {
     shallow_water: bool,
     surface_scale: u32,
     allow_coarse: bool,
+    auto_receivers: bool,
 }
 
 impl SolveOptions {
@@ -393,6 +394,7 @@ impl SolveOptions {
             shallow_water: false,
             surface_scale: 1,
             allow_coarse: false,
+            auto_receivers: true,
         };
         let mut format: Option<OutputFormat> = None;
         let mut i = 0;
@@ -426,6 +428,13 @@ impl SolveOptions {
                 options.frame_start = take_flag_value(args, &mut i, "--frame-start")?
                     .parse()
                     .map_err(|_| CliError::parse("--frame-start expects a nonnegative integer"))?;
+            } else if token == "--receivers" || token.starts_with("--receivers=") {
+                options.auto_receivers =
+                    match take_flag_value(args, &mut i, "--receivers")?.as_str() {
+                        "auto" => true,
+                        "none" => false,
+                        _ => return Err(CliError::parse("--receivers expects auto or none")),
+                    };
             } else if token == "--allow-coarse" {
                 options.allow_coarse = true;
                 i += 1;
@@ -561,6 +570,17 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
     }
     for collider in plan.colliders {
         session.add_obstacle(collider).map_err(fluid_to_cli)?;
+    }
+    if !gas
+        && (!options.auto_receivers
+            || options.output.no_mesh
+            || options
+                .output
+                .layers
+                .as_ref()
+                .is_some_and(|layers| !layers.contains(&Layer::Wetting)))
+    {
+        session.set_receivers(&[]).map_err(fluid_to_cli)?;
     }
     if let Some(film) = plan.thin_film {
         session.attach_thin_film(film).map_err(fluid_to_cli)?;

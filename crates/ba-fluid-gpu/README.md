@@ -7,7 +7,7 @@ This small `ba script` example fills the upstream side of a pair of sliding door
 ```js
 const colliders = []
 function box(id, center, half_extents, keyframes = []) {
-  colliders.push({id, shape: {Box: {center, half_extents}}, keyframes})
+  colliders.push({id, shape: {Box: {center, half_extents}}, sticky: true, keyframes})
 }
 for (const s of [-1, 1]) {
   box('leaf' + s, [s*.20, 0, .40], [.20, .020, .40], [
@@ -26,7 +26,7 @@ return ba.fluid.solve({
     initial_velocity: [0, -1.5, 0], particles_per_cell: 3, continuous: false
   }],
   dry_witness: {min: [-.6, -1, 0], max: [.6, 0, 1.2], through: 12},
-  receivers: [{collider: 'leaf-1', face: '+y', resolution: [48, 96]}],
+  receivers: 'auto', // optional: this is the default
   meshing: {surface_scale: 2},
   whitewater: {velocity_threshold: 1.2, crest_threshold: .08, lifetime_s: .8},
   sequence_dir: 'gate', output_object: 'Release'
@@ -37,7 +37,13 @@ return ba.fluid.solve({
 - Keyframes prescribe rigid **liquid** obstacles: plane, box, sphere, capsule or cylinder. Translation is an absolute offset from the bind pose. Optional `rotation: [x,y,z,w]` is a unit quaternion. Give every member of a rigid assembly the same `pivot` and keys. The default pivot is the shape centre. Use distinct increasing integer frames. Poses hold outside the keys; intervening translations are linear and rotations take the shortest arc. Sample eased Blender motion densely. Do not combine keys with the stationary conveyor boundary's velocity overrides. Triangle meshes use a static voxel band.
 - Keys apply at the end of each source frame. `fps` advances the simulation; `preroll` adds warm-up steps, and `stride` holds output samples without skipping physics. `start_frame: 0` seeds a reservoir at the start of warm-up. Match playback keys to the same clock; use `stride: 1` through a release.
 - Keep the largest domain extent/resolution ratio at or below 25 mm. `allow_coarse: true` (`--allow-coarse`) is a diagnostic preview override. `meshing.surface_scale: 2` (`--surface-scale 2`) allocates sparse 8³ pages at half pitch. This refines the surface, not the pressure grid. A truncated surface fails publication. Size the initial fill at `volume × particles_per_cell / dx³` plus headroom.
-- Box receivers accept faces `+x`, `-x`, `+y`, `-y`, `+z`, `-z`. `wetting` is a one-way optical history in each receiver's local chart. `thin_film` is a separate planar fluid solver with fractional mass transfer. Neither needs render callbacks.
+## Wet walls and moving props
+
+Set `sticky: true` on **each collider** that should catch blood or water trails. Include the inner side walls, rear wall and doorway returns. With `receivers: "auto"` (the default), each enabled sticky box gets all six faces, including the backs of sliding doors. Planes cover the solve domain and mesh triangles use outward winding. Spheres, capsules and cylinders have local curved charts. Wetting follows the same rigid keys as the surface; triangle meshes use the existing static collision band.
+
+Automatic charts target a common 6.5 mm pitch and coarsen together if needed to fit the memory budget and four-million-texel atlas. `layers.wetting` reports chart and texel counts. An explicit array replaces automatic selection: for example `receivers: [{collider:"leaf-1", face:"+y", resolution:[96,160]}]` selects one box face, even if the collider is non-sticky. Box faces accept `+x`, `-x`, `+y`, `-y`, `+z`, `-z`. Use `receivers: []` to disable the layer. CLI preset solves use `--receivers auto` by default or `--receivers none` to opt out. If you pass a `layers` list, include `wetting` to publish it.
+
+`wetting` records local optical contact and runoff. `thin_film` is a separate planar fluid solver with fractional mass transfer. They share subcell contour reconstruction and a feathered wet mask. Cache playback derives those contours from the stored fields, including V3 grids; it cannot add contact to a face that was never recorded.
 
 ## Playback and checks
 

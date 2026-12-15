@@ -2520,3 +2520,193 @@ fn p_fluid_v3_moving_seal_stain_spray_and_optical_depth() {
         "V3: {last} downstream, {loaded} droplets ({old} aged), wet texels {at_hold}->{final_wet}"
     );
 }
+
+/// P-FLUID-GPU-8: three interior shaft walls should stain at the *actual*
+/// contact points. The fourth, polished side is a negative control. Vary
+/// authoring order so atlas ids cannot accidentally refer to primitive ids.
+#[test]
+fn p_fluid_auto_receivers_cover_both_returns_and_back_not_polished_faces() {
+    use ba_fluid_gpu::sequence::{Layer, Output, Sequence};
+    if !gpu_available() {
+        return;
+    }
+    let sides = [
+        (
+            "return-l",
+            [-0.32, 0., 0.],
+            [0.03, 0.30, 0.34],
+            [-1., 0., 0.],
+            true,
+        ),
+        (
+            "back",
+            [0., 0.32, 0.],
+            [0.30, 0.03, 0.34],
+            [0., 1., 0.],
+            true,
+        ),
+        (
+            "return-r",
+            [0.32, 0., 0.],
+            [0.03, 0.30, 0.34],
+            [1., 0., 0.],
+            true,
+        ),
+        (
+            "polished",
+            [0., -0.32, 0.],
+            [0.30, 0.03, 0.34],
+            [0., -1., 0.],
+            false,
+        ),
+    ];
+    for start in 0..4 {
+        let mut d = valid_domain(32, SolverMode::Liquid);
+        d.domain_min = [-0.4; 3];
+        d.domain_max = [0.4; 3];
+        d.fps = 60.;
+        d.gravity = [0.; 3];
+        let mut s = FluidSession::new();
+        s.init_domain(d).unwrap();
+        for i in 0..4 {
+            let (id, center, half_extents, n, sticky) = sides[(start + i) % 4];
+            s.add_obstacle(Collider {
+                id: id.into(),
+                shape: ColliderShape::Box {
+                    center,
+                    half_extents,
+                },
+                sticky,
+                enabled: true,
+                keyframes: vec![],
+                pivot: None,
+                linear_velocity: [0.; 3],
+                angular_velocity: [0.; 3],
+                adhesion_override: None,
+                friction_override: None,
+            })
+            .unwrap();
+            s.add_emitter(LiquidEmitter {
+                id: format!("splash-{id}"),
+                shape: LiquidEmitterShape::Sphere {
+                    center: n.map(|x| x * 0.15),
+                    radius: 0.055,
+                },
+                initial_velocity: n.map(|x| x * 3.),
+                particles_per_cell: 3,
+                jitter: 0.36,
+                continuous: false,
+                start_frame: 0,
+                end_frame: None,
+                enabled: true,
+            })
+            .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let output = Output {
+            layers: Some(vec![Layer::Wetting]),
+            ..Output::default()
+        };
+        let mut seq = Sequence::new(&s, 1, 6, output).unwrap();
+        assert_eq!(seq.summary()["wetting"]["receivers"], 18);
+        for f in 1..=6 {
+            s.step_frame().unwrap();
+            seq.capture(&mut s, Layer::Wetting, f, Some(dir.path()))
+                .unwrap();
+        }
+        seq.seal(dir.path()).unwrap();
+        let saved = Sequence::open(dir.path()).unwrap();
+        let end = saved.load(dir.path(), Layer::Wetting, 6).unwrap();
+        let first = saved.load(dir.path(), Layer::Wetting, 1).unwrap();
+        assert!(first.mesh.positions.is_empty());
+        assert_eq!(end.mesh.open_boundary_stats(), (0, 0));
+        let mut found = [false; 4];
+        let mut feather = 0;
+        for (i, pair) in end.mesh.positions.as_chunks::<2>().0.iter().enumerate() {
+            let [x, y, _] = pair[1];
+            let mask = end.scalars[1].1[2 * i];
+            assert!((0.0..=1.0).contains(&mask));
+            feather += usize::from(mask > 0.02 && mask < 0.95);
+            for (k, d) in [-x, y, x, -y].into_iter().enumerate() {
+                found[k] |= (d - 0.29).abs() < 0.0001 && mask > 0.1;
+            }
+        }
+        assert_eq!(found, [true, true, true, false], "start {start}");
+        assert!(
+            feather > 50,
+            "clipped binary halo: {feather} fractional samples"
+        );
+        let again = saved.load(dir.path(), Layer::Wetting, 6).unwrap();
+        assert_eq!(again.mesh.positions, end.mesh.positions);
+        assert_eq!(again.scalars, end.scalars);
+    }
+}
+
+/// Distinguish a smooth, oblique contour from a Manhattan staircase.
+/// Measure geometric side edges after a real GPU step, without assuming
+/// the tessellator's vertex order or its choice of cell diagonals.
+#[tear_pbt::test]
+fn p_fluid_subcell_diagonals_follow_euclidean_not_grid_distance() {
+    use ba_fluid_gpu::gpu_context::GpuContext;
+    use ba_fluid_gpu::thin_film::{ThinFilmConfig, ThinFilmSolver};
+    if !gpu_available() {
+        return;
+    }
+    let ctx = GpuContext::acquire().unwrap();
+    let cases = r#gen::tuple((f32_in(0.34..=0.89), f32_in(-0.5..=0.5)));
+    property(cases, |_, (slope, offset)| {
+        let config = ThinFilmConfig {
+            resolution: [64, 64],
+            origin: [0.; 3],
+            tangent_u: [1., 0., 0.],
+            tangent_v: [0., 1., 0.],
+            width_m: 0.384,
+            height_m: 0.384,
+            gravity: [0.; 3],
+            surface_tension: 0.,
+            ..Default::default()
+        };
+        let mut film = ThinFilmSolver::new(ctx.clone(), config).unwrap();
+        let grid = (0..64 * 64)
+            .map(|i| {
+                let x = (i % 64) as f32 - 31.5;
+                let y = (i / 64) as f32 - 31.5;
+                let h = (2.6 - (y - x * slope - offset).abs()).clamp(0., 1.);
+                [0.0005 * h, 0., 0., h]
+            })
+            .collect::<Vec<_>>();
+        film.write_state(&grid).unwrap();
+        film.step_frame(1. / 120., None).unwrap();
+        let state = film.read_state().unwrap();
+        let mesh = film.extract_mesh(1e-6, 1.).unwrap();
+        prop_assert_eq!(film.read_state().unwrap(), state);
+        prop_assert_eq!(mesh.open_boundary_stats(), (0, 0));
+        let mut length = 0.;
+        let mut width = 0.;
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let p = tri.map(|i| mesh.positions[i as usize]);
+            if p.iter().filter(|v| v[2] == 0.).count() != 2 {
+                continue;
+            }
+            let mut edge = p.iter().filter(|v| v[2] == 0.);
+            let a = edge.next().unwrap();
+            let b = edge.next().unwrap();
+            if (0.04..0.34).contains(&a[0]) {
+                length += (a[0] - b[0]).hypot(a[1] - b[1]);
+                width += (a[0] - b[0]).abs();
+            }
+        }
+        let expected = width * 1.0_f32.hypot(slope);
+        prop_assert!(width > 0.58 && width < 0.62);
+        prop_assert!(
+            (length / expected - 1.).abs() < 0.045,
+            "contour length {length}, expected {expected} at slope {slope}"
+        );
+    })
+    .property_id("P-FLUID-GPU-9")
+    .title("Thin-film edges track diagonal length across subcell phase shifts")
+    .seed(0xBAF1_00D9)
+    .runs(12)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .check();
+}

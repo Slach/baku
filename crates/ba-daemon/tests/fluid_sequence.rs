@@ -108,6 +108,7 @@ fn layered_bakes_seek_and_render_without_external_callbacks() {
     eprintln!("GPU solve: {wall}");
     assert_eq!(wall["playback"], "keyed");
     assert_eq!(wall["layers"]["thin_film"]["frames"], 24);
+    assert_eq!(wall["layers"]["wetting"]["receivers"], 6);
     assert_eq!(wall["layers"]["liquid"]["frames"], 24);
     let blend = root.join("shot.blend");
     call(&client, "session.save", json!({"path":blend}));
@@ -281,7 +282,7 @@ const bake=ba.fluid.solve({
     domain_min:[-0.5,-0.6,0],domain_max:[0.5,0.6,1],
     emitters:[{shape:{Sphere:{center:[0,0.25,0.54],radius:0.16}},initial_velocity:[0,-6,0],continuous:false}],
     colliders:[{id:"wall",shape:{Box:{center:[0,-0.12,0.5],half_extents:[0.5,0.05,0.5]}},sticky:true}],
-    receivers:[{collider:"wall",face:"+y",resolution:[48,48]}],
+    receivers:"auto",
     frames:8, output_object:"Rush",sequence_dir:"rush",max_particles:12000
 }).gpu_fluid;
 function check(base) {
@@ -309,6 +310,7 @@ function check(base) {
     }
     return [objs.length,shaded,drops,aged,wet];
 }
+if (bake.layers.wetting.receivers!==6) throw Error("incomplete wetting atlas");
 const live=check("Rush");
 if(live[2]!==bake.liquid.spray_samples) throw Error("live spray count mismatch");
 ba.fluid.import_sequence({sequence_dir:"rush",output_object:"Replay"});

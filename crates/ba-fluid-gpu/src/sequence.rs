@@ -28,7 +28,9 @@ use tempfile::NamedTempFile;
 use zlib_rs::{Inflate, InflateFlush, Status};
 
 pub const MANIFEST: &str = "sequence.json";
-const VERSION: u32 = 3;
+// V4 derives cut-cell contour topology from the same TF01 / WT01
+// samples. Older manifests have counts for the previous tessellator.
+const VERSION: u32 = 4;
 
 /// A playable surface, with the layer's scalar POINT attributes in vertex order.
 #[derive(Debug, Default)]
@@ -249,6 +251,7 @@ impl Sequence {
             .ok_or_else(|| FluidError::InvalidState("missing fluid domain".into()))?;
         let film = session.film_config();
         let water = session.water_config();
+        let receivers = session.receiver_charts()?;
         let mut layers = BTreeMap::new();
         for (layer, enabled) in [
             (Layer::Liquid, domain.mode != SolverMode::Gas),
@@ -258,10 +261,7 @@ impl Sequence {
                     && domain.liquid.whitewater.enabled
                     && !output.no_mesh,
             ),
-            (
-                Layer::Wetting,
-                !session.charts.is_empty() && !output.no_mesh,
-            ),
+            (Layer::Wetting, !receivers.is_empty() && !output.no_mesh),
             (Layer::ThinFilm, film.is_some() && !output.no_mesh),
             (Layer::ShallowWater, water.is_some() && !output.no_mesh),
             (Layer::Vdb, domain.mode != SolverMode::Liquid),
@@ -302,7 +302,7 @@ impl Sequence {
                 session.liquid_emitters(),
                 session.gas_emitters(),
                 session.obstacles(),
-                &session.charts,
+                receivers,
                 film,
                 water,
                 start,
@@ -332,7 +332,7 @@ impl Sequence {
                 }
             }),
             auto_material: Some(true),
-            receivers: session.charts.clone(),
+            receivers: receivers.to_vec(),
             layers,
         };
         seq.steps()?;
@@ -538,7 +538,7 @@ impl Sequence {
     }
 
     fn validate(&self) -> FluidResult<()> {
-        if !matches!(self.version, 1 | VERSION) || self.layers.is_empty() {
+        if !matches!(self.version, 1 | 3 | VERSION) || self.layers.is_empty() {
             return Err(invalid("unknown or empty fluid sequence"));
         }
         self.steps()?;
@@ -668,7 +668,11 @@ impl Sequence {
             let cells = decode_grid(self.header(layer, sample.frame)?, &bytes)?;
             self.grid_surface(layer, sample.frame, &cells)?
         };
+        // A legacy grid is still fully authenticated and checked above.
+        // Counts on those samples describe whole quads, not the new isoline.
+        let old_grid = self.version < VERSION && matches!(layer, Layer::ThinFilm | Layer::Wetting);
         if !embedded
+            && !old_grid
             && (surface.mesh.vertex_count(), surface.mesh.triangle_count())
                 != (sample.vertices, sample.triangles)
         {
@@ -704,6 +708,11 @@ impl Sequence {
                 "attributes": layer.attributes(),
                 "nonempty": samples.iter().filter(|s| s.vertices > 0 || layer == Layer::Vdb).count(),
             });
+            if layer == Layer::Wetting {
+                layers[layer.name()]["receivers"] = json!(self.receivers.len());
+                layers[layer.name()]["texels"] =
+                    json!(self.receivers.iter().map(Chart::cells).sum::<usize>());
+            }
         }
         layers
     }
@@ -826,6 +835,49 @@ mod tests {
             mesh.normals
                 .iter()
                 .all(|n| (n.iter().map(|c| c * c).sum::<f32>() - 1.0).abs() < 1e-5)
+        );
+    }
+
+    #[test]
+    fn v3_whole_quad_counts_do_not_block_smooth_cache_playback() {
+        let session = fixture();
+        let mut seq = Sequence::new(
+            &session,
+            1,
+            1,
+            Output {
+                layers: Some(vec![Layer::ThinFilm]),
+                ..Output::default()
+            },
+        )
+        .unwrap();
+        seq.version = 3;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cells = [[0.; 4]; 64];
+        cells[27] = [0.0006, 0., 0., 1.];
+        let bytes = encode_grid(seq.header(Layer::ThinFilm, 1).unwrap(), &cells).unwrap();
+        seq.record(dir.path(), Layer::ThinFilm, 1, None, &bytes)
+            .unwrap();
+        // A single interior sample generated a 2×2 block: nine front/back
+        // pairs, eight top, eight bottom and sixteen side triangles.
+        let sample = &mut seq.layers.get_mut(&Layer::ThinFilm).unwrap()[0];
+        sample.vertices = 18;
+        sample.triangles = 32;
+        seq.seal(dir.path()).unwrap();
+        let loaded = Sequence::open(dir.path())
+            .unwrap()
+            .load(dir.path(), Layer::ThinFilm, 1)
+            .unwrap();
+        assert_ne!(loaded.mesh.triangle_count(), 32);
+        assert_eq!(loaded.mesh.open_boundary_stats(), (0, 0));
+        // New manifests must still enforce topology as well as the payload digest.
+        seq.version = VERSION;
+        seq.seal(dir.path()).unwrap();
+        assert!(
+            Sequence::open(dir.path())
+                .unwrap()
+                .load(dir.path(), Layer::ThinFilm, 1)
+                .is_err()
         );
     }
 

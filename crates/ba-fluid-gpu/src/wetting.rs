@@ -2,11 +2,15 @@
 //! `thin_film` solver this is a contact-history shading layer. No primary
 //! particle is removed or counted again as additional fluid mass.
 use crate::{
-    DomainConfig, FluidError, FluidResult, collider::Collider, sequence::Surface,
+    DomainConfig, FluidError, FluidResult,
+    collider::{Collider, ColliderShape},
+    sequence::Surface,
     thin_film::ThinFilmConfig,
 };
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
+mod atlas;
+use atlas::Layout;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,9 +59,27 @@ fn default_resolution() -> [u32; 2] {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Chart {
     primitive: u32,
-    face: Face,
+    face: Layout,
     owner: Collider,
     pub(crate) resolution: [u32; 2],
+    #[serde(skip)]
+    bounds: atlas::Bounds,
+}
+
+impl Chart {
+    fn new(primitive: u32, face: Layout, owner: Collider) -> Self {
+        Self {
+            primitive,
+            face,
+            owner,
+            resolution: [8; 2],
+            bounds: Default::default(),
+        }
+    }
+
+    pub(crate) fn cells(&self) -> usize {
+        self.resolution[0] as usize * self.resolution[1] as usize
+    }
 }
 
 #[repr(C)]
@@ -68,39 +90,8 @@ pub(crate) struct GpuChart {
     u: [f32; 4],
     v: [f32; 4],
     flow: [f32; 4],
-}
-
-impl Chart {
-    fn patch(&self) -> FluidResult<ThinFilmConfig> {
-        let crate::collider::ColliderShape::Box {
-            center,
-            half_extents,
-        } = self.owner.shape
-        else {
-            return Err(FluidError::InvalidConfig(
-                "wetting receivers require a box face".into(),
-            ));
-        };
-        let (u, v) = self.face.basis();
-        let n = u.cross(v);
-        let h = Vec3::from(half_extents);
-        let origin = Vec3::from(center) + (n - u - v) * h;
-        let cfg = ThinFilmConfig {
-            origin: origin.to_array(),
-            tangent_u: u.to_array(),
-            tangent_v: v.to_array(),
-            width_m: 2.0 * u.abs().dot(h),
-            height_m: 2.0 * v.abs().dot(h),
-            resolution: self.resolution,
-            ..Default::default()
-        };
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    fn cells(&self) -> usize {
-        self.resolution[0] as usize * self.resolution[1] as usize
-    }
+    lo: [f32; 4],
+    hi: [f32; 4],
 }
 
 pub(crate) fn bind(receivers: &[Receiver], colliders: &[Collider]) -> FluidResult<Vec<Chart>> {
@@ -118,39 +109,82 @@ pub(crate) fn bind(receivers: &[Receiver], colliders: &[Collider]) -> FluidResul
             )));
         };
         if available.next().is_some()
-            || charts
-                .iter()
-                .any(|other: &Chart| other.owner.id == entry.collider && other.face == entry.face)
+            || charts.iter().any(|other: &Chart| {
+                other.owner.id == entry.collider
+                    && matches!(other.face,Layout::Box(f) if f==entry.face)
+            })
         {
             return Err(FluidError::InvalidConfig(format!(
                 "ambiguous or repeated wetting face on '{}'",
                 entry.collider
             )));
         }
-        charts.push(Chart {
-            primitive: index as u32,
-            owner: c.clone(),
-            face: entry.face,
-            resolution: entry.resolution,
-        });
+        let mut chart = Chart::new(index as u32, Layout::Box(entry.face), c.clone());
+        chart.resolution = entry.resolution;
+        charts.push(chart);
     }
     validate(&charts)?;
     Ok(charts)
 }
 
+pub(crate) fn automatic(
+    domain: &DomainConfig,
+    colliders: &[Collider],
+    film: Option<&ThinFilmConfig>,
+) -> FluidResult<Vec<Chart>> {
+    if domain.mode == crate::SolverMode::Gas {
+        return Ok(vec![]);
+    }
+    let mut reserve = film.map_or(0, |f| {
+        u64::from(f.resolution[0]) * u64::from(f.resolution[1]) * 56
+    });
+    if colliders
+        .iter()
+        .any(|c| c.enabled && !c.shape.is_analytic())
+        && colliders
+            .iter()
+            .any(|c| c.enabled && !c.keyframes.is_empty())
+    {
+        reserve += domain.total_cells().unwrap_or(0) * 32;
+    }
+    atlas::automatic(domain, colliders, reserve)
+}
+
 pub(crate) fn validate(charts: &[Chart]) -> FluidResult<usize> {
     let mut total = 0;
     for chart in charts {
-        chart.owner.validate()?;
-        chart.patch()?;
-        total += chart.cells();
-        if charts.len() > 64 || total > 4_194_304 {
+        if !chart.resolution.iter().all(|r| (8..=4096).contains(r)) {
             return Err(FluidError::InvalidConfig(
-                "wetting atlas exceeds 64 faces or 4M texels; reduce receiver resolution".into(),
+                "receiver resolution must be in 8..=4096 on each axis".into(),
             ));
         }
+        total += chart.cells();
+        if charts.len() > atlas::MAX_CHARTS || total > atlas::MAX_CELLS {
+            return Err(atlas::too_many());
+        }
+        chart.owner.validate()?;
+        chart.patch()?;
     }
     Ok(total)
+}
+
+/// Offset and exclusive end within the analytic prefix. An explicit
+/// list may interleave faces; the shader still checks ownership.
+pub(crate) fn assign_ranges(charts: &[Chart], prims: &mut [crate::GpuColliderPrim]) {
+    for (i, c) in charts
+        .iter()
+        .enumerate()
+        .take_while(|(_, c)| c.primitive != u32::MAX)
+    {
+        let range = &mut prims[c.primitive as usize].kind_flags[3];
+        let start = if *range == 0 { i as u32 } else { *range >> 16 };
+        *range = (start << 16) | (i as u32 + 1);
+    }
+}
+
+pub(crate) fn split(charts: &[Chart]) -> u32 {
+    let analytic = charts.partition_point(|c| c.primitive != u32::MAX);
+    ((analytic as u32) << 16) | charts.len() as u32
 }
 
 pub(crate) fn descriptors(
@@ -162,19 +196,29 @@ pub(crate) fn descriptors(
     charts
         .iter()
         .map(|chart| {
-            let patch = chart.patch()?;
-            let (u, v) = chart.face.basis();
+            let p = chart.patch()?;
             let dt = domain.frame_dt();
             let pose = chart.owner.pose(frame.into(), dt);
-            let gravity = pose.rotation.conjugate() * Vec3::from(domain.gravity);
-            let (du, dv) = patch.cell_size();
+            let g = pose.rotation.conjugate() * Vec3::from(domain.gravity);
             let [w, h] = chart.resolution;
+            let kind = match chart.face {
+                Layout::Mantle => 1.,
+                Layout::Disk { .. } => 2.,
+                _ => 0.,
+            };
+            let gu = if matches!(chart.face, Layout::Mantle) {
+                0.0
+            } else {
+                g.dot(p.u)
+            };
             let gpu = GpuChart {
                 span: [chart.primitive, offset, w, h],
-                origin: Vec3::from(patch.origin).extend(0.0).to_array(),
-                u: u.extend(du.recip()).to_array(),
-                v: v.extend(dv.recip()).to_array(),
-                flow: [gravity.dot(u), gravity.dot(v), dt, domain.voxel_size()],
+                origin: p.origin.extend(p.tip).to_array(),
+                u: p.u.extend(w as f32 / p.size.x).to_array(),
+                v: p.v.extend(h as f32 / p.size.y).to_array(),
+                flow: [gu, g.dot(p.v), dt, domain.voxel_size()],
+                lo: chart.bounds.lo.extend(chart.bounds.end as f32).to_array(),
+                hi: chart.bounds.hi.extend(kind).to_array(),
             };
             offset += w * h;
             Ok(gpu)
@@ -182,49 +226,37 @@ pub(crate) fn descriptors(
         .collect()
 }
 
-/// Recover sub-texel contact outlines from the neighbouring wet samples.
-/// Every vertex is a front/back pair. Moving both tangentially together
-/// keeps the film closed and attached. A lone wet sample becomes a round
-/// bead instead of a two-by-two rectangle; state and attributes are exact.
-fn refine_contact_line(surface: &mut Surface, patch: &ThinFilmConfig, cells: &[[f32; 4]]) {
-    let [width, height] = patch.resolution;
-    let (du, dv) = patch.cell_size();
-    let u = Vec3::from(patch.tangent_u);
-    let v = Vec3::from(patch.tangent_v);
-    let origin = Vec3::from(patch.origin);
-    for (i, pair) in surface
-        .mesh
-        .positions
-        .as_chunks_mut::<2>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        if surface.scalars[1].1[2 * i] > 0.02 || surface.scalars[0].1[2 * i] > 1e-6 {
-            continue;
-        }
-        let point = Vec3::from(pair[1]) - origin;
-        let x = (point.dot(u) / du).floor() as i32;
-        let y = (point.dot(v) / dv).floor() as i32;
-        let mut centre = glam::Vec2::ZERO;
-        let mut weight = 0.0;
-        for j in (y - 1).max(0)..=(y + 1).min(height as i32 - 1) {
-            for k in (x - 1).max(0)..=(x + 1).min(width as i32 - 1) {
-                let c = cells[(j as u32 * width + k as u32) as usize];
-                let w = c[3].max((c[0] * 1000.0).min(1.0));
-                centre += w * glam::Vec2::new((k - x) as f32, (j - y) as f32);
-                weight += w;
+impl Chart {
+    /// Inverse of the contact maps in collider_sdf.wgsl. Triangle rows
+    /// narrow towards the apex; square disk coordinates follow radial rays.
+    fn frame(&self, p: &atlas::Patch, mut uv: Vec2) -> (Vec3, Vec3, Vec3) {
+        match self.face {
+            Layout::Triangle => {
+                let a = uv.y / p.size.y;
+                uv.x = uv.x * (1. - a) + a * p.tip * p.size.x;
             }
-        }
-        if weight > 0.0 {
-            let dir = centre / weight;
-            // Stay in the same cell neighbourhood even at diagonal contact.
-            let shift = (dir - dir.clamp_length_max(0.64)).clamp_length_max(0.72);
-            let delta = u * (du * shift.x) + v * (dv * shift.y);
-            for p in pair {
-                *p = (Vec3::from(*p) + delta).to_array();
+            Layout::Disk { .. } => {
+                let d = uv - p.size * 0.5;
+                uv = p.size * 0.5 + d.normalize_or_zero() * d.abs().max_element();
             }
+            Layout::Mantle => {
+                let r = p.size.x / std::f32::consts::TAU;
+                let (sin, cos) = (uv.x / r).sin_cos();
+                let radial = p.u * cos + p.v.cross(p.u) * sin;
+                let u = p.v.cross(radial);
+                let cap = if matches!(self.owner.shape, ColliderShape::Cylinder { .. }) {
+                    0.
+                } else {
+                    r * std::f32::consts::FRAC_PI_2
+                };
+                let axial = (uv.y - cap).clamp(0., (p.size.y - 2. * cap).max(0.));
+                let (s, c) = ((uv.y - cap - axial) / r).sin_cos();
+                let n = radial * c + p.v * s;
+                return (p.origin + p.v * axial + n * r, u, n.cross(u));
+            }
+            _ => {}
         }
+        (p.origin + p.u * uv.x + p.v * uv.y, p.u, p.v)
     }
 }
 
@@ -248,24 +280,36 @@ pub(crate) fn surface(
     let mut offset = 0;
     for (id, chart) in charts.iter().enumerate() {
         let pose = chart.owner.pose(frame.into(), dt);
-        let mut patch = chart.patch()?;
-        // A tiny separation avoids a coincident refractive back interface.
-        patch.origin = pose
-            .world(Vec3::from(patch.origin) + Vec3::from(patch.normal()) * 0.00004)
-            .to_array();
-        patch.tangent_u = (pose.rotation * Vec3::from(patch.tangent_u)).to_array();
-        patch.tangent_v = (pose.rotation * Vec3::from(patch.tangent_v)).to_array();
+        let p = chart.patch()?;
+        let patch = ThinFilmConfig {
+            resolution: chart.resolution,
+            origin: [0.; 3],
+            tangent_u: Vec3::X.to_array(),
+            tangent_v: Vec3::Y.to_array(),
+            width_m: p.size.x,
+            height_m: p.size.y,
+            ..Default::default()
+        };
         let end = offset + chart.cells();
-        let mut layer = patch.surface(&cells[offset..end], 1e-6, 1.0);
-        refine_contact_line(&mut layer, &patch, &cells[offset..end]);
+        let layer = patch.surface(&cells[offset..end], 1e-6, 1.);
         let base = out.mesh.vertex_count() as u32;
-        for (&p, &v) in layer.mesh.positions.iter().zip(&layer.mesh.velocities) {
+        for (([x, y, z], normal), velocity) in layer
+            .mesh
+            .positions
+            .into_iter()
+            .zip(layer.mesh.normals)
+            .zip(layer.mesh.velocities)
+        {
+            let (wall, u, v) = chart.frame(&p, Vec2::new(x, y));
+            let n = u.cross(v);
+            let world = pose.world(wall + n * (z + 0.00004));
+            let rotate = |[a, b, c]: [f32; 3]| pose.rotation * (a * u + b * v + c * n);
+            out.mesh.positions.push(world.to_array());
+            out.mesh.normals.push(rotate(normal).to_array());
             out.mesh
                 .velocities
-                .push((pose.velocity(p.into()) + Vec3::from(v)).to_array());
+                .push((pose.velocity(world) + rotate(velocity)).to_array());
         }
-        out.mesh.positions.extend(layer.mesh.positions);
-        out.mesh.normals.extend(layer.mesh.normals);
         out.mesh
             .indices
             .extend(layer.mesh.indices.into_iter().map(|i| i + base));
@@ -277,4 +321,122 @@ pub(crate) fn surface(
         offset = end;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collider::ColliderShape;
+    use serde_json::json;
+
+    fn slab(id: &str) -> Collider {
+        serde_json::from_value(json!({
+          "id":id,"shape":{"Box":{"center":[0.,0.,1.],"half_extents":[0.52,0.13,0.78]}},
+          "linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"enabled":true,"sticky":true
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn automatic_box_charts_have_outward_normals_and_constant_metric_pitch() {
+        let mut skipped = slab("off");
+        skipped.enabled = false;
+        let mut dry = slab("polished");
+        dry.sticky = false;
+        let colliders = [skipped, dry, slab("door")];
+        let charts = automatic(&DomainConfig::default(), &colliders, None).unwrap();
+        assert_eq!(charts.len(), 6);
+        let mut seen = [false; 6];
+        for c in &charts {
+            assert_eq!(c.owner.id, "door");
+            assert_eq!(c.primitive, 1);
+            let p = c.patch().unwrap();
+            let n = p.u.cross(p.v);
+            let mid = p.origin + 0.5 * (p.u * p.size.x + p.v * p.size.y);
+            let [x, y, z] = n.to_array();
+            assert!((mid - Vec3::Z - Vec3::new(x * 0.52, y * 0.13, z * 0.78)).length() < 1e-5);
+            let axis = n
+                .to_array()
+                .into_iter()
+                .position(|v| v.abs() == 1.)
+                .unwrap();
+            seen[2 * axis + usize::from(n[axis] < 0.)] = true;
+            let size = p.size.to_array();
+            for (extent, res) in size.into_iter().zip(c.resolution) {
+                assert!((0.006..=0.006501).contains(&(extent / res as f32)));
+            }
+        }
+        assert_eq!(seen, [true; 6]);
+        let s = serde_json::to_string(&charts).unwrap();
+        assert!(s.contains(r#""face":"+x""#));
+        assert_eq!(
+            s,
+            serde_json::to_string(&serde_json::from_str::<Vec<Chart>>(&s).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn large_atlas_coarsens_all_faces_together_and_never_drops_a_door() {
+        let mut d = DomainConfig::default();
+        let spare = 4 * 1024 * 1024;
+        d.memory_budget.max_vram_bytes = d.estimate_vram_bytes() + spare;
+        let rig = (0..20)
+            .map(|i| slab(&format!("leaf-{i}")))
+            .collect::<Vec<_>>();
+        let charts = automatic(&d, &rig, None).unwrap();
+        assert_eq!(charts.len(), 120);
+        assert!(validate(&charts).unwrap() as u64 * 52 <= spare);
+        for pair in charts.iter().zip(charts.iter().skip(6)) {
+            assert_eq!(pair.0.resolution, pair.1.resolution);
+        }
+        d.memory_budget.max_vram_bytes = d.estimate_vram_bytes() + 1024;
+        assert!(matches!(
+            automatic(&d, &rig, None),
+            Err(FluidError::MemoryBudgetExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn planes_respect_domain_and_keep_their_local_outward_basis() {
+        let mut plane = slab("slope");
+        plane.shape = ColliderShape::Plane {
+            normal: [0., -1., 1.],
+            offset: 0.,
+        };
+        let d = DomainConfig::default();
+        let charts = automatic(&d, &[plane.clone()], None).unwrap();
+        assert_eq!(charts.len(), 1);
+        let p = charts[0].patch().unwrap();
+        let n = Vec3::new(0., -1., 1.).normalize();
+        assert!(p.u.cross(p.v).dot(n) > 0.99999);
+        assert!(p.origin.dot(n).abs() < 1e-5);
+        plane.shape = ColliderShape::Plane {
+            normal: [0., 0., 1.],
+            offset: -3.,
+        };
+        assert!(automatic(&d, &[plane], None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn explicit_list_overrides_auto_including_disabled_and_nonsticky_cases() {
+        let mut s = crate::session::FluidSession::new();
+        s.init_domain(DomainConfig::default()).unwrap();
+        s.add_obstacle(slab("door")).unwrap();
+        let mut dry = slab("dry");
+        dry.sticky = false;
+        s.add_obstacle(dry).unwrap();
+        assert_eq!(s.receiver_charts().unwrap().len(), 6);
+        s.set_receivers(&[Receiver {
+            collider: "dry".into(),
+            face: Face::PositiveY,
+            resolution: [24, 48],
+        }])
+        .unwrap();
+        assert_eq!(s.receiver_charts().unwrap().len(), 1);
+        assert_eq!(s.receiver_charts().unwrap()[0].owner.id, "dry");
+        s.set_receivers(&[]).unwrap();
+        assert!(s.receiver_charts().unwrap().is_empty());
+        s.set_auto_receivers().unwrap();
+        assert_eq!(s.receiver_charts().unwrap().len(), 6);
+    }
 }

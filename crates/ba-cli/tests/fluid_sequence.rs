@@ -41,6 +41,8 @@ fn help_and_layer_errors_are_available_before_gpu_startup() {
     let text = String::from_utf8(help.stdout).unwrap();
     for word in [
         "--layers",
+        "--receivers",
+        "sticky:true",
         "thin_film",
         "shallow_water",
         "import_sequence",
@@ -100,7 +102,10 @@ fn wall_lake_swamp_and_smoke_export_their_own_frames() {
         }
         // The ooze preset disables secondaries. Enabled spray is a
         // separate indexed binary track, even during empty intervals.
-        let layers = if scene == "swamp_plunge" {
+        let layers = if scene == "wall_splat_rivulets" {
+            assert_eq!(receipt["export"]["layers"]["wetting"]["receivers"], 6);
+            vec![Layer::Liquid, Layer::Spray, Layer::Wetting, grid]
+        } else if scene == "swamp_plunge" {
             vec![Layer::Liquid, grid]
         } else {
             vec![Layer::Liquid, Layer::Spray, grid]
@@ -141,7 +146,7 @@ fn wall_lake_swamp_and_smoke_export_their_own_frames() {
                 if previous.is_some_and(|p| p != mesh.positions) {
                     changed += 1;
                 }
-                if layer == Layer::ThinFilm {
+                if matches!(layer, Layer::ThinFilm | Layer::Wetting) {
                     assert_eq!(mesh.open_boundary_stats(), (0, 0));
                     assert!(surface.scalars[0].1.iter().any(|h| *h > 0.0));
                     assert!(surface.scalars[1].1.iter().any(|wet| *wet > 0.0));

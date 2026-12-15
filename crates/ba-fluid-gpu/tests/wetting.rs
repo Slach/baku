@@ -1,0 +1,221 @@
+//! Real-GPU wetting contacts, independent UV and world-space oracles.
+use ba_fluid_gpu::{
+    DomainConfig, LiquidConfig,
+    collider::{Collider, ColliderShape, TriangleMeshData},
+    emitter::{LiquidEmitter, LiquidEmitterShape},
+    sequence::{Layer, Output, Sequence, Surface},
+    session::FluidSession,
+};
+use glam::Vec3;
+use serde_json::json;
+
+fn body(id: &str, shape: ColliderShape) -> Collider {
+    Collider {
+        id: id.into(),
+        shape,
+        keyframes: Vec::new(),
+        pivot: None,
+        linear_velocity: [0.; 3],
+        angular_velocity: [0.; 3],
+        friction_override: None,
+        adhesion_override: None,
+        sticky: true,
+        enabled: true,
+    }
+}
+
+fn shot() -> FluidSession {
+    let mut s = FluidSession::new();
+    s.init_domain(DomainConfig {
+        resolution: [40; 3],
+        domain_min: [-0.5, -0.5, 0.0],
+        domain_max: [0.5, 0.5, 1.0],
+        fps: 60.0,
+        gravity: [0.; 3],
+        liquid: LiquidConfig {
+            max_particles: 13000,
+            ..LiquidConfig::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    s
+}
+
+fn slug(s: &mut FluidSession, center: Vec3, n: Vec3) {
+    s.add_emitter(LiquidEmitter {
+        id: format!("slug{}", s.liquid_emitters().len()),
+        shape: LiquidEmitterShape::Sphere {
+            center: center.to_array(),
+            radius: 0.047,
+        },
+        initial_velocity: (n * 3.0).to_array(),
+        particles_per_cell: 4,
+        continuous: false,
+        start_frame: 0,
+        end_frame: None,
+        jitter: 0.4,
+        enabled: true,
+    })
+    .unwrap();
+}
+
+fn surface(s: &mut FluidSession, frames: u32, count: u64) -> Surface {
+    s.validate_scene_strict().unwrap();
+    let mut seq = Sequence::new(
+        s,
+        1,
+        frames,
+        Output {
+            layers: Some(vec![Layer::Wetting]),
+            ..Output::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(seq.summary()["wetting"]["receivers"], count);
+    let cache = tempfile::tempdir().unwrap();
+    for f in 1..=frames {
+        s.step_frame().unwrap();
+        seq.capture(s, Layer::Wetting, f, Some(cache.path()))
+            .unwrap();
+    }
+    seq.seal(cache.path()).unwrap();
+    let replay = Sequence::open(cache.path()).unwrap();
+    let film = replay.load(cache.path(), Layer::Wetting, frames).unwrap();
+    assert!(!film.mesh.is_empty());
+    assert_eq!(film.mesh.open_boundary_stats(), (0, 0));
+    let mask = &film.scalars[1].1;
+    assert!(mask.iter().any(|&m| m > 0.05 && m < 0.95));
+    assert!(mask.contains(&0.));
+    film
+}
+
+#[test]
+fn all_six_impacts_follow_a_rotating_sliding_box() {
+    let mut s = shot();
+    let center = 0.5 * Vec3::Z;
+    let mut dry = body(
+        "polished",
+        ColliderShape::Sphere {
+            center: [0.35, 0.35, 0.3],
+            radius: 0.04,
+        },
+    );
+    dry.sticky = false;
+    s.add_obstacle(dry).unwrap();
+    let mut door = body(
+        "door",
+        ColliderShape::Box {
+            center: center.to_array(),
+            half_extents: [0.14; 3],
+        },
+    );
+    let angle = std::f32::consts::FRAC_PI_4;
+    let translation = Vec3::new(0.05, 0., 0.);
+    door.keyframes=serde_json::from_value(json!([
+        {"frame":4},{"frame":8,"translation":translation.to_array(),"rotation":[0,0,(0.5*angle).sin(),(0.5*angle).cos()]}
+    ])).unwrap();
+    s.add_obstacle(door).unwrap();
+    let axes = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+    for n in axes {
+        slug(&mut s, center + 0.229 * n, -n);
+    }
+    let film = surface(&mut s, 8, 6);
+    let (sin, cos) = angle.sin_cos();
+    let mut contacts = [0; 6];
+    for (i, pair) in film.mesh.positions.as_chunks::<2>().0.iter().enumerate() {
+        let id = film.scalars[2].1[2 * i] as usize;
+        let p = Vec3::from(pair[1]) - center - translation;
+        let local = Vec3::new(cos * p.x + sin * p.y, -sin * p.x + cos * p.y, p.z);
+        assert!((axes[id].dot(local) - 0.14004).abs() < 1e-5);
+        if film.scalars[1].1[2 * i] > 0.25 {
+            contacts[id] += 1;
+        }
+    }
+    eprintln!("wet samples on moving ±X, ±Y, ±Z: {contacts:?}");
+    assert!(contacts.into_iter().all(|n| n > 10));
+}
+
+#[test]
+fn sticky_plane_and_triangle_contact_stays_on_the_outward_face() {
+    let mut s = shot();
+    s.add_obstacle(body(
+        "floor",
+        ColliderShape::Plane {
+            normal: [0., 0., 1.],
+            offset: 0.1,
+        },
+    ))
+    .unwrap();
+    s.add_obstacle(body(
+        "mesh",
+        ColliderShape::TriangleMesh(TriangleMeshData {
+            vertices: vec![[0.35, -0.42, 0.15], [0.35, -0.42, 0.95], [0.35, 0.38, 0.15]],
+            triangles: vec![[0, 1, 2]],
+        }),
+    ))
+    .unwrap();
+    slug(&mut s, Vec3::new(-0.16, 0., 0.20), -Vec3::Z);
+    slug(&mut s, Vec3::new(0.25, -0.18, 0.39), Vec3::X);
+    let film = surface(&mut s, 4, 2);
+    let mut touched = [false; 2];
+    for (i, pair) in film.mesh.positions.as_chunks::<2>().0.iter().enumerate() {
+        let id = film.scalars[2].1[2 * i] as usize;
+        let [x, y, z] = pair[1];
+        if id == 0 {
+            assert!((z - 0.10004).abs() < 1e-5);
+        } else {
+            assert!((x - 0.34996).abs() < 1e-5);
+            assert!(y >= -0.42 && z >= 0.15 && y + z <= 0.53001);
+        }
+        touched[id] |= film.scalars[1].1[2 * i] > 0.25;
+    }
+    assert_eq!(touched, [true, true]);
+}
+
+#[test]
+fn wet_curved_surfaces_do_not_turn_into_flat_proxy_quads() {
+    let mut s = shot();
+    for (name, shape) in [
+        (
+            "orb",
+            ColliderShape::Sphere {
+                center: [-0.25, 0., 0.5],
+                radius: 0.08,
+            },
+        ),
+        (
+            "rail",
+            ColliderShape::Capsule {
+                a: [0., 0., 0.3],
+                b: [0., 0., 0.7],
+                radius: 0.05,
+            },
+        ),
+        (
+            "drum",
+            ColliderShape::Cylinder {
+                center: [0.25, 0., 0.5],
+                radius: 0.08,
+                half_height: 0.12,
+            },
+        ),
+    ] {
+        s.add_obstacle(body(name, shape)).unwrap();
+    }
+    for x in [-0.25, 0., 0.25] {
+        slug(&mut s, Vec3::new(x, 0.17, 0.5), -Vec3::Y);
+    }
+    slug(&mut s, Vec3::new(0.25, 0., 0.72), -Vec3::Z);
+    slug(&mut s, Vec3::new(0.25, 0., 0.28), Vec3::Z);
+    let film = surface(&mut s, 4, 5);
+    let mut touched = [false; 5];
+    for (i, pair) in film.mesh.positions.as_chunks::<2>().0.iter().enumerate() {
+        let id = film.scalars[2].1[2 * i] as usize;
+        let collider = &s.obstacles()[id.min(2)];
+        let (_, d) = collider.evaluate_sdf(pair[1]);
+        assert!((d - 0.00004).abs() < 1e-5, "{} {d}", collider.id);
+        touched[id] |= film.scalars[1].1[2 * i] > 0.25;
+    }
+    assert!(touched.into_iter().all(|v| v));
+}

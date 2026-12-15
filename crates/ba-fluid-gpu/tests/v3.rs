@@ -184,6 +184,18 @@ fn flood(scale: u32) {
 
 #[test]
 fn sealed_twin_leaves_release_without_solid_intrusion() {
+    twin_leaves(false);
+}
+
+// The automatic-receivers example in the README: full spray pool and
+// sticky sliding doors meeting the closed bottom of the domain. A drip
+// sliding under the sill previously reached the dry witness at frame 7.
+#[test]
+fn sticky_moving_leaves_cannot_push_droplets_through_the_floor() {
+    twin_leaves(true);
+}
+
+fn twin_leaves(sticky: bool) {
     let mut s = FluidSession::new();
     let mut domain = DomainConfig {
         resolution: [48, 80, 48],
@@ -202,26 +214,34 @@ fn sealed_twin_leaves_release_without_solid_intrusion() {
         ..Default::default()
     };
     domain.meshing.surface_scale = 2;
-    domain.liquid.whitewater.max_particles = 512;
+    if sticky {
+        domain.liquid.whitewater.lifetime_s = 0.8;
+    } else {
+        domain.liquid.whitewater.max_particles = 512;
+    }
     domain.liquid.whitewater.velocity_threshold = 1.2;
     domain.liquid.whitewater.crest_threshold = 0.08;
     s.init_domain(domain).unwrap();
-    s.add_emitter(source(
+    let mut head = source(
         LiquidEmitterShape::Box {
             min: [-0.45, 0.086, 0.04],
             max: [0.45, 0.80, 0.76],
         },
         [0.0, -1.5, 0.0],
-    ))
-    .unwrap();
+    );
+    if sticky {
+        head.jitter = 0.25;
+    }
+    s.add_emitter(head).unwrap();
     for side in [-1.0, 1.0] {
-        s.add_obstacle(wall(
+        let mut leaf = wall(
             &format!("door{side}"),
             [side * 0.2, 0.0, 0.4],
             [0.2, 0.020, 0.4],
             side * 0.42,
-        ))
-        .unwrap();
+        );
+        leaf.sticky = sticky;
+        s.add_obstacle(leaf).unwrap();
         s.add_obstacle(wall(
             &format!("jamb{side}"),
             [side * 0.5, 0.0, 0.4],
@@ -264,7 +284,7 @@ fn sealed_twin_leaves_release_without_solid_intrusion() {
             .count();
         let s_leaks = ww
             .iter()
-            .filter(|p| solid(p.pos_life[0], p.pos_life[1], p.pos_life[2]))
+            .filter(|p| p.pos_life[2] < 0.0 || solid(p.pos_life[0], p.pos_life[1], p.pos_life[2]))
             .count();
         if s_leaks > 0 {
             eprintln!(

@@ -24,7 +24,7 @@
 //   3: grid_obs_vel vec4<f32>[] (surface velocity.xyz, packed wall material .w)
 
 struct GpuColliderPrim {
-  kind_flags: vec4<u32>,   // kind, flags (bit0=sticky, bit1=moving), pad, pad
+  kind_flags: vec4<u32>,   // kind, flags, keyed, wet chart range
   p0: vec4<f32>,           // center / plane normal / capsule A ; .w = radius
   p1: vec4<f32>,           // box half-extents / capsule B ; .w = plane offset or cylinder half-height
   vel_lin: vec4<f32>,      // vx, vy, vz ; .w = adhesion override (< 0 = domain default)
@@ -37,7 +37,7 @@ struct GpuColliderPrim {
 struct ColliderParams {
   grid_dims: vec4<u32>,     // nx, ny, nz, prim_count
   domain_min_dx: vec4<f32>, // min_x, min_y, min_z, dx
-  flags: vec4<u32>,         // preserve_base_sdf, primitive offset, sweep distance bits, pad
+  flags: vec4<u32>,         // preserve_base_sdf, primitive offset, sweep distance bits, analytic/total chart counts
 };
 
 @group(0) @binding(0) var<uniform> params: ColliderParams;
@@ -350,6 +350,22 @@ struct Contact {
 fn first_hit(p: vec3<f32>, v: vec3<f32>, remaining: f32, skin: f32) -> Contact {
   var hit: Contact;
   hit.time = remaining + 1.0;
+  // A door resting on a domain face has no path underneath it. Include
+  // that face in the same earliest-hit query: waiting for the end clamp
+  // can put the centre on the *underside* of the door's rounded corner.
+  for (var a = 0u; a < 3u; a++) {
+    let upper = v[a] > 0.0;
+    let bit = select(1u, 2u, upper) << (2u * a);
+    if ((sim.bounds_flags.x & bit) == 0u || abs(v[a]) < 1e-8) { continue; }
+    let gap = select(p[a] - sim.domain_min_dx[a], sim.domain_max_inv_dx[a] - p[a], upper) - skin;
+    let t = max(gap, 0.0) / abs(v[a]);
+    if (t <= remaining && t < hit.time) {
+      hit.time = t;
+      hit.gap = min(gap, 0.0);
+      hit.normal = vec3<f32>(0.0);
+      hit.normal[a] = select(1.0, -1.0, upper);
+    }
+  }
   let tol = 1e-4 * params.domain_min_dx.w;
   for (var i = 0u; i < params.grid_dims.w; i++) {
     let prim = prims[params.flags.y + i];
@@ -388,12 +404,17 @@ fn first_hit(p: vec3<f32>, v: vec3<f32>, remaining: f32, skin: f32) -> Contact {
 // First retain the known side of contact if still feasible. Only in a
 // genuinely closing gap search locally for a centre clearing the whole
 // rigid union. This does not delete drops or change their age.
-fn clear_centre(p: vec3<f32>, radius: f32) -> bool {
+fn inside_domain(p: vec3<f32>, radius: f32) -> bool {
   let mask = sim.bounds_flags.x;
   for (var a = 0u; a < 3u; a++) {
     if ((mask & (1u << (2u * a))) != 0u && p[a] < sim.domain_min_dx[a] + radius) { return false; }
     if ((mask & (2u << (2u * a))) != 0u && p[a] > sim.domain_max_inv_dx[a] - radius) { return false; }
   }
+  return true;
+}
+
+fn clear_centre(p: vec3<f32>, radius: f32) -> bool {
+  if (!inside_domain(p, radius)) { return false; }
   for (var i = 0u; i < params.grid_dims.w; i++) {
     if (rigid_sdf(prims[params.flags.y + i], p, 0.0).w < radius) { return false; }
   }
@@ -498,8 +519,8 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, radius: f32, secondary: bool) ->
       for (var i = 0u; i < params.grid_dims.w; i++) {
         let prim = prims[params.flags.y + i];
         let sd = rigid_sdf(prim, p, 0.0);
-        if (params.flags.w > 0u && iter == 0u && sd.w < radius + select(0.42 * dx, 0.04 * dx, secondary)) {
-          deposit(i, prim, p - sd.w * sd.xyz, sd.xyz, secondary);
+        if (prim.kind_flags.w != 0u && iter == 0u && sd.w < radius + select(0.42 * dx, 0.04 * dx, secondary)) {
+          deposit(i, prim, p - sd.w * sd.xyz, sd.xyz, start, secondary);
         }
         if (sd.w < radius) {
           let wall = surface_velocity(prim, p - sd.xyz * sd.w, 0.0);
@@ -509,8 +530,15 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, radius: f32, secondary: bool) ->
         }
       }
       if (!corrected) { break; }
-      if (iter == 3u) { p = resolve_pinch(p, start, radius); }
+      if (iter == 3u || !inside_domain(p, radius)) {
+        p = resolve_pinch(p, start, radius);
+        break;
+      }
     }
+  }
+  if (params.flags.x != 0u && (params.flags.w >> 16u) < (params.flags.w & 65535u)) {
+    let band = radius + select(0.42 * dx, 0.04 * dx, secondary);
+    if (grid_obs_sdf[cell_of(p)].w <= band + dx) { deposit_mesh(p, band, secondary); }
   }
   let speed = length(v);
   if (speed > sim.rheology.w) {
@@ -556,61 +584,155 @@ fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 
-// Optional box-face atlas. Contacts are accumulated throughout the step
-// in the rigid owner's rest coordinates, never in world / screen pixels.
+// Optional bind-space receivers. Each primitive directly addresses its
+// own chart range. Mesh triangles follow the analytic charts in BVH order.
 struct WetChart {
   span: vec4<u32>, // primitive, first texel, width, height
-  origin: vec4<f32>,
-  u: vec4<f32>,    // unit vector and reciprocal pitch
-  v: vec4<f32>,
-  flow: vec4<f32>, // tangential gravity, frame dt, dx
+  origin: vec4<f32>, // .w triangle apex as fraction of the base
+  u: vec4<f32>,      // local U and reciprocal pitch
+  v: vec4<f32>,      // local V and reciprocal pitch
+  flow: vec4<f32>,   // projected gravity, frame dt, pressure dx
+  lo: vec4<f32>,     // mesh subtree bounds and skip link
+  hi: vec4<f32>,     // .w 0 flat, 1 cylindrical, 2 disk
 }
 @group(0) @binding(8) var<storage, read> charts: array<WetChart>;
 @group(0) @binding(9) var<storage, read_write> hits: array<atomic<u32>>;
 @group(0) @binding(10) var<storage, read> previous_film: array<vec4<f32>>;
 @group(0) @binding(11) var<storage, read_write> next_film: array<vec4<f32>>;
 
-fn deposit(i: u32, prim: GpuColliderPrim, point: vec3<f32>, normal: vec3<f32>, secondary: bool) {
-  for (var k = 0u; k < params.flags.w; k++) {
-    let c = charts[k];
-    if (c.span.x != i) { continue; }
-    let n = rotate(prim.rotation, cross(c.u.xyz, c.v.xyz));
-    if (dot(n, normal) < 0.70) { continue; }
-    let local = prim.pivot.xyz + rotate(vec4<f32>(-prim.rotation.xyz, prim.rotation.w),
-                                    point - prim.pivot.xyz - prim.translation.xyz) - c.origin.xyz;
-    let uv = vec2<f32>(dot(local, c.u.xyz) * c.u.w, dot(local, c.v.xyz) * c.v.w);
-    if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(c.span.zw))) { continue; }
-    // Subtexel contact footprint. A hit between four texels must not
-    // turn into a stair-stepped square or a chain of disconnected dots.
-    let centre = uv - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(centre));
-    for (var y = 0; y < 2; y++) {
-      for (var x = 0; x < 2; x++) {
-        let q = base + vec2<i32>(x, y);
-        if (any(q < vec2<i32>(0)) || any(q >= vec2<i32>(c.span.zw))) { continue; }
-        let t = vec2<f32>(q) - centre;
-        let falloff = 1.0 - smoothstep(0.1, 1.3, dot(t, t));
-        let weight = u32(round(falloff * select(255.0, 88.0, secondary)));
-        atomicMax(&hits[c.span.y + u32(q.x) + u32(q.y) * c.span.z], weight);
-      }
+// Evaluate a smooth, swept footprint in texel space. Sampling a moving
+// contact only at substep endpoints left a dashed line on fine receivers.
+// Secondary drops have a smaller, lighter footprint than primary parcels.
+fn splat(c: WetChart, uv: vec2<f32>, travel: vec2<f32>, secondary: bool) {
+  let size = vec2<i32>(c.span.zw);
+  let wrap = c.hi.w == 1.0;
+  if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(size))) { return; }
+  let r = clamp(c.flow.w * select(0.52, 0.20, secondary) * vec2<f32>(c.u.w, c.v.w),
+                vec2<f32>(1.32), vec2<f32>(3.5));
+  let end = uv - vec2<f32>(0.5);
+  let delta = travel * min(1.0, 6.0 / max(length(travel), 1e-5));
+  let line = delta / r;
+  let inv = 1.0 / max(dot(line, line), 1e-6);
+  let lo = vec2<i32>(ceil(min(end, end - delta) - r));
+  let hi = vec2<i32>(floor(max(end, end - delta) + r));
+  for (var y = max(0,lo.y); y <= min(hi.y, size.y-1); y++) {
+    for (var x = lo.x; x <= hi.x; x++) {
+      if (!wrap && (x < 0 || x >= size.x)) { continue; }
+      let q = (end - vec2<f32>(f32(x), f32(y))) / r;
+      let t = q - line * clamp(dot(q,line) * inv, 0.0, 1.0);
+      let falloff = 1.0 - smoothstep(0.035, 1.0, dot(t,t));
+      let weight = u32(round(falloff * select(255.0, 88.0, secondary)));
+      if (weight == 0u) { continue; }
+      let col = u32((x + 2 * size.x) % size.x);
+      atomicMax(&hits[c.span.y + col + u32(y) * c.span.z], weight);
     }
   }
 }
 
-// Thin viscous runoff v = rho h² g_t/(3 mu), positive upwind flux
-// (sum Courant numbers <= 0.9). Hold an independent, slowly drying
-// stain at the contact site; an uncovered wall never goes dry instantly.
+fn deposit(i: u32, prim: GpuColliderPrim, point: vec3<f32>, normal: vec3<f32>,
+           start: vec3<f32>, secondary: bool) {
+  let inv = vec4<f32>(-prim.rotation.xyz, prim.rotation.w);
+  let p = prim.pivot.xyz + rotate(inv, point - prim.pivot.xyz - prim.translation.xyz);
+  let n = rotate(inv, normal);
+  let wall = select(vec3<f32>(0.0), surface_velocity(prim, point, 0.0), prim.kind_flags.z != 0u);
+  let sweep = rotate(inv, point - start - wall * sim.gravity_dt.w);
+  for (var k = prim.kind_flags.w >> 16u; k < (prim.kind_flags.w & 65535u); k++) {
+    let c = charts[k];
+    if (c.span.x != i) { continue; }
+    let d = p - c.origin.xyz;
+    let u = c.u.xyz;
+    let v = c.v.xyz;
+    let pitch = vec2<f32>(c.u.w, c.v.w);
+    if (c.hi.w == 1.0) {
+      // Longitude around a sphere, capsule or cylinder. The rounded
+      // portions use arc length for V so poles don't steal side density.
+      let axial = clamp(dot(n, v), -1.0, 1.0);
+      let cylinder = prim.kind_flags.x == 4u;
+      if (cylinder && abs(axial) > 0.7) { continue; }
+      let angle = atan2(dot(n, cross(v, u)), dot(n, u));
+      let radius = prim.p0.w;
+      let arc = select((1.570796327 + asin(axial) - axial) * radius, 0.0, cylinder);
+      let uv = vec2<f32>(fract(angle / 6.283185307) * f32(c.span.z), (dot(d,v) + arc) * pitch.y);
+      splat(c, uv, vec2<f32>(0.0), secondary);
+    } else {
+      let facing = cross(u, v);
+      if (dot(facing, n) < 0.5) { continue; }
+      var uv = vec2<f32>(dot(d, u), dot(d, v)) * pitch;
+      var travel = vec2<f32>(dot(sweep, u), dot(sweep, v)) * pitch;
+      // Don't paint the airborne part of an impact.
+      if (abs(dot(sweep, facing)) > 0.65 * c.flow.w) { travel = vec2<f32>(0.0); }
+      if (c.hi.w == 2.0) {
+        let half = vec2<f32>(c.span.zw) * 0.5;
+        let a = uv / half - vec2<f32>(1.0);
+        uv = half * (vec2<f32>(1.0) + a * length(a) / max(max(abs(a.x),abs(a.y)), 1e-6));
+        travel = vec2<f32>(0.0);
+      }
+      splat(c, uv, travel, secondary);
+    }
+  }
+}
+
+fn deposit_mesh(p: vec3<f32>, reach: f32, secondary: bool) {
+  let end = params.flags.w & 65535u;
+  var k = params.flags.w >> 16u;
+  while (k < end) {
+    let c = charts[k];
+    if (any(p < c.lo.xyz - vec3<f32>(reach)) || any(p > c.hi.xyz + vec3<f32>(reach))) {
+      k = u32(c.lo.w);
+      continue;
+    }
+    k++;
+    let d = p - c.origin.xyz;
+    let gap = dot(d, cross(c.u.xyz, c.v.xyz));
+    if (gap < -0.01 * c.flow.w || gap > reach) { continue; }
+    // Duffy map: [0,1]² -> (a, b, apex). Invert before depositing so
+    // neither contact nor downhill runs can spill beyond this triangle.
+    let xy = vec2<f32>(dot(d,c.u.xyz)*c.u.w, dot(d,c.v.xyz)*c.v.w);
+    let t = xy.y / f32(c.span.w);
+    let u = (xy.x - t*c.origin.w*f32(c.span.z)) / max(1.0 - t, 1e-6);
+    splat(c, vec2<f32>(u, xy.y), vec2<f32>(0.0), secondary);
+  }
+}
+
+// For viscous runoff v = rho h² g_t/(3 mu), the characteristic
+// speed of the flux h*v is 3*v. Limit the Courant sum to 0.9 at
+// that speed, otherwise the finer grids develop a checkerboard.
 fn runoff(c: WetChart, h: f32) -> vec2<f32> {
   let v = c.flow.xy * (1060.0 / (3.0 * 0.045)) * h * h;
   let courant = abs(v) * c.flow.z * vec2<f32>(c.u.w, c.v.w);
-  return v * min(1.0, 0.90 / max(courant.x + courant.y, 1e-6));
+  return v * min(1.0, 0.30 / max(courant.x + courant.y, 1e-6));
 }
 
-@compute @workgroup_size(8, 8, 1)
+// Variation in retained film belongs to the wall, not the texel index.
+// A physical correlation length makes a wetting lane persist across
+// neighbouring rows. Only a contact can deposit film; gravity advances it.
+fn retention(p: vec2<f32>, seed: u32) -> f32 {
+  let q = vec2<u32>(floor(p));
+  let base = seed + q.x * 747796405u + q.y * 2891336453u;
+  var key = base + vec4<u32>(0u, 747796405u, 2891336453u, 3639132858u);
+  key = ((key >> ((key >> vec4<u32>(28u)) + vec4<u32>(4u))) ^ key) * 277803737u;
+  let values = vec4<f32>((key ^ (key >> vec4<u32>(22u))) >> vec4<u32>(24u)) / 255.0;
+  let f = fract(p);
+  let t = f * f * (vec2<f32>(3.0) - 2.0 * f);
+  let row = mix(values.xz, values.yw, t.x);
+  return mix(row.x, row.y, t.y);
+}
+
+// Flat atlas launch. A max-width × max-height dispatch per chart can
+// spend most of a frame visiting the empty space around thin door edges.
+@compute @workgroup_size(128)
 fn advance_wetting(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let c = charts[gid.z];
-  if (any(gid.xy >= c.span.zw)) { return; }
-  let i = c.span.y + gid.x + gid.y * c.span.z;
+  let i = gid.x;
+  if (i >= arrayLength(&previous_film)) { return; }
+  var lo = 0u;
+  var hi = arrayLength(&charts);
+  while (lo + 1u < hi) {
+    let mid = (lo + hi) / 2u;
+    if (charts[mid].span.y <= i) { lo = mid; } else { hi = mid; }
+  }
+  let c = charts[lo];
+  let index = i - c.span.y;
+  let xy = vec2<u32>(index % c.span.z, index / c.span.z);
   let dt = c.flow.z;
   let old = previous_film[i];
   let speed = runoff(c, old.x);
@@ -618,17 +740,23 @@ fn advance_wetting(@builtin(global_invocation_id) gid: vec3<u32>) {
   var h = old.x * (1.0 - dot(abs(speed) * dt, dx));
   for (var axis = 0u; axis < 2u; axis++) {
     let diff = select(-1, 1, c.flow[axis] < 0.0);
-    let q = i32(gid[axis]) + diff;
+    let q = i32(xy[axis]) + diff;
     if (q < 0 || q >= i32(c.span[axis + 2u])) { continue; }
     let j = u32(i32(i) + diff * select(1, i32(c.span.z), axis == 1u));
     let src = previous_film[j].x;
     h += src * abs(runoff(c, src)[axis]) * dt * dx[axis];
   }
   let contact = f32(atomicExchange(&hits[i], 0u)) / 255.0;
-  var key = i * 747796405u + 2891336453u;
-  key = ((key >> ((key >> 28u) + 4u)) ^ key) * 277803737u;
-  let pin = f32((key ^ (key >> 22u)) >> 24u) / 255.0;
-  h = max(h * exp(-dt * 0.35), contact * (0.0007 + 0.0011 * pin));
+  h *= exp(-dt * 0.35);
+  if (contact > 0.0) {
+    let metres = (vec2<f32>(xy) + vec2<f32>(0.5)) / dx;
+    let scale = vec2<f32>(0.026, mix(0.026, 0.21, abs(c.v.z)));
+    let seed = c.span.x * 1597334677u;
+    let pin = mix(retention(metres / scale, seed),
+                  retention(metres / scale * 2.7, seed + 3049u), 0.32);
+    let depth = mix(0.00016, 0.0018, smoothstep(0.22, 0.80, pin));
+    h = max(h, contact * depth);
+  }
   h = min(h, 0.0025);
   let wet = max(old.w * exp(-0.08 * dt), max(contact, smoothstep(0.00005, 0.0008, h)));
   next_film[i] = vec4<f32>(h, h * runoff(c, h), wet);

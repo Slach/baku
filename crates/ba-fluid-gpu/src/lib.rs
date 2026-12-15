@@ -41,6 +41,7 @@ pub mod config;
 pub mod emitter;
 pub mod error;
 pub mod export;
+mod film_surface;
 pub mod gas_solver;
 pub mod gpu_context;
 pub mod liquid_solver;
@@ -384,7 +385,7 @@ pub fn list_presets_json() -> serde_json::Value {
         "playable_layers": ["liquid","spray","thin_film","shallow_water","wetting"],
         "auto_material":true,
         "usage_rules": [
-            "Use <=25 mm voxels, meshing.surface_scale:2 for sparse half-pitch sheets. Name solid Box faces in receivers for wet trails.",
+            "Use <=25 mm voxels, meshing.surface_scale:2 for sparse half-pitch sheets. Set sticky:true on wettable colliders. receivers:\"auto\" (default) catches wet trails on every face; [] disables.",
             "Collider keyframes: source frame, translation in metres from rest and optional rotation [x,y,z,w]. Inspect the hold, opening, impact and retreat; use dry_witness and scene.overlaps exact:true.",
             "Prefer a high-level scenario preset (wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray, fireball, smoke_plume) with 1 clean emitter instead of stacking many overlapping spheres.",
             "Every emitter must start strictly OUTSIDE solid colliders; overlapping colliders or stacking overlapping emitters fails closed with a fix_hint."

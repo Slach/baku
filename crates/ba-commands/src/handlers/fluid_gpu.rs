@@ -267,7 +267,7 @@ struct GpuFluidPlan {
     output: Output,
     playback: Option<Playback>,
     auto_material: bool,
-    receivers: Vec<ba_fluid_gpu::wetting::Receiver>,
+    receivers: Option<Vec<ba_fluid_gpu::wetting::Receiver>>,
     materials: BTreeMap<Layer, String>,
 }
 
@@ -328,7 +328,6 @@ pub fn run_gpu_fluid_bake(
     let include_velocity = output.include_velocity;
     let layered = thin_film.is_some()
         || shallow_water.is_some()
-        || !receivers.is_empty()
         || colliders.iter().any(|c| !c.keyframes.is_empty())
         || (mode != SolverMode::Gas && domain.liquid.whitewater.enabled);
     // Presets already use solver time (the wall/lake impact fires exactly once
@@ -397,8 +396,15 @@ pub fn run_gpu_fluid_bake(
     for collider in colliders {
         session.add_obstacle(collider).map_err(fluid_error)?;
     }
-    if !receivers.is_empty() {
-        session.set_receivers(&receivers).map_err(fluid_error)?;
+    if let Some(faces) = receivers {
+        session.set_receivers(&faces).map_err(fluid_error)?;
+    } else if mode != SolverMode::Gas
+        && output
+            .layers
+            .as_ref()
+            .is_some_and(|layers| !layers.contains(&Layer::Wetting))
+    {
+        session.set_receivers(&[]).map_err(fluid_error)?;
     }
     if let Some(film_cfg) = thin_film {
         session.attach_thin_film(film_cfg).map_err(fluid_error)?;
@@ -435,7 +441,9 @@ pub fn run_gpu_fluid_bake(
     } else if let Some(playback) = playback {
         playback
     } else if frame_count > 1
-        && (layered || gpu_fluid.get("sequence_dir").is_some_and(Value::is_string))
+        && (layered
+            || layers.contains(&Layer::Wetting)
+            || gpu_fluid.get("sequence_dir").is_some_and(Value::is_string))
     {
         Playback::Keyed
     } else {
@@ -1357,7 +1365,17 @@ fn finish_plan(
         playback,
         materials: option(map, "materials")?.unwrap_or_default(),
         auto_material: option(map, "auto_material")?.unwrap_or(true),
-        receivers: option(map, "receivers")?.unwrap_or_default(),
+        receivers: match get(map, "receivers") {
+            None => None,
+            Some(Value::String(name)) if name == "auto" => None,
+            Some(Value::Array(_)) => option(map, "receivers")?,
+            _ => {
+                return Err(validation(
+                    "Invalid receivers",
+                    "Use receivers: \"auto\" for every sticky face, a list of {collider,face,resolution}, or [] to disable wetting.",
+                ));
+            }
+        },
     })
 }
 
@@ -1521,12 +1539,6 @@ fn tagged_shape(
         },
         None => return Ok(value.clone()),
     };
-    let Some(variant) = canonical_variant(&tag, variants) else {
-        return Err(validation(
-            format!("{key}[{index}]: unknown shape '{tag}'"),
-            format!("Use one of {variants:?} (e.g. \"type\": \"sphere\")."),
-        ));
-    };
     let fields = if friendly {
         let mut fields = shape.clone();
         fields.remove("type");
@@ -1538,6 +1550,24 @@ fn tagged_shape(
             Some(Value::Object(fields)) => fields.clone(),
             Some(_) | None => return Ok(value.clone()),
         }
+    };
+    // The friendly Wall and Mesh spellings map to real solver shapes,
+    // so the visible receiver and collider cannot silently diverge.
+    let alias = if key == "colliders" {
+        match normalize_key(&tag).as_str() {
+            "wall" if fields.contains_key("half_extents") => Some("Box"),
+            "wall" => Some("Plane"),
+            "mesh" => Some("TriangleMesh"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let Some(variant) = alias.or_else(|| canonical_variant(&tag, variants)) else {
+        return Err(validation(
+            format!("{key}[{index}]: unknown shape '{tag}'"),
+            format!("Use one of {variants:?} (e.g. \"type\": \"sphere\")."),
+        ));
     };
     let mut shape = Map::new();
     shape.insert(variant.to_string(), Value::Object(fields));
@@ -2181,5 +2211,33 @@ mod tests {
         ] {
             assert_eq!(validation_error(invalid).code, ErrorCode::ValidationError);
         }
+    }
+
+    #[test]
+    fn automatic_receivers_are_the_default_and_explicit_lists_replace_them() {
+        let wall = json!({"shape":{"type":"wall","normal":[0,0,1],"offset":0},"sticky":true});
+        for cfg in [
+            json!({"colliders":[wall]}),
+            json!({"colliders":[wall],"receivers":"auto","thin_film":true}),
+        ] {
+            let p = plan(cfg).unwrap();
+            assert!(p.receivers.is_none());
+            assert!(matches!(p.colliders[0].shape, ColliderShape::Plane { .. }));
+        }
+        assert!(
+            plan(json!({"receivers":[]}))
+                .unwrap()
+                .receivers
+                .unwrap()
+                .is_empty()
+        );
+        let p = plan(json!({"receivers":[{"collider":"floor","face":"+z","resolution":[80,160]}]}))
+            .unwrap();
+        assert_eq!(p.receivers.unwrap()[0].resolution, [80, 160]);
+        assert!(
+            validation_error(json!({"receivers":"all"}))
+                .message
+                .contains("receivers")
+        );
     }
 }
