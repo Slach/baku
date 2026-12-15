@@ -393,11 +393,7 @@ impl SparseBrickGrid {
     /// `particles_buf`, so a stale count can never read past the buffer. A count of zero still
     /// clears the page table and publishes an empty active-brick list.
     ///
-    /// The shader treats `c2_flags.w` as a bitcast `u32` flag word and only requires it to be
-    /// non-zero. Feed it a **normal** float payload whose bit 0 is set (for example
-    /// `f32::from_bits(0x3F80_0001)`): denormal bit patterns such as `from_bits(1)` are flushed to
-    /// zero by the storage load on some Vulkan and Metal drivers, which would mark every particle
-    /// inactive.
+    /// Only bit zero of the raw `c2_flags.w` word marks a live parcel.
     pub fn encode_update_liquid(
         &self,
         encoder: &mut wgpu::CommandEncoder,

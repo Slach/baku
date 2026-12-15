@@ -1967,7 +1967,7 @@ impl GpuMesher {
             pass.set_bind_group(0, &surface_groups.forward, &[]);
             pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
 
-            if self.config.meshing.anisotropic {
+            if self.config.meshing.anisotropic && self.config.meshing.anisotropic_kr > 1.01 {
                 pass.set_pipeline(&self.accumulate_moments_pipeline);
                 pass.set_bind_group(0, &surface_groups.forward, &[]);
                 pass.dispatch_workgroups(splat_groups.0, splat_groups.1, 1);

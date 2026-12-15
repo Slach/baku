@@ -1097,16 +1097,23 @@ impl GpuGasSolver {
         }
         self.collider_count = prims.len() as u32;
 
-        let (sdf, velocity, any_mesh) = voxelize_triangle_meshes_cpu(&self.domain, colliders);
-        let band_valid =
-            any_mesh && sdf.len() == self.cells as usize && velocity.len() == self.cells as usize;
-        if band_valid {
-            self.queue()
-                .write_buffer(&self.grid.obs_sdf, 0, cast_slice(&sdf));
-            self.queue()
-                .write_buffer(&self.grid.obs_vel, 0, cast_slice(&velocity));
+        self.cpu_band = false;
+        if colliders
+            .iter()
+            .any(|c| c.enabled && matches!(c.shape, ColliderShape::TriangleMesh(_)))
+        {
+            let (sdf, velocity, any_mesh) = voxelize_triangle_meshes_cpu(&self.domain, colliders);
+            let band_valid = any_mesh
+                && sdf.len() == self.cells as usize
+                && velocity.len() == self.cells as usize;
+            if band_valid {
+                self.queue()
+                    .write_buffer(&self.grid.obs_sdf, 0, cast_slice(&sdf));
+                self.queue()
+                    .write_buffer(&self.grid.obs_vel, 0, cast_slice(&velocity));
+            }
+            self.cpu_band = band_valid;
         }
-        self.cpu_band = band_valid;
         self.collider_signature = collider_signature(colliders);
         self.colliders_dirty = true;
         Ok(())
@@ -1615,29 +1622,30 @@ impl GpuGasSolver {
                 cells,
             );
 
-            // 5) Sparse brick activity: clear, mark, compact, dispatch arguments.
-            pass_dispatch(
-                &mut pass,
-                &self.pipelines.sparse_clear,
-                &binds.sparse,
-                bricks,
-            );
-            pass_dispatch(&mut pass, &self.pipelines.sparse_mark, &binds.sparse, aux);
-            pass_dispatch(
-                &mut pass,
-                &self.pipelines.sparse_compact,
-                &binds.sparse,
-                bricks,
-            );
-            pass_dispatch(
-                &mut pass,
-                &self.pipelines.sparse_write_args,
-                &binds.sparse,
-                (1, 1, 1),
-            );
-
-            // 6) Frame statistics (last substep only).
+            // The dense solver never reads export membership. Only
+            // publish the final scalar state, including its overflow bit.
             if substep + 1 == substeps {
+                pass_dispatch(
+                    &mut pass,
+                    &self.pipelines.sparse_clear,
+                    &binds.sparse,
+                    bricks,
+                );
+                pass_dispatch(&mut pass, &self.pipelines.sparse_mark, &binds.sparse, aux);
+                pass_dispatch(
+                    &mut pass,
+                    &self.pipelines.sparse_compact,
+                    &binds.sparse,
+                    bricks,
+                );
+                pass_dispatch(
+                    &mut pass,
+                    &self.pipelines.sparse_write_args,
+                    &binds.sparse,
+                    (1, 1, 1),
+                );
+
+                // 6) Frame statistics (last substep only).
                 pass_dispatch(&mut pass, &self.pipelines.reduce_stats, &binds.stats, aux);
             }
 

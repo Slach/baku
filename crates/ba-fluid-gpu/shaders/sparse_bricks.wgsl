@@ -53,7 +53,7 @@
 // ---------------------------------------------------------------------------
 // data_in layout
 //   Liquid: data_in[pid * stride + 0].xyz = position of particle pid
-//           data_in[pid * stride + 4].w   = c2_flags.w (nonzero => active)
+//           data_in[pid * stride + 4].w   = c2_flags.w (bit zero => active)
 //   Gas:    data_in[cell] = (density, temperature_k, fuel, flame)
 //
 // ---------------------------------------------------------------------------
@@ -88,7 +88,7 @@ const DEFAULT_GAS_THRESH: f32     = 0.01;   // density / fuel / flame cutoff
 const GAS_TEMP_THRESH: f32        = 315.0;  // kelvin, roughly 42 C
 const OVERFLOW_ACTIVE_BRICKS: u32 = 4u;     // counters[5] bit: active pool full
 const FLAG_MARK: u32              = 1u;     // brick_flags[]: brick is active
-const FLAG_MAGNITUDE_MASK: u32    = 0x7fffffffu;
+const PARTICLE_ALIVE: u32 = 1u;
 
 struct GpuSparseParams {
     grid_dims: vec4<u32>,          // nx, ny, nz, particle_count
@@ -203,8 +203,9 @@ fn clear_bricks(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
     }
 
     if (b == 0u) {
-        if (arrayLength(&counters) > 4u) {
+        if (arrayLength(&counters) > 5u) {
             atomicStore(&counters[4], 0u);
+            atomicAnd(&counters[5], ~OVERFLOW_ACTIVE_BRICKS);
         }
     }
 }
@@ -237,7 +238,7 @@ fn mark_liquid_bricks(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
         if (base + 4u < data_len) {
             let pos = data_in[base].xyz;
             let flags = data_in[base + 4u].w;
-            let is_active = (bitcast<u32>(flags) & FLAG_MAGNITUDE_MASK) != 0u;
+            let is_active = (bitcast<u32>(flags) & PARTICLE_ALIVE) != 0u;
 
             if (is_active) {
                 let rel = (pos - origin) * inv_dx;

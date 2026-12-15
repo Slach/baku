@@ -296,6 +296,16 @@ impl GpuContext {
     ///   fails, the mapping fails or is rejected, or the GPU does not complete
     ///   the copy within the internal read-back timeout.
     pub fn read_buffer_bytes(&self, src: &wgpu::Buffer, size: u64) -> FluidResult<Vec<u8>> {
+        self.with_buffer_bytes(src, size, |view| Ok(view.to_vec()))
+    }
+
+    /// Consume the mapped view before releasing the staging allocation.
+    pub(crate) fn with_buffer_bytes<T>(
+        &self,
+        src: &wgpu::Buffer,
+        size: u64,
+        decode: impl FnOnce(&[u8]) -> FluidResult<T>,
+    ) -> FluidResult<T> {
         if !src.usage().contains(wgpu::BufferUsages::COPY_SRC) {
             return Err(FluidError::GpuExecution(format!(
                 "read-back source buffer was not created with BufferUsages::COPY_SRC (usage: {:?})",
@@ -318,7 +328,7 @@ impl GpuContext {
         let copy_size =
             align_down(requested.saturating_add(alignment - 1)).min(align_down(source_size));
         if copy_size == 0 {
-            return Ok(Vec::new());
+            return decode(&[]);
         }
 
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -392,11 +402,10 @@ impl GpuContext {
                 "mapped range of {copy_size} bytes was unavailable: {error}"
             ))
         })?;
-        let mut bytes = view.to_vec();
+        let result = decode(&view[..output_len.min(view.len())]);
         drop(view);
         staging.unmap();
-        bytes.truncate(output_len);
-        Ok(bytes)
+        result
     }
 
     /// Blocking, type-checked read-back of `count` `Pod` elements from `src`.

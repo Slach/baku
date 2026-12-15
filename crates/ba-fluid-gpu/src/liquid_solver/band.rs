@@ -33,6 +33,7 @@ pub(super) struct Band {
     couple: wgpu::ComputePipeline,
     transport: wgpu::ComputePipeline,
     finish: wgpu::ComputePipeline,
+    commit: wgpu::ComputePipeline,
     even: wgpu::ComputePipeline,
     odd: wgpu::ComputePipeline,
     merge: wgpu::ComputePipeline,
@@ -55,6 +56,7 @@ impl Band {
         particles: &wgpu::Buffer,
         count: u32,
         cap: u32,
+        mixed: bool,
     ) -> FluidResult<Self> {
         let device = &ctx.device;
         let storage = wgpu::BufferUsages::STORAGE
@@ -94,7 +96,7 @@ impl Band {
             label: Some("liquid band"),
             layout: &layout,
             entries: &[
-                uniform_binding(0, &params, 0, params.size()),
+                ranged_binding(0, &params, 0, params.size()),
                 storage_binding(1, particles),
                 storage_binding(2, &grid.vel),
                 storage_binding(3, &grid.fixed),
@@ -119,7 +121,15 @@ impl Band {
             params,
             bind,
             count,
-            couple: build("couple_grid")?,
+            couple: specialized(
+                device,
+                "couple_grid",
+                &pipeline,
+                &module,
+                "couple_grid",
+                &[("PHASES", f64::from(mixed))],
+            )?,
+            commit: build("commit_transport")?,
             transport: build("transport_grid")?,
             finish: build("finish_transport")?,
             even: build("depth_even")?,
@@ -160,7 +170,7 @@ impl Band {
             flat_groups(self.count, 128),
         );
     }
-    pub(super) fn advect(&self, pass: &mut wgpu::ComputePass<'_>) {
+    pub(super) fn advect(&self, pass: &mut wgpu::ComputePass<'_>, last: bool) {
         let cells = flat_groups(self.count, 128);
         dispatch(
             pass,
@@ -169,7 +179,13 @@ impl Band {
             &self.bind,
             cells,
         );
-        dispatch(pass, "interior volume", &self.finish, &self.bind, cells);
+        dispatch(
+            pass,
+            "interior volume",
+            if last { &self.finish } else { &self.commit },
+            &self.bind,
+            cells,
+        );
     }
     pub(super) fn rebalance(&self, pass: &mut wgpu::ComputePass<'_>, n: u32) {
         let cells = flat_groups(self.count, 128);

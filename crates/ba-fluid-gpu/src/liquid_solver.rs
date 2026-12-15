@@ -164,6 +164,7 @@ struct LiquidLayouts {
 struct SecondaryPipelines {
     whitewater: wgpu::ComputePipeline,
     cluster_clear: wgpu::ComputePipeline,
+    history_clear: wgpu::ComputePipeline,
     cluster_deposit: wgpu::ComputePipeline,
     splat_history: wgpu::ComputePipeline,
     gather_history: wgpu::ComputePipeline,
@@ -220,8 +221,6 @@ struct GridBuffers {
     vel_rhs: wgpu::Buffer,
     /// Pressure in pascals (`f32` per cell).
     pressure: wgpu::Buffer,
-    /// Packed minus/plus open areas, inverse diagonal and RHS.
-    stencil: wgpu::Buffer,
     /// Active tile indices by parity and two indirect dispatch commands.
     tiles: wgpu::Buffer,
     tile_args: wgpu::Buffer,
@@ -460,10 +459,11 @@ impl GpuLiquidSolver {
         };
         let whitewater_elements = whitewater_capacity;
         if whitewater_capacity > 0 {
-            check_workgroups(
+            check_workgroups_2d(
                 u64::from(whitewater_elements),
                 "liquid whitewater capacity",
                 max_workgroups,
+                WORKGROUP_SIZE,
             )?;
         }
 
@@ -526,7 +526,7 @@ impl GpuLiquidSolver {
             .saturating_add(texels * 36 + chart_bytes)
             .saturating_add(face_vec_bytes.saturating_mul(3))
             .saturating_add(cell_vec_bytes.saturating_mul(2))
-            .saturating_add(cell_scalar_bytes + cell_vec_bytes + tile_bytes + 32)
+            .saturating_add(cell_scalar_bytes + tile_bytes + 32)
             .saturating_add(particle_bytes)
             .saturating_add(scratch_bytes)
             .saturating_add(key_bytes)
@@ -569,7 +569,6 @@ impl GpuLiquidSolver {
             wet_hits: make("wetting contact", texels * 4, storage)?,
             wet_state: make("wetting state", texels * 16, storage)?,
             wet_next: make("wetting runoff", texels * 16, storage)?,
-            stencil: make("ba-fluid pressure coefficients", cell_vec_bytes, storage)?,
             tiles: make("ba-fluid active pressure tiles", tile_bytes, storage)?,
             tile_args: make(
                 "ba-fluid tile dispatch",
@@ -659,6 +658,7 @@ impl GpuLiquidSolver {
                 &particles,
                 cells,
                 max_particles,
+                palette.mixed(),
             )?)
         } else {
             None
@@ -806,9 +806,7 @@ impl GpuLiquidSolver {
             }
         }
         self.cpu_band = band_valid;
-        self.animated = colliders
-            .iter()
-            .any(|c| c.enabled && !c.keyframes.is_empty());
+        self.animated = colliders.iter().any(|c| c.enabled && c.keyframes.len() > 1);
         if self.cpu_band && self.animated {
             let bytes = self.grid.obs_sdf.size();
             let requested_bytes = self.resident_bytes + 2 * bytes;
@@ -1092,7 +1090,9 @@ impl GpuLiquidSolver {
     ///
     /// [`FluidError::GpuExecution`] when the buffer cannot be mapped.
     pub fn read_whitewater(&self) -> FluidResult<Vec<GpuWhitewater>> {
-        Ok(self.live_drops()?.map(|p| p.drop).collect())
+        let mut points = Vec::with_capacity(self.last_stats.whitewater_count as usize);
+        self.visit_drops(|p| points.push(p.drop))?;
+        Ok(points)
     }
 
     fn radius_limit(&self) -> f32 {
@@ -1155,33 +1155,36 @@ impl GpuLiquidSolver {
         })
     }
 
-    fn live_drops(&self) -> FluidResult<impl Iterator<Item = TrackedDrop>> {
-        let count = if self.last_stats.whitewater_count == 0 {
-            0
-        } else {
-            self.whitewater_capacity as usize
-        };
-        let values = if count == 0 {
-            vec![]
-        } else {
-            self.ctx
-                .read_buffer_typed::<PackedDrop>(&self.whitewater, count)?
-        };
-        Ok(values
-            .into_iter()
-            .enumerate()
-            .filter_map(|(slot, p)| self.unpack_drop(slot, p)))
+    // A slot index is part of the public identity. Scan the full mapped
+    // capacity in order: a live count is only a reservation hint.
+    fn visit_drops(&self, mut visit: impl FnMut(TrackedDrop)) -> FluidResult<()> {
+        if self.last_stats.whitewater_count == 0 {
+            return Ok(());
+        }
+        self.ctx
+            .with_buffer_bytes(&self.whitewater, self.whitewater.size(), |bytes| {
+                let pool = bytemuck::try_cast_slice::<u8, PackedDrop>(bytes).map_err(|e| {
+                    FluidError::GpuExecution(format!("invalid mapped whitewater: {e}"))
+                })?;
+                for (slot, &raw) in pool.iter().enumerate() {
+                    if let Some(p) = self.unpack_drop(slot, raw) {
+                        visit(p);
+                    }
+                }
+                Ok(())
+            })
     }
 
     pub(crate) fn optical_drops(
         &self,
     ) -> FluidResult<(Vec<GpuWhitewater>, crate::sequence::PointFields)> {
-        let mut points = Vec::new();
-        let mut fog = Vec::new();
-        let mut film = Vec::new();
-        let mut limit = Vec::new();
+        let n = self.last_stats.whitewater_count as usize;
+        let mut points = Vec::with_capacity(n);
+        let mut fog = Vec::with_capacity(n);
+        let mut film = Vec::with_capacity(n);
+        let mut limit = Vec::with_capacity(n);
         let pitch = self.liquid.foam.voxel_pitch(self.dx);
-        for p in self.live_drops()? {
+        self.visit_drops(|p| {
             let [coverage, gap, envelope, fraction] = p.optical;
             let r = p.drop.meta[0];
             // Leave space for trilinear reconstruction beyond active VDB
@@ -1197,7 +1200,7 @@ impl GpuLiquidSolver {
             film.push((r * envelope * (1. - 0.10 * dense * fraction)).min(clear));
             limit.push(clear);
             points.push(p.drop);
-        }
+        })?;
         Ok((
             points,
             vec![
@@ -1615,18 +1618,18 @@ impl GpuLiquidSolver {
             self.face_dims[2].max(1),
         );
         let particles = flat_groups(self.particle_count, GRID_WORKGROUP_SIZE);
-        let cluster_groups = flat_groups(
-            self.dims
-                .map(|d| d.next_multiple_of(2))
-                .into_iter()
-                .product(),
-            128,
-        );
-        let whitewater = (
-            self.whitewater_capacity.div_ceil(WORKGROUP_SIZE).max(1),
-            1,
-            1,
-        );
+        let cluster_groups = if self.liquid.uses_foam() {
+            flat_groups(
+                self.dims
+                    .map(|d| d.next_multiple_of(2))
+                    .into_iter()
+                    .product(),
+                128,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        let whitewater = flat_groups(self.whitewater_capacity, WORKGROUP_SIZE);
 
         if let Some(band) = &self.band {
             encoder.clear_buffer(&band.stats, 0, None);
@@ -1753,7 +1756,7 @@ impl GpuLiquidSolver {
 
             self.project(&mut pass);
             if let Some(band) = &self.band {
-                band.advect(&mut pass);
+                band.advect(&mut pass, substep + 1 == substeps);
             }
 
             dispatch(
@@ -1839,7 +1842,7 @@ impl GpuLiquidSolver {
                 dispatch(
                     &mut pass,
                     "clear optical grid",
-                    &sec.cluster_clear,
+                    &sec.history_clear,
                     bind,
                     cluster_groups,
                 );
@@ -2083,8 +2086,8 @@ fn storage_binding<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGrou
     }
 }
 
-/// Bind-group entry for one exact-size uniform slot.
-fn uniform_binding<'a>(
+/// A single uniform slot or a bounded range of aliased storage.
+fn ranged_binding<'a>(
     binding: u32,
     buffer: &'a wgpu::Buffer,
     offset: u64,
@@ -2147,18 +2150,6 @@ fn check_storage_buffers(ctx: &GpuContext) -> FluidResult<()> {
         )));
     }
     Ok(())
-}
-
-/// Converts an item count into a checked one-dimensional dispatch size.
-fn check_workgroups(items: u64, what: &str, max_workgroups: u32) -> FluidResult<u32> {
-    let groups = items.div_ceil(u64::from(WORKGROUP_SIZE)).max(1);
-    if groups > u64::from(max_workgroups) {
-        return Err(FluidError::InvalidConfig(format!(
-            "{what} pass needs {groups} workgroups but the device allows \
-             {max_workgroups} per dispatch dimension"
-        )));
-    }
-    Ok(u32::try_from(groups).unwrap_or(max_workgroups))
 }
 
 /// Converts an item count into a checked 2D dispatch size `(x, y)`.
@@ -2796,6 +2787,13 @@ fn create_pipelines(
                     &whitewater_module,
                     "spawn_whitewater",
                 )?,
+                history_clear: build_pipeline(
+                    device,
+                    "clear film history",
+                    &whitewater_layout,
+                    &whitewater_module,
+                    "clear_history",
+                )?,
                 cluster_clear: build_pipeline(
                     device,
                     "clear clusters",
@@ -2888,7 +2886,7 @@ fn create_bindings(
                 label: Some("ba-fluid-gpu liquid grid bind"),
                 layout: &layouts.grid,
                 entries: &[
-                    uniform_binding(0, &buffers.uniforms.sim, offset, sim_size),
+                    ranged_binding(0, &buffers.uniforms.sim, offset, sim_size),
                     storage_binding(1, &buffers.grid.fixed),
                     storage_binding(2, &buffers.grid.vel),
                     storage_binding(3, &buffers.grid.vel_prev),
@@ -2906,7 +2904,7 @@ fn create_bindings(
                     label: Some("ba-fluid-gpu liquid p2g bind"),
                     layout: &layouts.p2g,
                     entries: &[
-                        uniform_binding(0, &buffers.uniforms.sim, offset, sim_size),
+                        ranged_binding(0, &buffers.uniforms.sim, offset, sim_size),
                         storage_binding(1, buffers.particles),
                         storage_binding(2, &buffers.grid.fixed),
                         storage_binding(3, &buffers.grid.obs_sdf),
@@ -2916,7 +2914,7 @@ fn create_bindings(
                     label: Some("ba-fluid-gpu liquid g2p bind"),
                     layout: &layouts.g2p,
                     entries: &[
-                        uniform_binding(0, &buffers.uniforms.sim, offset, sim_size),
+                        ranged_binding(0, &buffers.uniforms.sim, offset, sim_size),
                         storage_binding(1, buffers.particles),
                         storage_binding(2, &buffers.grid.vel),
                         storage_binding(3, &buffers.grid.vel_prev),
@@ -2931,7 +2929,7 @@ fn create_bindings(
                         label: Some("ba-fluid-gpu liquid whitewater bind"),
                         layout: &layouts.whitewater,
                         entries: &[
-                            uniform_binding(0, &buffers.uniforms.sim, offset, sim_size),
+                            ranged_binding(0, &buffers.uniforms.sim, offset, sim_size),
                             storage_binding(1, buffers.whitewater),
                             storage_binding(2, &buffers.grid.vel),
                             storage_binding(3, buffers.particles),
@@ -2949,7 +2947,7 @@ fn create_bindings(
             label: Some("ba-fluid-gpu liquid pressure bind"),
             layout: &layouts.pressure,
             entries: &[
-                uniform_binding(
+                ranged_binding(
                     0,
                     &buffers.uniforms.pressure,
                     u64::from(parity) * buffers.stride,
@@ -2957,7 +2955,10 @@ fn create_bindings(
                 ),
                 storage_binding(1, &buffers.grid.vel),
                 storage_binding(2, &buffers.grid.pressure),
-                storage_binding(7, &buffers.grid.stencil),
+                // Pressure runs after the last viscosity scratch read.
+                // Only the first 16N of the 32F-byte prefix is overwritten;
+                // the composition election tail at 32F survives until G2P.
+                ranged_binding(7, &buffers.grid.fixed, 0, buffers.grid.obs_sdf.size()),
                 storage_binding(8, &buffers.grid.tiles),
                 storage_binding(4, &buffers.grid.obs_sdf),
                 storage_binding(5, &buffers.grid.obs_vel),
@@ -2981,7 +2982,7 @@ fn create_bindings(
             label: Some("ba-fluid-gpu liquid sort bind"),
             layout: &layouts.sort,
             entries: &[
-                uniform_binding(
+                ranged_binding(
                     0,
                     &buffers.uniforms.sort,
                     u64::from(slot) * buffers.stride,
@@ -3000,7 +3001,7 @@ fn create_bindings(
                 label: Some("ba-fluid-gpu liquid collider bind"),
                 layout: &layouts.collider,
                 entries: &[
-                    uniform_binding(
+                    ranged_binding(
                         0,
                         &buffers.uniforms.collider,
                         u64::from(substep) * buffers.stride,
@@ -3009,7 +3010,7 @@ fn create_bindings(
                     storage_binding(1, buffers.collider_prims),
                     storage_binding(2, &buffers.grid.obs_sdf),
                     storage_binding(3, &buffers.grid.obs_vel),
-                    uniform_binding(
+                    ranged_binding(
                         4,
                         &buffers.uniforms.sim,
                         u64::from(substep) * 3 * buffers.stride,

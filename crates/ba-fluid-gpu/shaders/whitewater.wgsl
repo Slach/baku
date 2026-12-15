@@ -65,15 +65,16 @@ fn unpack_site(bits: u32) -> vec3<f32> {
 }
 
 @compute @workgroup_size(64)
-fn deposit_clusters(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (gid.x >= u32(params.whitewater_cfg.w)) { return; }
-  let w = whitewater[gid.x];
+fn deposit_clusters(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_workgroups) nwg:vec3<u32>){
+  let index=gid.x+gid.y*64u*nwg.x;
+  if (index >= u32(params.whitewater_cfg.w)) { return; }
+  let w = whitewater[index];
   if (!drop_live(w) || drop_kind(w)!=1.0) { return; }
   let inv = params.domain_max_inv_dx.w;
   let g = drop_cell(w,params.grid_dims.xyz);
   let c = min(vec3<u32>(g),params.grid_dims.xyz-vec3<u32>(1u));
   let p = vec3<u32>(clamp((g-vec3<f32>(c))*128.0,vec3<f32>(0.0),vec3<f32>(127.0)));
-  let h = hash32(gid.x);
+  let h = hash32(index);
   let r = u32(clamp(round(drop_radius(w,radius_limit())*inv*160.0),1.0,63.0));
   let packed = p.x | (p.y<<7u) | (p.z<<14u) | (r<<21u) | (h & 0xf8000000u);
   let base = cluster_index(c);
@@ -167,8 +168,9 @@ fn hash32(n: u32) -> u32 {
 // Kick and retire before allocating any births. A tracked record remains in
 // the same slot through spray -> entrained bubble -> surface foam transitions.
 @compute @workgroup_size(64)
-fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let slot = gid.x;
+fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_workgroups) nwg:vec3<u32>){
+  let index=gid.x+gid.y*64u*nwg.x;
+  let slot = index;
   if (slot >= u32(params.whitewater_cfg.w)) { return; }
   let dt = params.gravity_dt.w;
   let w = whitewater[slot];
@@ -303,20 +305,22 @@ fn nth_set(bits: u32, n: u32) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn spawn_whitewater(@builtin(global_invocation_id) gid: vec3<u32>,
+fn spawn_whitewater(
                     @builtin(local_invocation_index) lane: u32,
                     @builtin(workgroup_id) group:vec3<u32>,
                     @builtin(num_workgroups) groups: vec3<u32>) {
   let cap = u32(params.whitewater_cfg.w);
   let count = params.grid_dims.w;
-  if (group.x*64u>=count){return;}
+  let block=group.x+group.y*groups.x;
+  let blocks=(cap+63u)/64u;
+  if (block>=blocks || block*64u>=count){return;}
   let tick = hash32(params.bounds_flags.z * 2891336453u + (params.bounds_flags.y & 65535u) * 277803737u);
   // When fewer primaries than slots submit births, the same blocks
   // can saturate while other blocks never see a request. Rotate the
   // vacancy ballot after a rejection. Never move a live record.
-  var base=group.x*64u;
+  var base=block*64u;
   if((params.bounds_flags.x&512u)!=0u && count<cap){
-    base=64u*((group.x+tick%groups.x)%groups.x);
+    base=64u*((block+tick%blocks)%blocks);
   }
   let word = lane / 32u;
   let bit = 1u << (lane & 31u);
@@ -326,10 +330,10 @@ fn spawn_whitewater(@builtin(global_invocation_id) gid: vec3<u32>,
   let free1 = atomicLoad(&vacancies[1]);
   let available = countOneBits(free0) + countOneBits(free1);
   var used = 0u;
-  for (var start = 0u; start < count; start += groups.x * 64u) {
+  for (var start = 0u; start < count; start += blocks * 64u) {
     if (lane < 2u) { atomicStore(&requests[lane], 0u); }
     workgroupBarrier();
-    let i = start + gid.x;
+    let i = start + block*64u+lane;
     let pid = (i + tick % count) % count;
     let wants = i < count && (bitcast<u32>(particles[pid].c2_flags.w) & 5u) == 5u;
     if (wants) { atomicOr(&requests[word], bit); }
@@ -400,16 +404,25 @@ fn spawn_whitewater(@builtin(global_invocation_id) gid: vec3<u32>,
 // along each swept trajectory, then reconstruct on the *new* lattice.
 // The three accumulators hold projected area, history and carrier weight.
 // No Eulerian trails remain when a sheet moves or a wall closes.
+@compute @workgroup_size(128)
+fn clear_history(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgroups) ng:vec3<u32>){
+  let i=gid.x+gid.y*128u*ng.x;
+  let n=(params.grid_dims.xyz+1u)&vec3<u32>(0xfffffffeu);
+  if(i>=n.x*n.y*n.z){return;}
+  for(var j=0u;j<3u;j++){atomicStore(&population[3u*i+j],0u);}
+}
+
 fn stencil(g:vec3<f32>, k:u32)->vec2<u32>{
   let o = vec3<u32>(k&1u,(k>>1u)&1u,k>>2u);
   let c = vec3<u32>(clamp(floor(g)+vec3<f32>(o),vec3<f32>(0.0),vec3<f32>(params.grid_dims.xyz)-1.0));
   let w = select(1.0-fract(g),fract(g),o!=vec3<u32>(0u));
-  return vec2<u32>(cluster_index(c),u32(round(w.x*w.y*w.z*4096.0)));
+  return vec2<u32>(3u*(cluster_index(c)/8u),u32(round(w.x*w.y*w.z*4096.0)));
 }
 
 @compute @workgroup_size(64)
-fn splat_history(@builtin(global_invocation_id) gid:vec3<u32>){
-  let i=gid.x;
+fn splat_history(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_workgroups) nwg:vec3<u32>){
+  let index=gid.x+gid.y*64u*nwg.x;
+  let i=index;
   if (i>=u32(params.whitewater_cfg.w)){return;}
   let w=whitewater[i];
   if (!drop_live(w)){return;}
@@ -434,8 +447,9 @@ fn splat_history(@builtin(global_invocation_id) gid:vec3<u32>){
 }
 
 @compute @workgroup_size(64)
-fn gather_history(@builtin(global_invocation_id) gid:vec3<u32>){
-  let i=gid.x;
+fn gather_history(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_workgroups) nwg:vec3<u32>){
+  let index=gid.x+gid.y*64u*nwg.x;
+  let i=index;
   if (i>=u32(params.whitewater_cfg.w)){return;}
   let w=whitewater[i];
   if (!drop_live(w) || drop_fraction(w)==0.0){return;}

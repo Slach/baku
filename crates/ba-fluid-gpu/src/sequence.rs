@@ -439,6 +439,8 @@ pub struct Sequence {
     /// Per-phase scattering is enabled by a phase subsurface override.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub phase_sss: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    embedded_ballistic: bool,
     /// Frozen foam generator settings when foam is enabled under whitewater.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foam: Option<crate::FoamConfig>,
@@ -570,6 +572,7 @@ impl Sequence {
         .map_err(|e| invalid(e.to_string()))?;
         let optics = (domain.mode != SolverMode::Gas)
             .then(|| crate::LiquidRecipe::from_domain(domain).optics);
+        let cache_only = output.no_mesh;
         let seq = Self {
             version: VERSION,
             recipe: recipe.finalize().to_hex().to_string(),
@@ -589,6 +592,7 @@ impl Sequence {
             receivers: receivers.to_vec(),
             mixed,
             phase_sss: palette.phase_sss,
+            embedded_ballistic: domain.liquid.uses_whitewater() && foam.is_none() && cache_only,
             foam,
             layers,
         };
@@ -1080,12 +1084,19 @@ impl Sequence {
         Ok(())
     }
 
-    /// `v1` stored spray at the end of each liquid frame; expose it to
-    /// native playback without rewriting an old signed manifest.
+    /// v1 stored spray at the end of the liquid payload. A v8 ballistic
+    /// take predating the explicit flag can only have a header and drops
+    /// in no-mesh mode. Load still authenticates and decodes the payload.
     pub fn embedded_spray(&self) -> bool {
-        (self.version == 1 || (self.output.no_mesh && (self.version < 6 || self.foam.is_some())))
-            && self.layers.contains_key(&Layer::Liquid)
-            && !self.layers.contains_key(&Layer::Spray)
+        let Some(track) = self.layers.get(&Layer::Liquid) else {
+            return false;
+        };
+        let embedded = self.version < 6
+            || self.foam.is_some()
+            || self.embedded_ballistic
+            || track.iter().any(|s| s.bytes > export::BFLUID_HEADER_LEN);
+        !self.layers.contains_key(&Layer::Spray)
+            && (self.version == 1 || (self.output.no_mesh && embedded))
     }
 
     /// Seek without stepping the solver. An explicitly empty sample is a real

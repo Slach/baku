@@ -80,7 +80,7 @@ impl GpuLiquidSolver {
             label: Some("optical transfer"),
             layout: &opt.layout,
             entries: &[
-                uniform_binding(0, &self.uniforms.sim, 0, 80),
+                ranged_binding(0, &self.uniforms.sim, 0, 80),
                 storage_binding(1, &self.particles),
                 storage_binding(2, &self.whitewater),
                 storage_binding(3, &grid.obs_sdf),
@@ -206,12 +206,17 @@ impl GpuLiquidSolver {
                         }));
                     } else {
                         let component = i - channels;
-                        column.extend(
-                            data.iter()
-                                .skip(usize::from(mixed))
-                                .step_by(stride)
-                                .map(|v| v[component]),
-                        );
+                        column.extend(data.iter().skip(usize::from(mixed)).step_by(stride).map(
+                            |v| {
+                                if component == 2 {
+                                    // Independent fixed-point rounding of area and
+                                    // its age moment can overshoot on faint tails.
+                                    v[2].clamp(0., self.drop_time.clamp(0., 60.))
+                                } else {
+                                    v[component]
+                                }
+                            },
+                        ));
                     }
                 }
             })?;

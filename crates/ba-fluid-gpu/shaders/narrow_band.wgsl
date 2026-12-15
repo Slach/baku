@@ -1,3 +1,4 @@
+override PHASES: bool = true;
 // Narrow-band APIC/FLIP: shared pressure grid, disjoint volume ownership.
 // One liquid cell = 196608 quanta (exact for 1/2/3/4/6/8/12/16 PPC).
 // No float atomics, subgroup assumptions or 64-bit arithmetic.
@@ -79,7 +80,7 @@ fn couple_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   let q=i32(round(f32(units)*P2G/UNIT));
   let k=8u*face(c);
   atomicAdd(&fixed_grid[k+6u],q);
-  atomicAdd(&fixed_grid[k+7u],q);
+  if (PHASES) { atomicAdd(&fixed_grid[k+7u],q); }
   for (var a=0u;a<3u;a++) {
     for (var side=0u;side<2u;side++) {
       let f=c+side*axis(a);
@@ -141,6 +142,13 @@ fn transport_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wo
   atomicAdd(&cells[i].incoming,rest);
 }
 
+// Only the last substep seeds the erosion stencil.
+@compute @workgroup_size(128)
+fn commit_transport(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+  let i=at(gid,ng);
+  if (i>=arrayLength(&cells)) {return;}
+  atomicStore(&cells[i].volume,atomicExchange(&cells[i].incoming,0u));
+}
 @compute @workgroup_size(128)
 fn finish_transport(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
   let i=at(gid,ng);

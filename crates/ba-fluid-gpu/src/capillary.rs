@@ -506,7 +506,7 @@ impl Sheet {
                 &w.groups[usize::from(!a) * 2 + w.phase],
                 &[step * POSE_STRIDE],
             );
-            pass.dispatch_workgroups(wg, 1, 1);
+            dispatch_sheet(pass, wg);
         }
     }
     pub fn advance(&mut self, pass: &mut wgpu::ComputePass<'_>, a: bool, wg: u32, step: u32) {
@@ -526,9 +526,9 @@ impl Sheet {
                     &w.groups[usize::from(!a) * 2 + w.phase],
                     &[step * POSE_STRIDE],
                 );
-                pass.dispatch_workgroups(wg, 1, 1);
+                dispatch_sheet(pass, wg);
                 pass.set_pipeline(&w.advance);
-                pass.dispatch_workgroups(wg, 1, 1);
+                dispatch_sheet(pass, wg);
                 w.phase = 1 - w.phase;
             }
         }
@@ -671,4 +671,11 @@ pub(crate) fn surface(
     s.scalars.push(("bed", bed));
     s.mesh.extract_ms = started.elapsed().as_secs_f64() * 1000.;
     s
+}
+
+// 4096² cells at 128 lanes require 131072 groups. All sheet entry
+// points flatten the two-dimensional launch and guard their tail.
+pub(crate) fn dispatch_sheet(pass: &mut wgpu::ComputePass<'_>, groups: u32) {
+    let rows = groups.div_ceil(65535).max(1);
+    pass.dispatch_workgroups(groups.div_ceil(rows), rows, 1);
 }

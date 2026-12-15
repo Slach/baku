@@ -183,7 +183,7 @@ fn clear_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   atomicStore(&grid_fixed[b + 4u], 0);
   atomicStore(&grid_fixed[b + 5u], 0);
   atomicStore(&grid_fixed[b + 6u], 0);
-  atomicStore(&grid_fixed[b + 7u], 0);
+  if (PHASES) { atomicStore(&grid_fixed[b + 7u], 0); }
 }
 
 // -----------------------------------------------------------------------------
@@ -320,7 +320,7 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
           let b = fi * 8u;
           atomicAdd(&grid_fixed[b + 6u], i32(clamp(round(m_norm * w3 * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT)));
           let vol = i32(clamp(round(v_norm * w3 * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT));
-          atomicAdd(&grid_fixed[b + 7u], vol);
+          if (PHASES) { atomicAdd(&grid_fixed[b + 7u], vol); }
           if ((PHASES && params.densities.x > 0.0) && vol > 0) {
             let j = material_offset(fi);
             let partial = vec3<i32>(round(fractions * f32(vol)));

@@ -732,12 +732,13 @@ impl FluidSession {
             {
                 let ctx = self.ensure_gpu()?;
                 let mut sw = ShallowWaterSolver::new(ctx, cfg)?;
-                // Seed initial wave impulse on frame 0 from the first liquid emitter center
+                // Legacy one-shot impulse: only a source active now may drive it.
                 if self
                     .shallow_water_cfg
                     .as_ref()
                     .is_some_and(|c| c.capillary.is_none())
-                    && let Some(first) = self.liquid_emitters.first()
+                    && let Some(first) =
+                        self.liquid_emitters.iter().find(|e| e.is_active(frame_idx))
                     && let Some((c, r)) = emitter_bounds(&first.shape)
                 {
                     sw.apply_impact(c[0], c[1], r.max(0.25), 0.14, [0.0, 0.0], 1.6);
@@ -962,6 +963,9 @@ impl FluidSession {
         self.time_s = 0.0;
         self.cancelled.store(false, Ordering::SeqCst);
         self.last_telemetry = None;
+        self.thin_film = None;
+        self.shallow_water = None;
+        self.band_summary = None;
         if let Some(liquid) = self.liquid.as_mut() {
             liquid.reset()?;
         }

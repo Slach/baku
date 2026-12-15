@@ -48,8 +48,8 @@ fn contact(p:vec2<f32>, t:f32, pitch:f32) -> f32 {
 }
 
 @compute @workgroup_size(128)
-fn drive_sheet(@builtin(global_invocation_id) gid:vec3<u32>) {
-  let i=gid.x;
+fn drive_sheet(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgroups) groups:vec3<u32>) {
+  let i=gid.x+gid.y*128u*groups.x;
   if(i>=arrayLength(&bulk)){return;}
   let loc=vec2<u32>(i%params.dims.x,i/params.dims.x);
   let p=params.grid.xy+(vec2<f32>(loc)+vec2<f32>(0.5))*params.grid.zw;
@@ -93,8 +93,8 @@ fn drive_sheet(@builtin(global_invocation_id) gid:vec3<u32>) {
 }
 
 @compute @workgroup_size(128)
-fn sheet_laplacian(@builtin(global_invocation_id) gid:vec3<u32>){
-  let i=gid.x;
+fn sheet_laplacian(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgroups) groups:vec3<u32>){
+  let i=gid.x+gid.y*128u*groups.x;
   if(i>=arrayLength(&bulk)){return;}
   let j=neighbours(i);
   let f=wave_in[i].x;
@@ -104,8 +104,8 @@ fn sheet_laplacian(@builtin(global_invocation_id) gid:vec3<u32>){
 // Symplectic Euler for eta'' = gH Lap(eta) - (sigma/rho)H Lap²(eta).
 // Two passes make both derivatives read one immutable time level.
 @compute @workgroup_size(128)
-fn step_sheet(@builtin(global_invocation_id) gid:vec3<u32>){
-  let i=gid.x;
+fn step_sheet(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgroups) groups:vec3<u32>){
+  let i=gid.x+gid.y*128u*groups.x;
   if(i>=arrayLength(&bulk)){return;}
   let depth=max(bulk[i].x,0.);
   let old=wave_in[i];

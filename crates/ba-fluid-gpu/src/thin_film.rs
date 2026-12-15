@@ -542,9 +542,11 @@ impl ThinFilmSolver {
 
             // Clear deposit & initialize wall-fixed pin heterogeneity once
             let init_bg = if self.front_is_a { &bg_ab } else { &bg_ba };
-            pass.set_pipeline(&self.clear_pipe);
-            pass.set_bind_group(0, init_bg, &[]);
-            pass.dispatch_workgroups(cell_wg, 1, 1);
+            if !self.pin_initialized || part_count > 0 {
+                pass.set_pipeline(&self.clear_pipe);
+                pass.set_bind_group(0, init_bg, &[]);
+                crate::capillary::dispatch_sheet(&mut pass, cell_wg);
+            }
 
             // Conservative 3D -> 2D particle capture on substep 0
             if part_count > 0 {
@@ -553,7 +555,7 @@ impl ThinFilmSolver {
                 let rows = part_wg.div_ceil(65535);
                 pass.dispatch_workgroups(part_wg.div_ceil(rows), rows, 1);
                 pass.set_pipeline(&self.apply_pipe);
-                pass.dispatch_workgroups(cell_wg, 1, 1);
+                crate::capillary::dispatch_sheet(&mut pass, cell_wg);
             }
 
             for step in 0..substeps {
@@ -561,11 +563,11 @@ impl ThinFilmSolver {
                 let bg = if self.front_is_a { &bg_ab } else { &bg_ba };
                 pass.set_pipeline(&self.pressure_pipe);
                 pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(cell_wg, 1, 1);
+                crate::capillary::dispatch_sheet(&mut pass, cell_wg);
 
                 pass.set_pipeline(&self.step_pipe);
                 pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(cell_wg, 1, 1);
+                crate::capillary::dispatch_sheet(&mut pass, cell_wg);
 
                 self.front_is_a = !self.front_is_a;
                 self.sheet

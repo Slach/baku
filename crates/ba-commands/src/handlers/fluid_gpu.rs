@@ -455,6 +455,12 @@ pub fn run_gpu_fluid_bake(
             materials: materials.clone(),
         });
     }
+    if !overwrite && has_mesh && bfluid_dir.is_none() && layers.contains(&Layer::Vdb) {
+        return Err(validation(
+            "Cannot verify a mixed cache with only vdb_dir",
+            "Use sequence_dir to index both tracks, supply bfluid_dir, or select only vdb.",
+        ));
+    }
     let root = if has_mesh {
         bfluid_dir.as_deref()
     } else {
@@ -597,6 +603,11 @@ pub fn run_gpu_fluid_bake(
             let mesh = &surface.mesh;
             mesh_ms += mesh.extract_ms;
             if mesh.positions.is_empty() {
+                // An explicitly empty final sample replaces the previous
+                // one. Do not introduce objects for never-populated layers.
+                if playback == Playback::Last && final_surfaces.contains_key(&layer) {
+                    final_surfaces.insert(layer, surface);
+                }
                 continue;
             }
             *live_counts.entry(layer).or_default() += 1;
