@@ -14,6 +14,7 @@ Actions: conform, init, summary, get (show), apply, undo, redo, snapshot.save, s
 Flags: --project DIR|project.json (.), --rev N, --id KEY, --ops JSON|@FILE|-, --args JSON|@FILE|-,
   --rate NUM/DEN, --size WxH, --range START:END, --timeline JSON|@FILE|-, --limit N, --after N,
   --cursor TOKEN, --shot ID, --sequence NAME, --media ID, --scene ID, --name LABEL, --other LABEL
+Native audio: ba edit help mix (stem.set + mastering.set; see below)
 Examples:
   ba edit conform --project reel --args '{\"clips\":[{\"images\":\"frames/*.png\",\"hold_frames\":12}],\"audio\":{\"path\":\"track.wav\",\"fade_out_ms\":25}}'
   ba edit help conform
@@ -177,9 +178,17 @@ fn failure(error: impl std::fmt::Display) -> CliError {
 
 /// Run ba edit and return the exit status.
 pub(crate) fn run(globals: &Globals, tokens: &[String]) -> i32 {
+    if let [help, topic] = tokens
+        && help == "help"
+        && topic == "mix"
+    {
+        out::print_text(ba_edit::MIX_HELP);
+        return 0;
+    }
     let result = match request(tokens) {
         Ok(None) => {
             out::print_text(USAGE);
+            out::print_text(ba_edit::MIX_HELP);
             return 0;
         }
         Ok(Some((project, input))) => {

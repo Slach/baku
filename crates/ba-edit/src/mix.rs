@@ -27,6 +27,18 @@ pub struct Stem {
     pub at: i64,
     pub source_in: u64,
     pub samples: u64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub gain_db: f32,
+    #[serde(skip_serializing_if = "is_default")]
+    pub fade_in_ms: u32,
+    #[serde(skip_serializing_if = "is_default")]
+    pub fade_out_ms: u32,
+    #[serde(skip_serializing_if = "is_default")]
+    pub fade_curve: Fade,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub silence: Vec<[u64; 2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub duck_ranges: Vec<DuckRange>,
     pub gain_ratio: [u32; 2],
     pub fade_in: u32,
     pub fade_out: u32,
@@ -35,6 +47,36 @@ pub struct Stem {
     pub pan: f32,
     pub automation: Automation,
 }
+// Keep pre-existing project and media keys stable for omitted controls.
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fade {
+    #[default]
+    Linear,
+    Exponential,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DuckRange {
+    pub at: [u64; 2],
+    pub duck_db: f32,
+}
+
+impl Stem {
+    fn trim(&self) -> f64 {
+        self.gain_ratio[0] as f64 / self.gain_ratio[1] as f64 * ratio(self.gain_db)
+    }
+}
+
+fn ratio(db: f32) -> f64 {
+    10f64.powf(f64::from(db) / 20.)
+}
+
 impl Default for Stem {
     fn default() -> Self {
         Self {
@@ -46,6 +88,12 @@ impl Default for Stem {
             at: 0,
             source_in: 0,
             samples: 0,
+            gain_db: 0.,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            fade_curve: Fade::Linear,
+            silence: vec![],
+            duck_ranges: vec![],
             gain_ratio: [1, 1],
             fade_in: 0,
             fade_out: 0,
@@ -60,6 +108,16 @@ impl Default for Stem {
 #[serde(default, deny_unknown_fields)]
 pub struct Duck {
     pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duck_db: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attack_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headroom_db: Option<f32>,
     pub depth_db: f32,
     pub threshold_db: f32,
     pub attack: u32,
@@ -69,6 +127,11 @@ impl Default for Duck {
     fn default() -> Self {
         Self {
             key: String::new(),
+            duck_db: None,
+            attack_ms: None,
+            release_ms: None,
+            hold_ms: None,
+            headroom_db: None,
             depth_db: 6.0,
             threshold_db: -30.0,
             attack: 960,
@@ -110,13 +173,34 @@ pub struct Knot {
 #[serde(default, deny_unknown_fields)]
 pub struct MixState {
     pub duck: BTreeMap<String, f64>,
+    pub detectors: BTreeMap<String, Detector>,
+}
+
+// Store floating point checkpoints as bits: JSON decimal round trips must
+// never change the next block's envelope or cache key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Detector {
+    held: u32,
+    engaged: bool,
+    key_peak: u64,
+    bed_peak: u64,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MixBlock {
     pub pcm: Vec<f32>,
     pub max_duck_db: f32,
+    pub duck_events: u64,
 }
+fn valid_ranges(mut ranges: impl Iterator<Item = [u64; 2]>) -> bool {
+    let mut previous = 0;
+    ranges.all(|[a, b]| {
+        let valid = previous <= a && a < b;
+        previous = b;
+        valid
+    })
+}
+
 pub fn validate(stems: &[Stem]) -> Result<()> {
     let mut by_id: BTreeMap<&str, &Stem> = BTreeMap::new();
     for s in stems {
@@ -136,10 +220,29 @@ pub fn validate(stems: &[Stem]) -> Result<()> {
                 && s.source_in.checked_add(s.samples).is_some()
                 && s.gain_ratio[1] != 0
                 && s.gain_ratio[0] as f64 / (s.gain_ratio[1] as f64) <= 64.0
-                && s.fade_in as u64 + s.fade_out as u64 <= s.samples
+                && (-120.0..=36.0).contains(&s.gain_db)
+                && (s.fade_in == 0 || s.fade_in_ms == 0)
+                && (s.fade_out == 0 || s.fade_out_ms == 0)
+                && s.fade_in as u64
+                    + s.fade_out as u64
+                    + 48 * (u64::from(s.fade_in_ms) + u64::from(s.fade_out_ms))
+                    <= s.samples
                 && s.pan.is_finite()
                 && (-1.0..=1.0).contains(&s.pan),
             "stem {:?}: placement",
+            s.id
+        );
+        ensure!(
+            valid_ranges(s.silence.iter().copied())
+                && valid_ranges(s.duck_ranges.iter().map(|r| r.at)),
+            "stem {:?}: expected sorted non-overlapping [start,end) sample ranges",
+            s.id
+        );
+        ensure!(
+            s.duck_ranges
+                .iter()
+                .all(|r| (-120.0..0.0).contains(&r.duck_db)),
+            "stem {:?}: expected negative duck_db",
             s.id
         );
         for (ks, lo, hi) in [
@@ -157,7 +260,13 @@ pub fn validate(stems: &[Stem]) -> Result<()> {
         }
         if let Some(d) = &s.duck {
             ensure!(
-                !d.key.is_empty()
+                d.duck_db
+                    .is_none_or(|db| (-60.0..0.).contains(&db) && d.depth_db == 6.)
+                    && d.attack_ms.is_none_or(|ms| ms <= 10_000 && d.attack == 960)
+                    && d.release_ms
+                        .is_none_or(|ms| ms <= 10_000 && d.release == 24_000)
+                    && d.hold_ms.is_none_or(|ms| ms <= 10_000)
+                    && d.headroom_db.is_none_or(|db| (0.0..=60.0).contains(&db))
                     && d.depth_db.is_finite()
                     && d.depth_db > 0.0
                     && d.depth_db <= 60.0
@@ -186,12 +295,9 @@ pub fn validate(stems: &[Stem]) -> Result<()> {
     }
     for s in stems {
         if let Some(d) = &s.duck {
-            let key = by_id
-                .get(d.key.as_str())
-                .ok_or_else(|| anyhow!("stem {:?}: duck key", s.id))?;
             ensure!(
-                key.id != s.id && key.role == Role::Dialogue && key.duck.is_none(),
-                "stem {:?}: duck key",
+                stems.iter().any(|k| is_key(d, k)),
+                "stem {:?}: duck needs a dialogue key with no duck of its own",
                 s.id
             );
         }
@@ -202,14 +308,74 @@ pub fn active(stem: &Stem, start: u64, len: usize) -> bool {
     let (a, b) = (stem.at as i128, stem.at as i128 + stem.samples as i128);
     len > 0 && a < start as i128 + len as i128 && b > (start as i128)
 }
+fn is_key(d: &Duck, s: &Stem) -> bool {
+    s.role == Role::Dialogue && s.duck.is_none() && (d.key.is_empty() || d.key == s.id)
+}
+
 struct DuckState<'a> {
-    det: Option<(&'a [f32], &'a Stem)>,
+    keys: Vec<(&'a [f32], &'a Stem, f64)>,
     threshold: f64,
     depth: f64,
     attack: f64,
     release: f64,
+    hold: u32,
+    headroom: Option<f64>,
     gain: f64,
+    detector: Detector,
 }
+
+impl DuckState<'_> {
+    fn step(&mut self, t: u64, bed: f64, events: &mut u64) -> f64 {
+        let mut hot = false;
+        let mut peak = 0f64;
+        for &(buf, key, trim) in &self.keys {
+            let (l, r) = source_sample(buf, key, t);
+            let level = l.abs().max(r.abs());
+            hot |= level > self.threshold;
+            peak = peak.max(level * trim);
+        }
+        let det = &mut self.detector;
+        let engaged = hot || det.held > 0;
+        *events += u64::from(engaged && !det.engaged);
+        det.engaged = engaged;
+        det.held = if hot {
+            self.hold
+        } else {
+            det.held.saturating_sub(1)
+        };
+        let mut target = if engaged { self.depth } else { 1. };
+        if let Some(margin) = self.headroom {
+            // Stereo peak followers (100 ms decay), independent of waveform
+            // zero crossings. Freeze the last key level through the hold.
+            let decay = coef(4800);
+            let k = f64::from_bits(det.key_peak);
+            let k = if !hot && engaged {
+                k
+            } else {
+                peak.max(k * decay)
+            };
+            let b = bed.max(f64::from_bits(det.bed_peak) * decay);
+            det.key_peak = k.to_bits();
+            det.bed_peak = b.to_bits();
+            if engaged && b > 0. {
+                target = target.min(k * margin / b);
+            }
+        }
+        let c = if target < self.gain {
+            self.attack
+        } else {
+            self.release
+        };
+        let next = target + (self.gain - target) * c;
+        self.gain = if target >= 1. && (next - 1.).abs() <= SNAP {
+            1.
+        } else {
+            next
+        };
+        self.gain
+    }
+}
+
 /// Source-time interpolation belongs before the split into audible signal
 /// and pre-gain detector: both hear the same event at the same record sample.
 fn source_sample(buf: &[f32], s: &Stem, t: u64) -> (f64, f64) {
@@ -228,14 +394,25 @@ fn source_sample(buf: &[f32], s: &Stem, t: u64) -> (f64, f64) {
     let i = idx as usize * 2;
     (buf[i] as f64, buf[i + 1] as f64)
 }
-fn detector_hot(det: Option<(&[f32], &Stem)>, t: u64, threshold: f64) -> bool {
-    let Some((buf, key)) = det else { return false };
-    let (l, r) = source_sample(buf, key, t);
-    l.abs().max(r.abs()) > threshold
-}
 pub fn mix_block(
     stems: &[Stem],
     media: &BTreeMap<String, Vec<f32>>,
+    start: u64,
+    len: usize,
+    state: &mut MixState,
+) -> Result<MixBlock> {
+    mix_with(
+        stems,
+        |s| media.get(&s.id).map(Vec::as_slice),
+        start,
+        len,
+        state,
+    )
+}
+
+pub(crate) fn mix_with<'a>(
+    stems: &[Stem],
+    media: impl Fn(&Stem) -> Option<&'a [f32]>,
     start: u64,
     len: usize,
     state: &mut MixState,
@@ -245,13 +422,11 @@ pub fn mix_block(
     }
     let mut order: Vec<&Stem> = stems.iter().filter(|s| active(s, start, len)).collect();
     order.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-    let by_id: BTreeMap<&str, &Stem> = stems.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut duck_events = 0;
     let mut acc = vec![0.0f64; len * 2];
     let mut min_duck = 1.0f64;
     for &s in order.iter() {
-        let buf = media
-            .get(&s.id)
-            .ok_or_else(|| anyhow!("missing media for {:?}", s.id))?;
+        let buf = media(s).ok_or_else(|| anyhow!("missing media for {:?}", s.id))?;
         ensure!(buf.len() % 2 == 0, "stem {:?}: media", s.id);
         let lo = (start as i128).max(s.at as i128).max(0);
         let hi = (start as i128 + len as i128).min(s.at as i128 + s.samples as i128);
@@ -260,24 +435,33 @@ pub fn mix_block(
         } else {
             (lo as u64, hi as u64)
         };
-        let base = s.gain_ratio[0] as f64 / s.gain_ratio[1] as f64;
+        let base = s.trim();
         let (pl, pr) = pan_gains(s.pan as f64);
-        let mut duck: Option<DuckState<'_>> = None;
+        let mut duck = None;
         if let Some(d) = &s.duck {
-            let key = *by_id
-                .get(d.key.as_str())
-                .ok_or_else(|| anyhow!("stem {:?}: duck key {:?}", s.id, d.key))?;
-            ensure!(
-                !active(key, start, len) || media.contains_key(&key.id),
-                "missing detector {:?}",
-                key.id
-            );
+            let mut keys = Vec::new();
+            for &key in order.iter().filter(|k| is_key(d, k)) {
+                let b = media(key).ok_or_else(|| anyhow!("missing detector {:?}", key.id))?;
+                keys.push((b, key, key.trim()));
+            }
             duck = Some(DuckState {
-                det: media.get(&key.id).map(|b| (b.as_slice(), key)),
-                threshold: 10f64.powf((d.threshold_db as f64) / 20.0),
-                depth: 10f64.powf(-(d.depth_db as f64) / 20.0),
-                attack: coef(d.attack),
-                release: coef(d.release),
+                keys,
+                threshold: ratio(d.threshold_db),
+                depth: ratio(d.duck_db.unwrap_or(-d.depth_db)),
+                attack: coef(d.attack_ms.map_or(d.attack, |x| x.saturating_mul(48))),
+                release: coef(d.release_ms.map_or(d.release, |x| x.saturating_mul(48))),
+                // Bridge speech zero crossings. A legacy keyed depth_db
+                // detector had no hold, so preserve that exact envelope.
+                hold: d
+                    .hold_ms
+                    .unwrap_or(if d.duck_db.is_some() || d.key.is_empty() {
+                        80
+                    } else {
+                        0
+                    })
+                    .saturating_mul(48),
+                headroom: d.headroom_db.map(|db| ratio(-db)),
+                detector: state.detectors.get(&s.id).copied().unwrap_or_default(),
                 gain: state
                     .duck
                     .get(&s.id)
@@ -288,6 +472,13 @@ pub fn mix_block(
         }
         let auto_gain = !s.automation.gain.is_empty();
         let auto_pan = !s.automation.pan.is_empty();
+        let mut ranges = s
+            .duck_ranges
+            .iter()
+            .skip_while(|r| r.at[1] <= from)
+            .peekable();
+        let mut mutes = s.silence.iter().skip_while(|r| r[1] <= from).peekable();
+        let mut explicit = 1.;
         for t in from..to {
             let local = (t as i128 - s.at as i128) as u64;
             let (l, r) = source_sample(buf, s, t);
@@ -303,39 +494,44 @@ pub fn mix_block(
                 (pl, pr)
             };
             let (mut dl, mut dr) = (l * gain * gl, r * gain * gr);
-            if let Some(run) = duck.as_mut() {
-                let target = if detector_hot(run.det, t, run.threshold) {
-                    run.depth
-                } else {
-                    1.0
-                };
-                let c = if target < run.gain {
-                    run.attack
-                } else {
-                    run.release
-                };
-                let next = target + (run.gain - target) * c;
-                run.gain = if target >= 1.0 && (next - 1.0).abs() <= SNAP {
-                    1.0
-                } else {
-                    next
-                };
-                min_duck = min_duck.min(run.gain);
-                dl *= run.gain;
-                dr *= run.gain;
+            let auto = duck.as_mut().map_or(1., |run| {
+                run.step(t, dl.abs().max(dr.abs()), &mut duck_events)
+            });
+            if ranges.peek().is_some_and(|r| t >= r.at[1]) {
+                ranges.next();
+                explicit = 1.;
             }
+            if let Some(r) = ranges.peek()
+                && t == r.at[0].max(from)
+            {
+                explicit = ratio(r.duck_db);
+                duck_events += u64::from(t == r.at[0].max(s.at.max(0) as u64));
+            }
+            let mut scale = auto.min(explicit);
+            min_duck = min_duck.min(scale);
+            if mutes.peek().is_some_and(|r| t >= r[1]) {
+                mutes.next();
+            }
+            if mutes.peek().is_some_and(|r| t >= r[0]) {
+                scale = 0.;
+            }
+            dl *= scale;
+            dr *= scale;
             let o = (t - start) as usize * 2;
             acc[o] += dl;
             acc[o + 1] += dr;
         }
         if let Some(run) = duck {
             state.duck.insert(s.id.clone(), run.gain);
+            state.detectors.insert(s.id.clone(), run.detector);
         }
     }
     state
         .duck
         .retain(|id, _| order.iter().any(|s| s.duck.is_some() && &s.id == id));
+    state.detectors.retain(|id, _| state.duck.contains_key(id));
     Ok(MixBlock {
+        duck_events,
         pcm: acc.into_iter().map(|x| x as f32).collect(),
         max_duck_db: if min_duck > 0.0 && min_duck < 1.0 {
             (-20.0 * min_duck.log10()) as f32
@@ -379,16 +575,19 @@ fn coef(tau: u32) -> f64 {
 }
 fn fade_gain(stem: &Stem, local: u64) -> f64 {
     let mut g = 1.0;
-    let fi = stem.fade_in as u64;
+    let fi = stem.fade_in as u64 + u64::from(stem.fade_in_ms) * 48;
     if fi > 0 && local < fi {
         g *= local as f64 / fi as f64;
     }
-    let fo = stem.fade_out as u64;
+    let fo = stem.fade_out as u64 + u64::from(stem.fade_out_ms) * 48;
     if fo > 0 && stem.samples - local <= fo {
         let left = stem.samples.saturating_sub(local).min(fo);
         g *= left.saturating_sub(1) as f64 / fo.saturating_sub(1).max(1) as f64;
     }
-    g
+    match stem.fade_curve {
+        Fade::Linear => g,
+        Fade::Exponential => (5.0 * g).exp_m1() / 5f64.exp_m1(),
+    }
 }
 fn curve(ks: &[Knot], x: f64, default: f64) -> f64 {
     if ks.is_empty() {
@@ -505,6 +704,7 @@ mod tests {
             threshold_db: -20.0,
             attack: 0,
             release: 48,
+            ..Default::default()
         });
         let mut vb = vec![0.0f32; 62_400 * 2];
         for i in 14_400..62_400 {
@@ -546,6 +746,7 @@ mod tests {
             threshold_db: -40.0,
             attack: 80,
             release: 600,
+            ..Default::default()
         });
         let mut v = stem("v", 1000);
         v.at = 300;

@@ -4,6 +4,7 @@ mod assembly;
 mod history;
 mod latency;
 mod oracle;
+mod studio;
 use anyhow::{Result, bail, ensure};
 use ba_edit::{Build, Op, Project, Timeline, codec};
 use ba_frames::{Frozen, Store};
@@ -317,6 +318,21 @@ fn trial(root: &Path) -> Result<Value> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [flag, dir] = args.as_slice() {
+        let root = Path::new(dir);
+        match flag.as_str() {
+            "--studio-fixture" => {
+                studio::fixture(root, 0x53)?;
+                println!("{}", studio::BRIEF);
+                return Ok(());
+            }
+            "--studio-check" => {
+                println!("{}", studio::check(root)?);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     if args == ["--latency"] {
         let report = latency::run()?;
         println!("{report}");
@@ -325,7 +341,7 @@ fn main() -> Result<()> {
     }
     ensure!(
         args.is_empty() || args == ["--check"],
-        "usage: ba-edit-fast [--check|--latency]"
+        "usage: ba-edit-fast [--check|--latency|--studio-fixture DIR|--studio-check DIR]"
     );
     let clock = Instant::now();
     let dir = tempfile::tempdir()?;
@@ -335,6 +351,7 @@ fn main() -> Result<()> {
     let history = Instant::now();
     result["project"] = history::check(&root)?;
     result["project"]["ms"] = json!(history.elapsed().as_secs_f64() * 1e3);
+    result["studio"] = studio::trial(&dir.path().join("studio"), 0x53)?;
     dir.close()?;
     let ms = clock.elapsed().as_secs_f64() * 1e3;
     result["elapsed_ms"] = json!(ms);

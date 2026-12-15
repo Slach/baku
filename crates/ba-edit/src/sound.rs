@@ -4,14 +4,19 @@ use crate::{
     Project, Timeline,
     cache::{self, Payload},
     codec::{self, Packets},
-    meter::{self, Meter},
+    master::{self, Calibration},
+    meter::Meter,
     mix::{self, MixState, Stem},
 };
 use anyhow::{Context, Result, bail, ensure};
 use ba_frames::{file_hash, key, sha256};
 use hound::{SampleFormat, WavReader};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io::Cursor};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Cursor,
+};
 
 const BLOCK: usize = 24_000;
 
@@ -22,6 +27,12 @@ pub struct SoundProof {
     pub meter: Meter,
     pub max_duck_db: f32,
     pub reduction_db: f64,
+    #[serde(default)]
+    pub master_gain_db: Option<f64>,
+    #[serde(default)]
+    pub duck_events: u64,
+    #[serde(default)]
+    pub(crate) calibration: Calibration,
     pub blocks: Vec<String>,
     pub pcm_keys: Vec<String>,
     pub aac: String,
@@ -44,26 +55,58 @@ fn checkpoint(state: &MixState) -> Checkpoint {
         .collect()
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct Envelope {
+    detectors: BTreeMap<String, mix::Detector>,
+    events: u64,
+}
+
+// The original two-element header remains readable and unchanged for
+// blocks with no detector history or range starts.
+#[derive(Deserialize)]
+struct Header(u32, Checkpoint, #[serde(default)] Option<Envelope>);
+
+#[derive(Default)]
 struct Block {
     samples: Vec<f32>,
     duck: f32,
     state: Checkpoint,
+    envelope: Option<Envelope>,
 }
 
-impl Payload for Block {
-    fn pack(&self) -> Result<Vec<u8>> {
+impl Block {
+    // Auxiliary event/hold history affects the cache key of the *next*
+    // block, not the audio print. Keep the original PCM digest for old
+    // proofs, playback and AAC keys even after adding this metadata.
+    fn print_digest(&self, digest: String) -> Result<String> {
+        if self.envelope.is_none() {
+            return Ok(digest);
+        }
+        Ok(sha256(&self.payload(None)?))
+    }
+
+    fn payload(&self, envelope: Option<&Envelope>) -> Result<Vec<u8>> {
         let mut data = Vec::with_capacity(self.samples.len() * 4 + 128);
-        cache::append(
-            &mut data,
-            &serde_json::to_vec(&(self.duck.to_bits(), &self.state))?,
-        )?;
+        let depth = self.duck.to_bits();
+        let header = match envelope {
+            Some(e) => serde_json::to_vec(&(depth, &self.state, e))?,
+            None => serde_json::to_vec(&(depth, &self.state))?,
+        };
+        cache::append(&mut data, &header)?;
         for s in &self.samples {
             data.extend(s.to_le_bytes());
         }
         Ok(data)
     }
+}
+
+impl Payload for Block {
+    fn pack(&self) -> Result<Vec<u8>> {
+        self.payload(self.envelope.as_ref())
+    }
+
     fn unpack(mut data: &[u8]) -> Result<Self> {
-        let (depth, state): (u32, Checkpoint) = serde_json::from_slice(cache::take(&mut data)?)?;
+        let Header(depth, state, envelope) = serde_json::from_slice(cache::take(&mut data)?)?;
         ensure!(data.len().is_multiple_of(8), "truncated stereo block");
         let samples = data
             .as_chunks::<4>()
@@ -74,6 +117,7 @@ impl Payload for Block {
         Ok(Self {
             samples,
             duck: f32::from_bits(depth),
+            envelope,
             state,
         })
     }
@@ -98,13 +142,7 @@ pub(crate) fn wave_length(file: &std::path::Path) -> Result<u64> {
 fn wave(project: &Project, s: &Stem) -> Result<Vec<f32>> {
     let bytes = fs::read(project.media(&s.source)?)?;
     ensure!(sha256(&bytes) == s.sha256, "changed WAV: {}", s.id);
-    let pcm = decode_wave(&bytes)?;
-    ensure!(
-        s.source_in + s.samples <= pcm.len() as u64 / 2,
-        "not enough source samples for {}",
-        s.id
-    );
-    Ok(pcm)
+    decode_wave(&bytes)
 }
 
 pub(crate) fn decode_wave(bytes: &[u8]) -> Result<Vec<f32>> {
@@ -135,7 +173,7 @@ pub(crate) fn decode_wave(bytes: &[u8]) -> Result<Vec<f32>> {
     })
 }
 
-pub(crate) fn render(project: &Project, t: &Timeline) -> Result<Sound> {
+pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) -> Result<Sound> {
     let n = usize::try_from(t.samples()?)?;
     let mut media = BTreeMap::new();
     let mut state = MixState::default();
@@ -144,7 +182,12 @@ pub(crate) fn render(project: &Project, t: &Timeline) -> Result<Sound> {
     let mut pcm_keys = Vec::new();
     let mut remixed = Vec::new();
     let mut depth = 0f32;
+    let mut duck_events = 0;
+    let mut checked = BTreeSet::new();
     for s in t.stems.iter().filter(|s| mix::active(s, 0, n)) {
+        if !checked.insert((&s.source, &s.sha256)) {
+            continue;
+        }
         ensure!(
             file_hash(&project.media(&s.source)?)? == s.sha256,
             "changed stem: {}",
@@ -163,20 +206,44 @@ pub(crate) fn render(project: &Project, t: &Timeline) -> Result<Sound> {
         state
             .duck
             .retain(|id, _| active.iter().any(|s| s.duck.is_some() && &s.id == id));
-        let id = key(
-            "pcm48.stereo:v2",
-            &(start, len, &active, checkpoint(&state)),
-        )?;
+        state.detectors.retain(|id, _| state.duck.contains_key(id));
+        let id = if active.iter().any(|s| s.duck.is_some()) {
+            key(
+                "pcm48.stereo:v3",
+                &(start, len, &active, checkpoint(&state), &state.detectors),
+            )?
+        } else {
+            key(
+                "pcm48.stereo:v2",
+                &(start, len, &active, checkpoint(&state)),
+            )?
+        };
         let block = cache::cached(&project.state, &id, || {
             for s in active {
-                if !media.contains_key(&s.id) {
-                    media.insert(s.id.clone(), wave(project, s)?);
+                // Multiple cuts of one long score share one decoded WAV.
+                if !media.contains_key(&s.sha256) {
+                    media.insert(s.sha256.clone(), wave(project, s)?);
                 }
+                ensure!(
+                    s.source_in + s.samples <= media[&s.sha256].len() as u64 / 2,
+                    "not enough source samples for {}",
+                    s.id
+                );
             }
-            let b = mix::mix_block(&t.stems, &media, start, len, &mut state)?;
+            let b = mix::mix_with(
+                &t.stems,
+                |s| media.get(&s.sha256).map(Vec::as_slice),
+                start,
+                len,
+                &mut state,
+            )?;
             Ok(Block {
                 samples: b.pcm,
                 duck: b.max_duck_db,
+                envelope: (!state.detectors.is_empty() || b.duck_events > 0).then(|| Envelope {
+                    events: b.duck_events,
+                    detectors: std::mem::take(&mut state.detectors),
+                }),
                 state: checkpoint(&state),
             })
         })?;
@@ -187,9 +254,12 @@ pub(crate) fn render(project: &Project, t: &Timeline) -> Result<Sound> {
         if !block.hit {
             remixed.push([start, start + len as u64]);
         }
+        blocks.push(block.value.print_digest(block.digest)?);
+        let envelope = block.value.envelope.unwrap_or_default();
+        state.detectors = envelope.detectors;
+        duck_events += envelope.events;
         depth = depth.max(block.value.duck);
         pcm.extend(block.value.samples);
-        blocks.push(block.digest);
         pcm_keys.push(id);
         state.duck = block
             .value
@@ -198,22 +268,26 @@ pub(crate) fn render(project: &Project, t: &Timeline) -> Result<Sound> {
             .map(|(k, x)| (k, f64::from_bits(x)))
             .collect();
     }
-    // Stereo-linked attenuation, never boost. Leave AAC headroom, then
-    // independently gate decoded true peak before publication.
+    let print = master::process(&mut pcm, t.mastering, calibration)?;
+    // A time-varying gain cannot be reconstructed by multiplying a seek
+    // range by a scalar. Pin the actual mastered blocks for random reads.
+    if t.mastering.limiter() {
+        let recipe = key("master48:v1", &(&blocks, t.mastering, calibration))?;
+        for (i, samples) in pcm.chunks(2 * BLOCK).enumerate() {
+            let id = key("master-block:v1", &(&recipe, i))?;
+            let block = cache::cached(&project.state, &id, || {
+                Ok(Block {
+                    samples: samples.to_vec(),
+                    ..Default::default()
+                })
+            })?;
+            blocks[i] = block.digest;
+            pcm_keys[i] = id;
+        }
+    }
     let [n_gain, d_gain] = t.mastering.gain_ratio;
     let master = n_gain as f32 / d_gain as f32;
-    if master != 1.0 {
-        pcm.iter_mut().for_each(|x| *x *= master);
-    }
-    let mut meter = meter::measure(&pcm)?;
-    let reduction_db = meter.true_peak_dbtp.map_or(0.0, |p| {
-        (p - f64::from(t.mastering.ceiling_mdbtp) / 1000. + 0.5).max(0.0)
-    });
-    if reduction_db > 0.0 {
-        let gain = 10f64.powf(-reduction_db / 20.0) as f32;
-        pcm.iter_mut().for_each(|x| *x *= gain);
-        meter = meter::measure(&pcm)?;
-    }
+    let reduction_db = print.reduction_db;
     let id = key(
         "aac-lc.192k:v1",
         &(
@@ -228,7 +302,10 @@ pub(crate) fn render(project: &Project, t: &Timeline) -> Result<Sound> {
     let proof = SoundProof {
         mastering: t.mastering,
         samples: n as u64,
-        meter,
+        meter: print.meter,
+        master_gain_db: print.gain_db,
+        calibration,
+        duck_events,
         max_duck_db: depth,
         reduction_db,
         blocks,
@@ -272,7 +349,7 @@ impl AudioSource {
             let b =
                 cache::cached::<Block>(&self.root, id, || bail!("missing PCM block {i}; rebuild"))?;
             ensure!(
-                self.proof.blocks.get(i) == Some(&b.digest),
+                self.proof.blocks.get(i) == Some(&b.value.print_digest(b.digest)?),
                 "PCM block mismatch"
             );
             let from = pos % BLOCK;
@@ -282,20 +359,13 @@ impl AudioSource {
                 .samples
                 .get(from * 2..(from + count) * 2)
                 .context("short PCM block")?;
-            dst.extend(data.iter().map(|s| s * master * gain));
+            if self.proof.mastering.limiter() {
+                dst.extend_from_slice(data);
+            } else {
+                dst.extend(data.iter().map(|s| s * master * gain));
+            }
             pos += count;
         }
         Ok(dst)
     }
-}
-
-pub(crate) fn check_meter(decoded: &[f32], mastering: crate::Mastering) -> Result<Meter> {
-    let ceiling = f64::from(mastering.ceiling_mdbtp) / 1000.;
-    let m = meter::measure(decoded)?;
-    ensure!(
-        m.true_peak_dbtp.is_none_or(|p| p <= ceiling),
-        "AAC true peak exceeds {ceiling} dBTP ({:?}); reduce the source gain",
-        m.true_peak_dbtp
-    );
-    Ok(m)
 }

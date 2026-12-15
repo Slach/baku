@@ -239,6 +239,41 @@ edit
   --rev N --id KEY --ops '[...]' (atomic, replayed by id), then ba edit build --project reel.
   ba edit help <op> prints one operation's example. MCP: ba mcp --edit DIR adds the edit tool.
   Its build action accepts args.conform with the same cut object.
+  Native film mix (ba edit help mix). Use ba edit alone, including inspection. No Python, ffprobe, external mixer or manual project-file edits.
+  NEVER rm -rf an existing ba edit project between retakes. Keep project.json, history and caches.
+  For WAV length and levels: ba edit get --project reel --args '{"wav":"music.wav"}'
+  For all pinned cues and mastering settings: ba edit get --project reel --args '{"mix":true}'
+  Read ba edit get --project reel (current revision, shots, source handles); apply only changes at that revision with a fresh --id, then build and verify. Don't reconform a multistem timeline.
+  Example: existing 2-second picture at revision 1; put 48 kHz mono/stereo WAVs in reel/ (music ≥2 s).
+  ba edit apply --project reel --rev 1 --id mix1 --ops '[
+    {"op":"stem.set","stem":{"id":"vo","role":"dialogue","source":"voice.wav","at":24000}},
+    {"op":"stem.set","stem":{"id":"bed","role":"music","source":"music.wav","at":0,"source_in":0,"samples":96000,"gain_db":-3,"fade_in_ms":10,"fade_out_ms":12,"fade_curve":"linear","duck":{"key":"vo","duck_db":-18,"attack_ms":10,"hold_ms":80,"release_ms":250,"headroom_db":12},"silence":[[48000,54000]],"duck_ranges":[{"at":[72000,84000],"duck_db":-9}]}},
+    {"op":"stem.set","stem":{"id":"hit","role":"sfx","source":"hit.wav","at":60000,"gain_db":-6}},
+    {"op":"mastering.set","mastering":{"loudness_lufs":-16,"true_peak_dbtp":-1.5}}
+  ]'
+  ba edit build --project reel --rev 2
+  ba edit verify --project reel --rev 2
+  stem.set replaces one whole cue by id. Use distinct ids to cut the same source repeatedly.
+  source = project-relative WAV (PCM16/24/32 or float32), or media = registered audio id; sha256 auto-pinned.
+  role: dialogue (default), music, sfx, ambience. All audio positions are integer 48 kHz sample frames (48/ms).
+  at = signed timeline start (0); source_in = WAV start (0); samples = length (0/omitted: rest of WAV). Picture fixes end.
+  gain_db = trim (-120..36, default 0) times gain_ratio [1,1] (linear 0..64); pan -1 left to 1 right (0).
+  fade_in_ms/fade_out_ms: whole ms (0), or fade_in/fade_out in samples (0); sum ≤ samples. fade_curve: linear (default) or exponential.
+  Optional automation.gain / automation.pan: sorted [{ "at":0,"value":1 }] in cue-local samples, linear interpolation; gain multiplies (0..64), pan overrides (-1..1).
+  Optional doppler: apex (local sample 0), speed (0 m/s), closest (1 m), sound_speed (343 m/s); absolute speed below sound_speed.
+  duck (off unless object on bed): key = dialogue stem id (omit for all unducked dialogue); pre-gain peak above threshold_db (-30 dBFS, -120..0).
+  duck_db: negative trim [-60,0), default -6. attack_ms 20 / release_ms 500 exponential time constants, hold_ms 80 after trigger (0 for legacy key without duck_db); whole ms 0..10000.
+  headroom_db (off; 0..60) deepens attenuation for that key-over-bed peak margin (100 ms decay, key after static trim).
+  Legacy positive depth_db 6 and attack/release 960/24000 samples: use one spelling per control.
+  silence and duck_ranges default []; sorted disjoint absolute timeline [start,end) pairs per list. Hard mute wins, else deepest duck_db (-120 to <0) wins. For total silence mute every stem.
+  mastering.set replaces settings. loudness_lufs (off, -60..0) targets BS.1770-4 / EBU R128 integrated loudness (needs ≥400 ms measurable audio).
+  true_peak_dbtp (-60..0, default -1) is a ceiling, not a target. Either field enables stereo 4× look-ahead limiting. Legacy: gain_ratio [1,1], ceiling_mdbtp -1000 (milli-dBTP), static attenuation.
+  build and verify: movies[] reports decoded integrated_lufs (±0.2 LU when targeted), true_peak_dbtp, lag_samples (null if ambiguous), master_gain_db (static gain, before dynamic limiting), duck_events (trigger runs + explicit dips). Unattainable targets fail publication.
+  Picture-only retake example at revision 2 (existing shot end uses source frames [0,24)):
+  ba edit apply --project reel --rev 2 --id end2 --ops '[{"op":"take.add","shot":"end","take":"v2","media":{"available":[0,24],"source":{"kind":"solid","rgb":[70,100,130]}}},{"op":"take.pick","shot":"end","take":"v2"}]'
+  ba edit build --project reel --rev 3
+  ba edit verify --project reel --rev 3
+  Use clip.set for a replacement placement, stem.set for a cue. Unchanged GOPs and audio are reused byte-for-byte (copied_gops, aac_encoded:false, remixed_blocks:0).
 
 farm
   ba worker pools other machines for render.sequence frames and missing contact-sheet tiles.

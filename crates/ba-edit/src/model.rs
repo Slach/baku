@@ -77,17 +77,34 @@ pub struct Grade {
     pub exposure_milli_ev: i32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Mastering {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loudness_lufs: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub true_peak_dbtp: Option<f64>,
     pub gain_ratio: [u32; 2],
     pub ceiling_mdbtp: i32,
 }
+impl Mastering {
+    pub(crate) fn ceiling(self) -> f64 {
+        self.true_peak_dbtp
+            .unwrap_or(f64::from(self.ceiling_mdbtp) / 1000.)
+    }
+
+    pub(crate) fn limiter(self) -> bool {
+        self.loudness_lufs.is_some() || self.true_peak_dbtp.is_some()
+    }
+}
+
 impl Default for Mastering {
     fn default() -> Self {
         Self {
             gain_ratio: [1, 1],
             ceiling_mdbtp: -1000,
+            loudness_lufs: None,
+            true_peak_dbtp: None,
         }
     }
 }
@@ -420,8 +437,15 @@ impl Timeline {
         ensure!(
             scale > 0
                 && gain as u64 <= 64 * scale as u64
-                && (-60_000..=-1000).contains(&self.mastering.ceiling_mdbtp),
-            "invalid master gain or ceiling"
+                && (-60_000..=-1000).contains(&self.mastering.ceiling_mdbtp)
+                && self.mastering.true_peak_dbtp.is_none_or(
+                    |db| (-60.0..=0.).contains(&db) && self.mastering.ceiling_mdbtp == -1000
+                )
+                && self
+                    .mastering
+                    .loudness_lufs
+                    .is_none_or(|l| (-60.0..=0.).contains(&l) && gain > 0),
+            "invalid master gain, loudness_lufs or true_peak_dbtp (use one ceiling unit)"
         );
         ensure!(
             (-8000..=8000).contains(&self.grade.exposure_milli_ev),

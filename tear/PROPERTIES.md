@@ -198,6 +198,8 @@ disable Tear's `TooSlow` check: only case counts bound the search, never wall ti
 - **P-EDIT-12** Project native pictures onto two placements and mixed-direction ramps, using
   an independent sampler in zero-based picture ordinals. Check the inverse frame list, clip
   filter, ordering, signed sample offsets and rational 48 kHz boundaries.
+- **P-EDIT-13** Execute the three-stem CLI help recipe on seeded waveforms; check duck depth,
+  12 ms fade, silence, decoded LUFS, true peak, sync and packet reuse after a picture retake.
 
 ### P-FBX native FBX binary writer (`ufbx-write` ↔ `ufbx`)
 - **P-FBX-1** Random valid polygon meshes (tris/quads/n-gons, normals, UVs, vertex colors, per-face materials, Blender Phong PBR roughness/metalness) round-trip through `ufbx-write` → `ufbx` preserving topology, coordinates, attributes and material values.

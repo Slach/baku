@@ -50,6 +50,7 @@ fn doppler_dialogue_keys_the_bed_at_arrival_time() -> Result<()> {
             release: 0,
             threshold_db: -30.,
             depth_db: 6.,
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -89,5 +90,69 @@ fn short_equal_length_signals_test_competing_signed_lags() -> Result<()> {
         let result = meter::alignment(&pulse(973.), &pulse(973. + delay as f32))?;
         assert_eq!(result[0].lag_samples, Some(delay), "{result:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn cue_trim_fades_and_dropouts_are_sample_exact() -> Result<()> {
+    let mut cue: Stem = serde_json::from_value(serde_json::json!({
+        "id":"bed","source":"bed.wav","sha256":"0".repeat(64),"role":"music",
+        "at":100,"source_in":18,"samples":2400,"gain_db":-6,
+        "fade_in_ms":12,"fade_out_ms":12,
+        "duck_ranges":[{"at":[800,1100],"duck_db":-18}],
+        "silence":[[999,1050]]
+    }))?;
+    let mut wav = vec![1.; 2 * 2418];
+    wav[..36].fill(0.);
+    let media = BTreeMap::from([("bed".into(), wav)]);
+    let render = |s: &Stem| -> Result<_> {
+        let stems = std::slice::from_ref(s);
+        mix::validate(stems)?;
+        mix::mix_block(stems, &media, 0, 2501, &mut MixState::default())
+    };
+    let linear = render(&cue)?;
+    let trim = 10f32.powf(-6. / 20.);
+    let level = |i: usize| linear.pcm[2 * i] / trim;
+    assert_eq!((level(99), level(100), level(676)), (0., 0., 1.));
+    assert!((level(388) - 0.5).abs() < 1e-6);
+    assert!((level(800) - 10f32.powf(-18. / 20.)).abs() < 1e-6);
+    assert!(level(998) > 0. && (999..1050).all(|i| level(i) == 0.) && level(1050) > 0.);
+    assert_eq!(
+        (level(1100), level(1924), level(2499), level(2500)),
+        (1., 1., 0., 0.)
+    );
+    assert!((level(1925) - 574. / 575.).abs() < 1e-6);
+    cue.fade_curve = mix::Fade::Exponential;
+    let exponential = render(&cue)?;
+    assert!(exponential.pcm[776] > 0. && exponential.pcm[776] < linear.pcm[776]);
+    cue.fade_out = 12;
+    assert!(render(&cue).is_err());
+    Ok(())
+}
+
+#[test]
+fn dialogue_hold_and_headroom_cross_cache_boundaries() -> Result<()> {
+    let mut stems: Vec<Stem> = serde_json::from_value(serde_json::json!([
+        {"id":"key","role":"dialogue","source":"a.wav","sha256":"0".repeat(64),"at":23900,"samples":100},
+        {"id":"bed","role":"music","source":"b.wav","sha256":"1".repeat(64),"samples":26000,
+         "duck":{"duck_db":-18,"hold_ms":12,"attack_ms":0,"release_ms":0}},
+        {"id":"fx","role":"sfx","source":"a.wav","sha256":"0".repeat(64),"at":25000,"samples":100}
+    ]))?;
+    mix::validate(&stems)?;
+    let media = BTreeMap::from([
+        ("key".into(), [0., 0.2].repeat(100)),
+        ("fx".into(), [0., 0.7].repeat(100)),
+        ("bed".into(), [1., 0.].repeat(26_000)),
+    ]);
+    let mut st = MixState::default();
+    let a = mix::mix_block(&stems, &media, 0, 24000, &mut st)?;
+    let b = mix::mix_block(&stems, &media, 24000, 2000, &mut st)?;
+    assert_eq!((a.duck_events, b.duck_events), (1, 0));
+    let down = 10f32.powf(-18. / 20.);
+    assert!((0..576).all(|i| (b.pcm[2 * i] - down).abs() < 1e-6));
+    assert_eq!((b.pcm[1152], b.pcm[2000], b.pcm[2001]), (1., 1., 0.7));
+    stems[1].duck.as_mut().unwrap().headroom_db = Some(12.);
+    let all = mix::mix_block(&stems, &media, 0, 26000, &mut MixState::default())?;
+    assert!((all.pcm[48000] - 0.2 * 10f32.powf(-12. / 20.)).abs() < 1e-6);
     Ok(())
 }

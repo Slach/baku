@@ -40,3 +40,26 @@ an audio edit ≥1 s, or an over-budget total exits nonzero.
 
 Run `tools/test-edit.sh` for the unit, native container and fast gates. The
 Blender-backed counterpart is `ba-commands/tests/verified_sequence.rs`.
+
+## Studio mix and cold-agent case
+
+The default gate also executes both `ba edit help mix` operation batches on
+a two-shot, three-WAV fixture. It checks the isolated bed channel (−18 dB,
+sample-exact silence and fade), linked transient limiting, decoded −16 ±0.2
+LUFS, ≤−1.5 dBTP, zero lag, and compares all 95 AAC and 24 unchanged picture
+packets byte-for-byte after the retake. Tear P-EDIT-13 varies the waveforms.
+
+For a separate **paid** cold discovery run (Linux, authenticated OpenCode CLI,
+`jq`, `BAKU_EDIT_LIB_DIR` as above), from the repo root:
+
+```sh
+cargo build --locked --release -p ba-cli -p ba-edit-fast
+crates/ba-bench/fast/edit/cold-studio.sh
+```
+
+This creates a fresh directory with the compiled CLI, installed Baku skill
+and `--studio-fixture` project. The only user message is the printed film
+brief; there is no prescribed command sequence. The script retains the brief,
+JSONL and project at the printed evidence path. It checks the tool transcript
+for failures, Python, project deletion and external media tools, then runs
+`--studio-check` against the project, journal, audio source and packet bytes.

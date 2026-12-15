@@ -406,6 +406,7 @@ fn p_edit_6_doppler_duck() {
                     release: 0,
                     depth_db: depth as f32,
                     threshold_db: -20.,
+                    ..Default::default()
                 }),
                 ..Default::default()
             };
@@ -825,5 +826,26 @@ fn p_edit_12_source_picture_events() {
     .example((3086, 1, 500, 3, vec![(4, 1), (3, 6), (5, 0)], (30000, 1001)))
     .example((-10, 0, -257, 1, vec![(4, 0), (2, 0), (2, 9)], (256, 5)))
     .example((1, 4, 0, 2, vec![(1, 9), (1, 2)], (24, 1)))
+    .check();
+}
+
+#[path = "../../crates/ba-bench/fast/edit/src/oracle.rs"]
+mod oracle;
+#[path = "../../crates/ba-bench/fast/edit/src/studio.rs"]
+mod studio;
+
+/// P-EDIT-13. Randomise the waveforms, not the recipe. Read back mastered
+/// PCM, decode the AAC, then compare the actual packets across a retake.
+#[tear_pbt::test(profile = "pr")]
+fn p_edit_13_studio_print() {
+    property(r#gen::u32_range(1..=u32::MAX), |_, seed| {
+        let dir = tempfile::tempdir().unwrap();
+        studio::trial(&dir.path().join("reel"), seed).expect(studio::BRIEF);
+    })
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-EDIT-13")
+    .title("Three-stem BS.1770 print, sample cuts, sidechain and incremental retake")
+    .seed(0xba1770)
+    .runs(4)
     .check();
 }

@@ -103,7 +103,7 @@ fn help() -> Value {
         "help":"args: {op} gives one operation example; all paths are relative to project.json",
         "actions":{"init":"args: rate [p,q], canvas [w,h] or timeline",
             "summary":"project catalog; args?: scene or media ID for provenance",
-            "get":"args?: sequence, range [start,end), cursor, shot, limit",
+            "get":"args?: sequence, range [start,end), cursor, shot, limit; or {wav: path} for levels; or {mix:true} for all cue and master settings",
             "apply":"rev, id, args: {ops:[...]} (atomic; replay by id)",
             "undo / redo":"rev, id → new project revision",
             "snapshot.save / snapshot.restore":"rev, id, args: {name}",
@@ -122,6 +122,23 @@ fn help() -> Value {
 }
 
 fn operation(op: &str) -> Result<Value> {
+    if matches!(
+        op,
+        "build" | "verify" | "sheet" | "get" | "summary" | "init" | "apply"
+    ) {
+        let description = help()["actions"][op].clone();
+        let suffix = if op == "apply" {
+            r#" --rev 1 --id mix1 --ops '[{"op":"mastering.set","mastering":{"loudness_lufs":-16,"true_peak_dbtp":-1.5}}]'"#
+        } else {
+            ""
+        };
+        return Ok(
+            json!({"action":op,"description":description,"example":format!("ba edit {op} --project reel{suffix}")}),
+        );
+    }
+    if op == "mix" {
+        return Ok(json!({"mix":crate::MIX_HELP}));
+    }
     if op == "conform" {
         return Ok(json!({
             "example":{"clips":[{"images":"frames/*.png","range":[1,121],"frames_per_image":2,"hold_frames":4},{"still":"card.png","duration":24}],
@@ -153,17 +170,20 @@ fn operation(op: &str) -> Result<Value> {
         "beat.set" => json!({"beats":[{"id":"b1.1","sample":60043}]}),
         "chapter.set" => json!({"chapters":[{"id":"start","at":[0,48],"contract_frames":48}]}),
         "stem.set" => {
-            json!({"stem":{"id":"line","media":"voice","role":"dialogue","at":48000,"source_in":14400,"samples":24000,"fade_out":2400}})
+            json!({"stem":{"id":"bed","source":"music.wav","role":"music","at":0,"source_in":0,"samples":96000,"gain_db":-3,"fade_out_ms":12,"duck":{"key":"vo","duck_db":-18,"hold_ms":80}}})
         }
         "stem.remove" => json!({"stem":"line"}),
         "audio.set" => json!({"stem":"line","gain_ratio":[6,5]}),
         "grade.set" => json!({"grade":{"exposure_milli_ev":500}}),
-        "mastering.set" => json!({"mastering":{"gain_ratio":[1,1],"ceiling_mdbtp":-1000}}),
+        "mastering.set" => json!({"mastering":{"loudness_lufs":-16,"true_peak_dbtp":-1.5}}),
         "profiles.set" => json!({"profiles":["sdr","hdr10","phone","web"]}),
         "note.add" => json!({"id":"note-1","record_frame":12,"text":"Check this cut."}),
         _ => bail!("unknown edit operation {op}"),
     };
     example["op"] = json!(op);
+    if matches!(op, "stem.set" | "mastering.set") {
+        return Ok(json!({"example":example,"mix":crate::MIX_HELP}));
+    }
     Ok(json!({"example":example}))
 }
 
@@ -250,6 +270,28 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
             Ok(to_value(p.init(t)?)?)
         }
         "get" | "edit.get" => {
+            if let Some(path) = args.get("wav") {
+                ensure!(
+                    args.as_object().unwrap().len() == 1 && rev.is_none(),
+                    "WAV inspection takes only a project-relative wav path"
+                );
+                let path = path.as_str().context("expected WAV path")?;
+                let bytes = std::fs::read(p.media(path)?)?;
+                let pcm = crate::sound::decode_wave(&bytes)?;
+                let meter = crate::meter::measure(&pcm)?;
+                return Ok(
+                    json!({"wav":path,"samples":meter.frames,"seconds":meter.frames as f64 / 48_000.,"meter":meter}),
+                );
+            }
+            if args == json!({"mix":true}) {
+                let t = p.snapshot()?;
+                ensure!(
+                    rev.is_none_or(|r| r == t.revision),
+                    "REV_CONFLICT: current {}",
+                    t.revision
+                );
+                return Ok(json!({"revision":t.revision,"stems":t.stems,"mastering":t.mastering}));
+            }
             let View {
                 sequence,
                 range,
@@ -306,6 +348,8 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
                 "file":m.file,"frames":m.qa.decoded_frames,"samples":m.qa.timing.audio_samples,
                 "encoded_frames":m.segments.iter().filter(|s|s.encoded).map(|s|s.at[1]-s.at[0]).sum::<u32>(),
                 "copied_gops":m.segments.iter().filter(|s|!s.encoded).count(),
+                "integrated_lufs":m.qa.decoded_sound.lufs,"true_peak_dbtp":m.qa.decoded_sound.true_peak_dbtp,
+                "master_gain_db":b.sound.master_gain_db,"duck_events":b.sound.duck_events,
                 "lufs":m.qa.decoded_sound.lufs,"dbtp":m.qa.decoded_sound.true_peak_dbtp,
                 "lag_samples":m.qa.alignment.iter().find_map(|a|a.lag_samples),
                 "black_frames":m.qa.black_frames.len(),
@@ -313,6 +357,7 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
             Ok(
                 json!({"revision":b.revision,"root":b.root,"timeline":b.timeline,"directory":dir,"proof":dir.join("proof.json"),"movies":movies,
                 "beats":b.beats.len(),"cuts":b.cuts.len(),"aac_encoded":b.aac_encoded,
+                "master_gain_db":b.sound.master_gain_db,"duck_events":b.sound.duck_events,
                 "duck_db":b.sound.max_duck_db,"remixed_blocks":b.remixed.len(),
                 "source_hits":b.sources.values().map(|s|s.hit_verified).sum::<usize>(),
                 "source_fills":b.sources.values().map(|s|s.rendered).sum::<usize>()}),

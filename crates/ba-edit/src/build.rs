@@ -130,7 +130,7 @@ fn verify_movie(
         decoded_frames += 1;
         Ok(())
     })?;
-    let decoded_sound = sound::check_meter(&decoded, t.mastering)?;
+    let decoded_sound = meter::measure(&decoded)?;
     let alignment = meter::alignment(reference, &decoded)?;
     for a in &alignment {
         if let Some(lag) = a.lag_samples {
@@ -195,17 +195,36 @@ impl Project {
         let generation = key("generation:v1", &(&root, stage.path().file_name()))?;
         codec::identity()?;
         let cut = Cut::compile(self, &t, &mut render)?;
-        let sound = sound::render(self, &t)?;
+        let mut calibration = master::Calibration::default();
+        let mut sound = sound::render(self, &t, calibration)?;
         let mut movies = Vec::new();
         for &profile in &t.profiles {
             let v = profile.video(&t);
             let (playlist, segments) = cut.playlist(v)?;
             let file = format!("{}.mp4", profile.name());
             let path = stage.path().join(&file);
-            codec::mux(&path, v, &playlist, &sound.audio, t.samples()?)?;
+            // Calibrate against the actual delivery codec, not a predicted
+            // AAC overshoot. Only the first profile can change the print.
+            let mut attempts = 0;
+            let qa = loop {
+                codec::mux(&path, v, &playlist, &sound.audio, t.samples()?)?;
+                let qa = verify_movie(&t, &path, profile, &segments, &sound.pcm)?;
+                if !calibration.adjust(&qa.decoded_sound, t.mastering)? {
+                    break qa;
+                }
+                ensure!(
+                    movies.is_empty() && attempts < 4,
+                    "decoded AAC misses targets: {:?} LUFS, {:?} dBTP",
+                    qa.decoded_sound.lufs,
+                    qa.decoded_sound.true_peak_dbtp
+                );
+                attempts += 1;
+                let mut retry = sound::render(self, &t, calibration)?;
+                retry.remixed = sound.remixed;
+                sound = retry;
+            };
             drop(playlist);
             fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
-            let qa = verify_movie(&t, &path, profile, &segments, &sound.pcm)?;
             let (blake3, sha256, bytes) = blob::digest(&path)?;
             movies.push(Movie {
                 profile,
@@ -297,13 +316,19 @@ impl Project {
 
     pub fn verify(&self, rev: Option<u64>) -> Result<Build> {
         let (t, mut b, dir) = self.published(rev)?;
-        let sound = sound::render(self, &t)?;
+        let sound = sound::render(self, &t, b.sound.calibration)?;
         ensure!(
             sound.proof.blocks == b.sound.blocks && sound.proof.aac == b.sound.aac,
             "mix drift"
         );
+        b.sound = sound.proof;
         for m in &mut b.movies {
             m.qa = verify_movie(&t, &dir.join(&m.file), m.profile, &m.segments, &sound.pcm)?;
+            let mut calibration = b.sound.calibration;
+            ensure!(
+                !calibration.adjust(&m.qa.decoded_sound, t.mastering)?,
+                "decoded AAC misses mastering targets"
+            );
         }
         b.beats = beats(&t)?;
         Ok(b)
@@ -366,7 +391,7 @@ impl Project {
             },
         )?;
         let thumbnail_pages = atlas.finish()?;
-        let peak_levels = evidence::peaks(&sound::render(self, &t)?.pcm)?;
+        let peak_levels = evidence::peaks(&sound::render(self, &t, b.sound.calibration)?.pcm)?;
         let result = MediaIndex {
             revision: t.revision,
             generation: b.generation,
