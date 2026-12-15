@@ -8,7 +8,8 @@
 set -euo pipefail
 
 SHA256="dacb8264197a3f7fda6001285a5a506fc97ee943881261c2c3bd63c882f22e05"
-URL="https://baku-upstream.anoma.ly/sha256/${SHA256}.tar.xz"
+MIRROR="${BAKU_MIRROR_BASE:-https://github.com/anomalyco/baku-upstream-mirror/releases/download/v5.3.0-usd26.08}"
+URL="${MIRROR%/}/blender-5.3.0-linux-x64.tar.xz"
 KERNELS="5.3/scripts/addons_core/cycles/lib"
 
 [ $# -eq 1 ] || { echo "usage: $0 <dir>" >&2; exit 2; }

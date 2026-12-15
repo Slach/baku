@@ -10,6 +10,8 @@
 # The release plan hashes the complete recipe in .github/release/lib-recipe-key.sh.
 #
 # usage: tools/ci-build-lib.sh <install dir>
+# BAKU_MIRROR_BASE overrides the versioned GitHub release URL for all Blender and
+# OpenUSD archives. A replica must serve identical files; failed downloads are fatal.
 # Environment: BA_CI_SRC (sources and build tree; default $RUNNER_TEMP/src), CCACHE, JOBS.
 set -euo pipefail
 

@@ -41,8 +41,8 @@ PATCH_FILE="${BAKU_PATCH:-${REPO_ROOT}/patches/blender-5.3-ba-lib.patch}"
 BLENDER_TAG="v5.3.0"
 BLENDER_COMMIT="02f0899d78e374b63e7181d9061e1f7ab03419cc"
 BLENDER_SHA256="e6720e6c339b37b04746272176aaa5a73dfb3f70368705e817704ae402f3f195"
-MIRROR="https://baku-upstream.anoma.ly/sha256"
-# OptiX v8.1.0
+MIRROR="${BAKU_MIRROR_BASE:-https://github.com/anomalyco/baku-upstream-mirror/releases/download/v5.3.0-usd26.08}"
+# OptiX v8.1.0 headers come directly from NVIDIA, outside the Blender mirror.
 OPTIX_COMMIT="50021ea0af6d41609a97777ceebbdf1e1d34efe7"
 
 case "$(uname -s)" in
@@ -327,7 +327,7 @@ sha256_of() {
 # The archives contain the pinned Git blobs with LFS pointers materialized. Only
 # publish a complete tree; never overlay a partial extraction or a developer checkout.
 install_tree() (
-  local dir=$1 commit=$2 digest=$3 tmp
+  local dir=$1 commit=$2 digest=$3 url=$4 tmp
   if [ -e "$dir/.git" ]; then
     [ "$(git -C "$dir" rev-parse HEAD)" = "$commit" ] || {
       echo "Expected $commit in $dir" >&2; exit 1
@@ -345,21 +345,25 @@ install_tree() (
   tmp="$(mktemp -d "$dir.tmp.XXXXXXXX")"
   trap 'rm -rf "$tmp"' EXIT
   echo "Fetching $dir at $commit"
-  curl -fsSL --retry 3 -o "$tmp/archive" "$MIRROR/$digest.tar.zst"
+  curl -fsSL --retry 3 -o "$tmp/archive" "$url"
   [ "$(sha256_of "$tmp/archive")" = "$digest" ] || {
     echo "SHA-256 mismatch for $dir (expected $digest)" >&2; exit 1
   }
   mkdir "$tmp/tree"
-  zstd -dcq "$tmp/archive" | tar -xf - -C "$tmp/tree"
+  case "$url" in
+    *.tar.gz) tar -xzf "$tmp/archive" -C "$tmp/tree" --strip-components=1 ;;
+    *.tar.zst) zstd -dcq "$tmp/archive" | tar -xf - -C "$tmp/tree" ;;
+    *) echo "Unsupported archive: $url" >&2; exit 1 ;;
+  esac
   printf '%s\n' "$digest" > "$tmp/tree/.baku-sha256"
   mv "$tmp/tree" "$dir"
 )
 
 echo "Blender $BLENDER_TAG and lib/$PLATFORM_LIBS"
-install_tree "$BLENDER_DIR" "$BLENDER_COMMIT" "$BLENDER_SHA256"
+install_tree "$BLENDER_DIR" "$BLENDER_COMMIT" "$BLENDER_SHA256" "${MIRROR%/}/blender.tar.zst"
 # BLENDER_LIBDIR may name a prepared local overlay.
 if [ -z "${BLENDER_LIBDIR:-}" ]; then
-  install_tree "$LIBDIR" "$LIB_COMMIT" "$LIB_SHA256"
+  install_tree "$LIBDIR" "$LIB_COMMIT" "$LIB_SHA256" "${MIRROR%/}/$PLATFORM_LIBS.tar.zst"
 fi
 [ -d "${LIBDIR}" ] || { echo "No lib dir at ${LIBDIR}: set BLENDER_LIBDIR to Blender's precompiled libs" >&2; exit 1; }
 
@@ -463,7 +467,8 @@ fi
 
 if [ "$PLATFORM_LIBS" = linux_x64 ]; then
   install_tree "$OPTIX_DIR" "$OPTIX_COMMIT" \
-    0b1f532ae6856a8ba5e2dabc2588cc7d97469f4559c994cc3f89528b475b6d6a
+    4edf6be8cef40b4f41c181ff181a033b996daf1d8c4206695e4da746137e6af1 \
+    "https://github.com/NVIDIA/optix-dev/archive/$OPTIX_COMMIT.tar.gz"
 fi
 
 # Apply our C ABI shim patch idempotently, judged by the patch itself and not by the existence of
