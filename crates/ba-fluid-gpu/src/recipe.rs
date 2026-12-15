@@ -142,6 +142,7 @@ liquid_fields!(
     surface_particles_per_cell,
     enable_morton_sort,
     mixing_rate,
+    metered_inlet,
 );
 
 fn take_preset(map: &mut Map<String, Value>) -> FluidResult<Option<LiquidPreset>> {

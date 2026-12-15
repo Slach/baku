@@ -168,7 +168,7 @@ if (!Object.hasOwn(recipes, shot)) throw Error("Choose beer, latte, plunge or ma
 const config = recipes[shot]();
 const [x, y] = config.domain_max;
 return ba.fluid.solve({
-  preset: "water", frames: 36, domain_min: [-x, -y, 0], emitters, colliders,
+  preset: "water", metered_inlet: true, frames: 36, domain_min: [-x, -y, 0], emitters, colliders,
   narrow_band: true, max_particles: 1900000, surface_particles_per_cell: 6,
   meshing: { surface_scale: 2 }, viscosity_iters: 4, receivers: [], playback: "none",
   sequence_dir: params.cache ?? shot, output_object: "Flow", ...config,

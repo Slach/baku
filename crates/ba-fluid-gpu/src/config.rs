@@ -452,6 +452,9 @@ pub struct LiquidConfig {
     pub foam: FoamConfig,
     /// Surfactant/mixing rate (s^-1, 0 disables component mixing).
     pub mixing_rate: f32,
+    /// Meter continuous jets by the positive nozzle-relative normal flux.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub metered_inlet: bool,
 }
 
 /// Default capacity, independent of the number emitted or actually resident.
@@ -501,6 +504,7 @@ impl LiquidConfig {
                 whitewater: WhitewaterConfig::default(),
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
+                metered_inlet: false,
             },
             LiquidPreset::ArterialBlood => Self {
                 preset,
@@ -527,6 +531,7 @@ impl LiquidConfig {
                 },
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
+                metered_inlet: false,
             },
             LiquidPreset::ThickBlood => Self {
                 preset,
@@ -548,6 +553,7 @@ impl LiquidConfig {
                 whitewater: WhitewaterConfig::blood_splatter(),
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
+                metered_inlet: false,
             },
             LiquidPreset::Ooze => Self {
                 preset,
@@ -572,6 +578,7 @@ impl LiquidConfig {
                 },
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
+                metered_inlet: false,
             },
             LiquidPreset::Honey => Self {
                 preset,
@@ -596,6 +603,7 @@ impl LiquidConfig {
                 },
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
+                metered_inlet: false,
             },
             LiquidPreset::Slime => Self {
                 preset,
