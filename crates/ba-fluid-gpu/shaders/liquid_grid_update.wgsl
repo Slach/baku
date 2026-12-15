@@ -145,72 +145,28 @@ fn fetch_color(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32, fx: u32, fy
   return clamp(m, 0.0, 1.0);
 }
 
-// Outward unit normal n_out = -grad(C) / |grad(C)| evaluated on the face
-// between cell A and cell B along `axis` (0=x, 1=y, 2=z), returning component
-// along `axis` for exact div(n_out) curvature.
-// On any flat 1D declining profile C(x) = [1, 0.8, 0], n_out is constant (+1,0,0)
-// on both +x and -x faces so div(n_out) === 0.0 identically!
-fn face_normal_axis_component(
-  ax: i32, ay: i32, az: i32,
-  bx: i32, by: i32, bz: i32,
-  axis: u32,
-  nx: i32, ny: i32, nz: i32,
-  fx: u32, fy: u32,
-) -> f32 {
-  let ca = fetch_color(ax, ay, az, nx, ny, nz, fx, fy);
-  let cb = fetch_color(bx, by, bz, nx, ny, nz, fx, fy);
-  let gn = cb - ca; // normal derivative * dx
-
-  var gt1: f32 = 0.0;
-  var gt2: f32 = 0.0;
-  if (axis == 0u) {
-    let c_yp = 0.5 * (fetch_color(ax, ay + 1, az, nx, ny, nz, fx, fy) + fetch_color(bx, by + 1, bz, nx, ny, nz, fx, fy));
-    let c_ym = 0.5 * (fetch_color(ax, ay - 1, az, nx, ny, nz, fx, fy) + fetch_color(bx, by - 1, bz, nx, ny, nz, fx, fy));
-    let c_zp = 0.5 * (fetch_color(ax, ay, az + 1, nx, ny, nz, fx, fy) + fetch_color(bx, by, bz + 1, nx, ny, nz, fx, fy));
-    let c_zm = 0.5 * (fetch_color(ax, ay, az - 1, nx, ny, nz, fx, fy) + fetch_color(bx, by, bz - 1, nx, ny, nz, fx, fy));
-    gt1 = 0.5 * (c_yp - c_ym);
-    gt2 = 0.5 * (c_zp - c_zm);
-  } else if (axis == 1u) {
-    let c_xp = 0.5 * (fetch_color(ax + 1, ay, az, nx, ny, nz, fx, fy) + fetch_color(bx + 1, by, bz, nx, ny, nz, fx, fy));
-    let c_xm = 0.5 * (fetch_color(ax - 1, ay, az, nx, ny, nz, fx, fy) + fetch_color(bx - 1, by, bz, nx, ny, nz, fx, fy));
-    let c_zp = 0.5 * (fetch_color(ax, ay, az + 1, nx, ny, nz, fx, fy) + fetch_color(bx, by, bz + 1, nx, ny, nz, fx, fy));
-    let c_zm = 0.5 * (fetch_color(ax, ay, az - 1, nx, ny, nz, fx, fy) + fetch_color(bx, by, bz - 1, nx, ny, nz, fx, fy));
-    gt1 = 0.5 * (c_xp - c_xm);
-    gt2 = 0.5 * (c_zp - c_zm);
-  } else {
-    let c_xp = 0.5 * (fetch_color(ax + 1, ay, az, nx, ny, nz, fx, fy) + fetch_color(bx + 1, by, bz, nx, ny, nz, fx, fy));
-    let c_xm = 0.5 * (fetch_color(ax - 1, ay, az, nx, ny, nz, fx, fy) + fetch_color(bx - 1, by, bz, nx, ny, nz, fx, fy));
-    let c_yp = 0.5 * (fetch_color(ax, ay + 1, az, nx, ny, nz, fx, fy) + fetch_color(bx, by + 1, bz, nx, ny, nz, fx, fy));
-    let c_ym = 0.5 * (fetch_color(ax, ay - 1, az, nx, ny, nz, fx, fy) + fetch_color(bx, by - 1, bz, nx, ny, nz, fx, fy));
-    gt1 = 0.5 * (c_xp - c_xm);
-    gt2 = 0.5 * (c_yp - c_ym);
-  }
-
-  let g2 = gn * gn + gt1 * gt1 + gt2 * gt2;
-  if (g2 < 1e-8) {
-    return 0.0;
-  }
-  // Outward unit normal n_out = -grad(C) / |grad(C)| -> component is -gn / |g|
-  return -gn * inverseSqrt(g2);
+fn interface_colour(p:vec3<i32>)->f32{
+  let n=vec3<i32>(params.grid_dims.xyz);
+  if (any(p<vec3<i32>(0)) || any(p>=n) ||
+      is_cell_solid(p.x,p.y,p.z,n.x,n.y,n.z)) {return 1.0;}
+  return fetch_color(p.x,p.y,p.z,n.x,n.y,n.z,params.grid_dims.x+1u,params.grid_dims.y+1u);
 }
 
-// Balanced CSF curvature kappa = div(n_out) [1/m] at cell (ix, iy, iz).
-// Positive for a convex liquid drop (+2/R); identically 0 on any flat interface.
-fn cell_curvature(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32, fx: u32, fy: u32, inv_dx: f32) -> f32 {
-  if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) {
-    return 0.0;
+// Symmetric face mobility. On a free surface extend the liquid's
+// properties rather than allowing the empty cell's preset to win.
+fn capillary_face(lo:u32,hi:u32,a:f32,b:f32)->vec2<f32>{
+  if(!PHASES || params.densities.x<=0.0){
+    return vec2<f32>(params.fluid_phys.w,1.0/params.fluid_phys.x);
   }
-  let nx_p = face_normal_axis_component(ix, iy, iz, ix + 1, iy, iz, 0u, nx, ny, nz, fx, fy);
-  let nx_m = face_normal_axis_component(ix - 1, iy, iz, ix, iy, iz, 0u, nx, ny, nz, fx, fy);
-  let ny_p = face_normal_axis_component(ix, iy, iz, ix, iy + 1, iz, 1u, nx, ny, nz, fx, fy);
-  let ny_m = face_normal_axis_component(ix, iy - 1, iz, ix, iy, iz, 1u, nx, ny, nz, fx, fy);
-  let nz_p = face_normal_axis_component(ix, iy, iz, ix, iy, iz + 1, 2u, nx, ny, nz, fx, fy);
-  let nz_m = face_normal_axis_component(ix, iy, iz - 1, ix, iy, iz, 2u, nx, ny, nz, fx, fy);
-  let div_n = (nx_p - nx_m + ny_p - ny_m + nz_p - nz_m) * inv_dx;
-  return clamp(div_n, -2.0 * inv_dx, 2.0 * inv_dx);
+  let x=select(lo,hi,a<=0.15);
+  let y=select(hi,lo,b<=0.15);
+  let sigma=0.5*dot(mass_fractions(x)+mass_fractions(y),params.tensions);
+  let d=params.densities;
+  let minimum=min(min(d.x,d.y),min(d.z,d.w));
+  let inverse=0.5*(1.0/material_rho(x)+1.0/material_rho(y));
+  return vec2<f32>(sigma,round(1023.0*minimum*inverse)/(1023.0*minimum));
 }
 
-// ---------------------------------------------------------------------------
 // Entry 1: grid_normalize_and_forces (dispatched over face grid fx x fy x fz)
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
@@ -307,43 +263,47 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
     rho = material_rho(fidx);
     sigma = dot(mass_fractions(fidx), params.tensions);
   }
-  if (sigma > 0.0 && dt > 0.0) {
-    // Capillary acceleration safety limit (keeps explicit CSF stable at any dx)
-    let dv_cap = min(max_speed * 0.15, sqrt(max(sigma / (rho * dx), 0.0)) * 2.0);
-    if (u_valid && ix > 0 && ix < inx) {
-      let c_lo = fetch_color(ix - 1, iy, iz, inx, iny, inz, fx, fy);
-      let c_hi = fetch_color(ix, iy, iz, inx, iny, inz, fx, fy);
-      let dc = c_hi - c_lo;
-      if (abs(dc) > 1e-4) {
-        let k_lo = cell_curvature(ix - 1, iy, iz, inx, iny, inz, fx, fy, inv_dx);
-        let k_hi = cell_curvature(ix, iy, iz, inx, iny, inz, fx, fy, inv_dx);
-        let kf = 0.5 * (k_lo + k_hi);
-        let dv = clamp((sigma * kf * dc * inv_dx / rho) * dt, -dv_cap, dv_cap);
-        u = u + dv;
+  if ((PHASES || sigma>0.0) && dt>0.0) {
+    if (u_valid && ix>0 && ix<inx) {
+      let low=vec3<i32>(ix - 1, iy, iz);
+      let high=vec3<i32>(ix,iy,iz);
+      let c_lo=interface_colour(low);
+      let c_hi=interface_colour(high);
+      let dc=c_hi-c_lo;
+      if(abs(dc)>1e-4) {
+        let props=capillary_face(fidx-1u,fidx,c_lo,c_hi);
+        let k=0.5*(interface_curvature(low)+interface_curvature(high));
+        let scale=props.x*props.y*inv_dx;
+        let limit=min(max_speed*0.15,2.0*sqrt(max(0.0,scale)));
+        u+=clamp(scale*k*dc*inv_dx*dt,-limit,limit);
       }
     }
-    if (v_valid && iy > 0 && iy < iny) {
-      let c_lo = fetch_color(ix, iy - 1, iz, inx, iny, inz, fx, fy);
-      let c_hi = fetch_color(ix, iy, iz, inx, iny, inz, fx, fy);
-      let dc = c_hi - c_lo;
-      if (abs(dc) > 1e-4) {
-        let k_lo = cell_curvature(ix, iy - 1, iz, inx, iny, inz, fx, fy, inv_dx);
-        let k_hi = cell_curvature(ix, iy, iz, inx, iny, inz, fx, fy, inv_dx);
-        let kf = 0.5 * (k_lo + k_hi);
-        let dv = clamp((sigma * kf * dc * inv_dx / rho) * dt, -dv_cap, dv_cap);
-        v = v + dv;
+    if (v_valid && iy>0 && iy<iny) {
+      let low=vec3<i32>(ix, iy - 1, iz);
+      let high=vec3<i32>(ix,iy,iz);
+      let c_lo=interface_colour(low);
+      let c_hi=interface_colour(high);
+      let dc=c_hi-c_lo;
+      if(abs(dc)>1e-4) {
+        let props=capillary_face(fidx-fx,fidx,c_lo,c_hi);
+        let k=0.5*(interface_curvature(low)+interface_curvature(high));
+        let scale=props.x*props.y*inv_dx;
+        let limit=min(max_speed*0.15,2.0*sqrt(max(0.0,scale)));
+        v+=clamp(scale*k*dc*inv_dx*dt,-limit,limit);
       }
     }
-    if (w_valid && iz > 0 && iz < inz) {
-      let c_lo = fetch_color(ix, iy, iz - 1, inx, iny, inz, fx, fy);
-      let c_hi = fetch_color(ix, iy, iz, inx, iny, inz, fx, fy);
-      let dc = c_hi - c_lo;
-      if (abs(dc) > 1e-4) {
-        let k_lo = cell_curvature(ix, iy, iz - 1, inx, iny, inz, fx, fy, inv_dx);
-        let k_hi = cell_curvature(ix, iy, iz, inx, iny, inz, fx, fy, inv_dx);
-        let kf = 0.5 * (k_lo + k_hi);
-        let dv = clamp((sigma * kf * dc * inv_dx / rho) * dt, -dv_cap, dv_cap);
-        w = w + dv;
+    if (w_valid && iz>0 && iz<inz) {
+      let low=vec3<i32>(ix, iy, iz - 1);
+      let high=vec3<i32>(ix,iy,iz);
+      let c_lo=interface_colour(low);
+      let c_hi=interface_colour(high);
+      let dc=c_hi-c_lo;
+      if(abs(dc)>1e-4) {
+        let props=capillary_face(fidx-fx*fy,fidx,c_lo,c_hi);
+        let k=0.5*(interface_curvature(low)+interface_curvature(high));
+        let scale=props.x*props.y*inv_dx;
+        let limit=min(max_speed*0.15,2.0*sqrt(max(0.0,scale)));
+        w+=clamp(scale*k*dc*inv_dx*dt,-limit,limit);
       }
     }
   }

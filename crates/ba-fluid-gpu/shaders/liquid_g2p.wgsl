@@ -242,22 +242,11 @@ fn liquid_mass(c: vec3<i32>) -> f32 {
   return grid_vel[face_index_clamped(c.x, c.y, c.z)].w;
 }
 
-// Convex free-surface curvature in grid-scaled units (kappa * dx). The color
-// field is 1 in liquid and 0 in air, so a convex crest has a negative
-// Laplacian of liquid mass. The gradient floor screens the flat-interface
-// turning-line singularity; no curvature is reported without a surface.
-fn free_surface_curvature_dx(c: vec3<i32>) -> f32 {
-  let m = liquid_mass(c);
-  let mxp = liquid_mass(c + vec3<i32>(1, 0, 0));
-  let mxm = liquid_mass(c - vec3<i32>(1, 0, 0));
-  let myp = liquid_mass(c + vec3<i32>(0, 1, 0));
-  let mym = liquid_mass(c - vec3<i32>(0, 1, 0));
-  let mzp = liquid_mass(c + vec3<i32>(0, 0, 1));
-  let mzm = liquid_mass(c - vec3<i32>(0, 0, 1));
-  let g = vec3<f32>(0.5 * (mxp - mxm), 0.5 * (myp - mym), 0.5 * (mzp - mzm));
-  let lap = mxp + mxm + myp + mym + mzp + mzm - 6.0 * m;
-  let convex = max(-lap, 0.0);
-  return min(convex / max(length(g), 0.05), 8.0);
+fn interface_colour(p:vec3<i32>)->f32{
+  return clamp(liquid_mass(p),0.0,1.0);
+}
+fn free_surface_curvature_dx(c:vec3<i32>)->f32{
+  return max(0.0,interface_curvature(c));
 }
 
 // Contact-edge impingement shear stress [Pa]. The viscous estimate uses the
