@@ -328,7 +328,7 @@ sha256_of() {
 # publish a complete tree; never overlay a partial extraction or a developer checkout.
 install_tree() (
   local dir=$1 commit=$2 digest=$3 url=$4 tmp
-  if [ -e "$dir/.git" ]; then
+  if [ -e "$dir/.git" ] && [ ! -f "$dir/.baku-sha256" ]; then
     [ "$(git -C "$dir" rev-parse HEAD)" = "$commit" ] || {
       echo "Expected $commit in $dir" >&2; exit 1
     }
@@ -364,6 +364,8 @@ install_tree "$BLENDER_DIR" "$BLENDER_COMMIT" "$BLENDER_SHA256" "${MIRROR%/}/ble
 # BLENDER_LIBDIR may name a prepared local overlay.
 if [ -z "${BLENDER_LIBDIR:-}" ]; then
   install_tree "$LIBDIR" "$LIB_COMMIT" "$LIB_SHA256" "${MIRROR%/}/$PLATFORM_LIBS.tar.zst"
+  # platform_apple.cmake checks for .git even on a verified archive.
+  if [ "$PLATFORM_LIBS" = macos_arm64 ] && [ ! -e "$LIBDIR/.git" ]; then mkdir "$LIBDIR/.git"; fi
 fi
 [ -d "${LIBDIR}" ] || { echo "No lib dir at ${LIBDIR}: set BLENDER_LIBDIR to Blender's precompiled libs" >&2; exit 1; }
 

@@ -552,6 +552,10 @@ if ($materialXNeedsStub) {
 }
 
 Set-OverlayLink (Join-Path $Overlay 'usd') $Prefix
+# platform_win32.cmake also checks for .git when the libraries came from an archive.
+if (-not (Test-Path -LiteralPath "$Overlay\.git")) {
+    New-Item -ItemType Directory -Path "$Overlay\.git" | Out-Null
+}
 
 # ---------------------------------------------------------------------------
 # 2/6. source tree + Blender patches

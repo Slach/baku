@@ -342,6 +342,8 @@ for entry in "$BLENDER_LIBDIR"/*; do
   ln -sfn "$entry" "$OVERLAY/$name"
 done
 shopt -u nullglob dotglob 2>/dev/null || true
+# Blender's macOS check also applies to overlays of libraries without Git metadata.
+if [ "$PLATFORM" = macos ] && [ ! -e "$OVERLAY/.git" ]; then mkdir "$OVERLAY/.git"; fi
 [ "$(readlink "$OVERLAY/usd" 2>/dev/null)" = "$PREFIX" ] || ln -sfn "$PREFIX" "$OVERLAY/usd"
 mkdir -p "$PREFIX"
 
