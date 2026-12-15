@@ -10,6 +10,12 @@ use blender_sys::rna;
 use std::collections::BTreeMap;
 
 const GRAPH: &str = "baku_fluid_graph";
+// Review calibration: wet surface / resolved glints / diffuse core.
+// Keep the same projected-area scale when varying raster pitch.
+const SURFACE_SHARE: f32 = 0.10;
+const FILM_SHARE: f32 = 0.25;
+const CORE_SHARE: f32 = 1. - SURFACE_SHARE - FILM_SHARE;
+
 const DROPLETS: &str = "BA Fluid Droplets";
 
 fn node(tree: R, kind: &str, x: f32, y: f32) -> Result<R, String> {
@@ -255,13 +261,21 @@ fn surface_detail(
         let depth = math("MULTIPLY", -1120., 920.)?;
         connect(coverage, 0, depth, 0)?;
         connect(drainage, 0, depth, 1)?;
-        let froth = node(tree, "ShaderNodeMapRange", -880., 920.)?;
-        froth.set_str("interpolation_type", "SMOOTHERSTEP")?;
-        froth.set_bool("clamp", true)?;
-        connect(depth, 0, froth, 0)?;
-        constant(froth, 1, 0.16)?;
-        constant(froth, 2, 0.94)?;
-        constant(froth, 4, 0.17)?;
+        // Invert the coverage transfer and spend only the unresolved
+        // surface share here: 1 - exp(-share * tau), tau=-ln(1-C).
+        // Hold film and volume paths to separate shares of the same budget.
+        let uncovered = math("SUBTRACT", -1050., 1100.)?;
+        constant(uncovered, 0, 1.)?;
+        connect(depth, 0, uncovered, 1)?;
+        let floor = math("MAXIMUM", -830., 1100.)?;
+        connect(uncovered, 0, floor, 0)?;
+        constant(floor, 1, 1e-5)?;
+        let transmitted = math("POWER", -610., 1100.)?;
+        connect(floor, 0, transmitted, 0)?;
+        constant(transmitted, 1, SURFACE_SHARE)?;
+        let froth = math("SUBTRACT", -405., 1100.)?;
+        constant(froth, 0, 1.)?;
+        connect(transmitted, 0, froth, 1)?;
         let foam_mix = node(tree, "ShaderNodeMixRGB", -520., 520.)?;
         foam_mix.set_str("blend_type", "MIX")?;
         connect(froth, 0, foam_mix, 0)?;
@@ -340,10 +354,10 @@ fn dielectric(look: &BeerLambertLiquidShader, variant: &Variant) -> Result<R, St
     };
     let revision = if variant.is_legacy() {
         "v4"
+    } else if variant.foam.is_some() {
+        "optical-depth-6"
     } else if variant.phase_sss {
         "v8"
-    } else if variant.foam.is_some() {
-        "v7"
     } else {
         "v6"
     };
@@ -557,7 +571,7 @@ pub(super) fn resolved_look(seq: &Sequence) -> Result<BeerLambertLiquidShader, S
 fn film_material(foam: ba_fluid_gpu::FoamConfig) -> Result<R, String> {
     let materials = R::data()?.ptr("materials")?;
     let digest = blake3::hash(&serde_json::to_vec(&foam.tint).map_err(|e| e.to_string())?).to_hex();
-    let name = format!("BA V9 film · {}", &digest[..16]);
+    let name = format!("BA AB6 film · {}", &digest[..16]);
     if let Some(mat) = materials.named(&name)?
         && tagged(mat, &name)
     {
@@ -604,11 +618,11 @@ fn film_material(foam: ba_fluid_gpu::FoamConfig) -> Result<R, String> {
     weight
         .ptr("inputs")?
         .at(1)?
-        .write("default_value", Arg::Num(1.75))?;
+        .write("default_value", Arg::Num(f64::from(2. * FILM_SHARE)))?;
     weight
         .ptr("inputs")?
         .at(2)?
-        .write("default_value", Arg::Num(0.085))?;
+        .write("default_value", Arg::Num(f64::from(0.12 * FILM_SHARE)))?;
     let mix = node(tree, "ShaderNodeMixShader", 0., 160.)?;
     for (i, src) in [weight, clear, film].into_iter().enumerate() {
         link(tree, src, 0, mix.ptr("inputs")?.at(i)?)?;
@@ -630,9 +644,12 @@ struct Raft {
 /// pitch so changing the physical scene scale does not change opacity.
 fn froth_volume(foam: ba_fluid_gpu::FoamConfig, pitch: f32) -> Result<R, String> {
     let materials = R::data()?.ptr("materials")?;
-    let digest =
-        blake3::hash(&serde_json::to_vec(&(foam.tint, pitch)).map_err(|e| e.to_string())?).to_hex();
-    let name = format!("BA V10 mist · {}", &digest[..16]);
+    let digest = blake3::hash(
+        &serde_json::to_vec(&(foam.tint, pitch, foam.bubble_radius_mm))
+            .map_err(|e| e.to_string())?,
+    )
+    .to_hex();
+    let name = format!("BA AB6 mist · {}", &digest[..16]);
     if let Some(mat) = materials.named(&name)?
         && tagged(mat, &name)
     {
@@ -652,9 +669,13 @@ fn froth_volume(foam: ba_fluid_gpu::FoamConfig, pitch: f32) -> Result<R, String>
         socket_output(info, "Density")?,
         gain.ptr("inputs")?.at(0)?,
     )?;
+    // Projected area per volume of monodisperse spheres: 3φ/(4r).
+    // Radius is the configured upper bound, not the VDB sample spacing.
+    let r = (0.001 * foam.bubble_radius_mm).max(1e-5);
+    let extinction = CORE_SHARE * 3. * 0.32 / (4. * r);
     gain.ptr("inputs")?
         .at(1)?
-        .write("default_value", Arg::Num((0.115 / pitch).into()))?;
+        .write("default_value", Arg::Num(extinction.into()))?;
     link(tree, gain, 0, input(scatter, "Density")?)?;
     input(scatter, "Anisotropy")?.write("default_value", Arg::Num(0.36))?;
     link(tree, scatter, 0, input(output, "Volume")?)?;
