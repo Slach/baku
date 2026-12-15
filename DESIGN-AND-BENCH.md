@@ -18,8 +18,9 @@ test adapters depend on the command layer.
 
 Linux x86-64 and macOS arm64 release builds link a private movie codec
 library under `lib/edit` from the pinned FFmpeg 8 archives before discarding
-the SDK. Project editing and history do not load it. For Windows movie
-work, supply a matching `ba_media.dll` through an absolute `BAKU_EDIT_LIB_DIR`.
+the SDK. Windows x64 builds `lib/edit/ba_media.dll` as a PE export forwarder
+to the FFmpeg 8 DLLs beside `ba.exe` in `bin`. The staging and ZIP gates
+verify all forwarded symbols. Project editing and history do not load it.
 A standalone Linux build can use:
 
 ```sh

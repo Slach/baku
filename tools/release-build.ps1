@@ -25,7 +25,8 @@ bf_intern_ktx_bridge.dll must be non-empty PE images (beside each other, the fla
 layout) exporting ba_init/ba_abi_manifest, UsdStage and decodeFromFile/encodeToFile; no .dll or
 .exe anywhere in the package may import python3*.dll or export a CPython/boost::python symbol; and
 no .py, .pyc, .pyo, 5.3\python or __pycache__ may exist (only the SPDX Python-2.0.txt license text
-is exempt). Nothing inspected never passes: fewer than the five required PE files is a failure.
+is exempt). lib/edit/ba_media.dll must forward the entire edit API to the bundled FFmpeg DLLs.
+Nothing inspected never passes: fewer than the six required PE files is a failure.
 It runs the staged ba and ba-daemon (whose imports load baku.dll) with PATH reduced to the system
 directories, so only the package's own copies resolve, and checks the version they report.
 
@@ -107,6 +108,7 @@ function Stop-Build([string] $Message) {
 }
 
 . "$PSScriptRoot\msvc.ps1"
+. "$PSScriptRoot\build-edit-codecs.ps1"
 
 # A DLL the loader finds without the package: System32, its downlevel folder, or an API set
 # (a virtual DLL name the loader maps through the schema, with no file of its own).
@@ -267,6 +269,8 @@ function Get-PayloadFindings([string] $Package, [System.Collections.Generic.List
 function Test-Package([string] $Package, [string] $Version) {
     $bin = [IO.Path]::Combine($Package, 'bin')
     $bad = New-Object System.Collections.Generic.List[string]
+    # Both -StageOnly and -Pack must reject an absent, stale or invalid edit DLL.
+    Test-EditCodecs $Package
 
     foreach ($relative in @('LICENSE', 'bin/ba.exe', 'bin/ba-daemon.exe', 'bin/baku.dll',
             'bin/usd_ms.dll', 'bin/bf_intern_ktx_bridge.dll',
@@ -329,8 +333,8 @@ function Test-Package([string] $Package, [string] $Version) {
     Get-RequiredFindings $bin $bad
     $peChecked = Get-BinaryFindings $Package $bad
     Get-PayloadFindings $Package $bad
-    if ($peChecked -lt 5) {
-        $bad.Add("only $peChecked PE file(s) inspected in the package (at least 5 required: ba.exe, ba-daemon.exe, baku.dll, usd_ms.dll, bf_intern_ktx_bridge.dll)")
+    if ($peChecked -lt 6) {
+        $bad.Add("only $peChecked PE file(s) inspected in the package (at least 6 required, including ba_media.dll)")
     }
 
     $problems = $bad.ToArray()
@@ -652,6 +656,8 @@ try {
         }
         $data = [IO.Path]::Combine($LibDir, '5.3')
         Copy-Item -LiteralPath $data -Destination ([IO.Path]::Combine($package, 'lib')) -Recurse -Force
+        # Use the staged FFmpeg DLLs, including when the lib came from the signed cache.
+        New-EditCodecs $package
         Copy-Item -LiteralPath ([IO.Path]::Combine($root, 'LICENSE')) -Destination $package -Force
         Copy-Item -LiteralPath $skill -Destination ([IO.Path]::Combine($package, 'skills')) -Recurse -Force
         # Vendored third-party attribution, beside the SPDX licenses Blender's install carries.
