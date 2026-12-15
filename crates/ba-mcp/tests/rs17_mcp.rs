@@ -333,7 +333,7 @@ fn tool_names(tools: &[Value]) -> BTreeSet<String> {
 
 fn registry_names() -> BTreeMap<String, CommandSpec> {
     SpecRegistry::load_all()
-        .all()
+        .mcp_commands()
         .into_iter()
         .map(|spec| (spec.mcp_tool_name(), spec.clone()))
         .collect()
@@ -349,7 +349,7 @@ fn required_has_session(schema: &Value) -> bool {
         .is_some_and(|required| required.contains(&json!("session")))
 }
 
-/// Every registry command is one tool; only session.open/reset may omit the target
+/// each listed registry command is one tool; only session.open/reset may omit the target
 /// (unless strict attach), schema.* take any live worker, and no modern catalog offers
 /// ba_session_use.
 fn check_modern_catalog(
@@ -675,7 +675,7 @@ fn initialize_ping_and_protocol_negotiation() {
     );
 }
 
-/// The modern catalog is the exhaustive command audit: every registry command is
+/// The modern catalog is the exhaustive command audit: each listed registry command is
 /// one tool, named once, with only session.open/reset able to omit the target.
 /// The slim list is the same catalog without outputSchemas.
 #[test]
@@ -684,7 +684,7 @@ fn modern_catalog_is_exhaustive_in_full_and_slim_forms() {
     let registry = SpecRegistry::load_all();
     let specs = registry_names();
     assert_eq!(tool_count(), specs.len());
-    for spec in registry.all() {
+    for spec in registry.mcp_commands() {
         assert!(
             ba_mcp::tools::classified(&spec.name),
             "unclassified registry command '{}'",
@@ -1153,7 +1153,7 @@ fn modern_fixed_socket_routes_calls_and_strips_the_session_key() {
 
 fn specs() -> Vec<CommandSpec> {
     SpecRegistry::load_all()
-        .all()
+        .mcp_commands()
         .into_iter()
         .cloned()
         .collect()
@@ -1538,7 +1538,7 @@ fn modern_rejects_batches_before_any_side_effect() {
 #[test]
 fn tools_list_is_generated_from_registry() {
     let registry = SpecRegistry::load_all();
-    let specs: Vec<CommandSpec> = registry.all().into_iter().cloned().collect();
+    let specs: Vec<CommandSpec> = registry.mcp_commands().into_iter().cloned().collect();
     assert_eq!(tool_count(), specs.len());
     let by_mcp: BTreeMap<String, CommandSpec> = specs
         .iter()
@@ -1666,7 +1666,7 @@ fn output_schemas_accept_the_job_acceptance_on_every_job_accepting_tool() {
     let accepted = |cmd: &str| json!({"accepted": true, "background": true, "job_id": "job-000001", "cmd": cmd, "state": "queued", "hint": "Call job.wait"});
     let registry = SpecRegistry::load_all();
     let mut checked = 0;
-    for spec in registry.all() {
+    for spec in registry.mcp_commands() {
         let errs = validate_params(&accepted(&spec.name), &output_schema(spec));
         assert_eq!(
             errs.is_empty(),
@@ -1785,7 +1785,7 @@ fn check_coverage(spec: &Value, mcp: &Value, path: &str, errs: &mut Vec<String>)
 #[test]
 fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
     let mut errs = Vec::new();
-    for spec in SpecRegistry::load_all().all() {
+    for spec in SpecRegistry::load_all().mcp_commands() {
         let schema = input_schema(spec);
         let props = &schema["properties"];
         for (key, value) in spec_root_properties(&spec.params_schema) {
@@ -1800,6 +1800,12 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                         .get(&key)
                         .is_some()
                 );
+                continue;
+            }
+            if spec.name == "render.sequence" && key == "farm_calibration" {
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                assert_eq!(value["enum"], json!(["default", "strict", "off"]));
                 continue;
             }
             if JOB_OPTION_KEYS.contains(&key.as_str()) {
@@ -1834,7 +1840,7 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
 
 #[test]
 fn mcp_schemas_accept_every_documented_example() {
-    for spec in SpecRegistry::load_all().all() {
+    for spec in SpecRegistry::load_all().mcp_commands() {
         let schema = input_schema(spec);
         for example in &spec.examples {
             let errs = validate_params(&example.params, &schema);

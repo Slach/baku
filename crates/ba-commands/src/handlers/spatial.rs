@@ -21,6 +21,7 @@ use super::scene::{
     round_vec3, shim_err,
 };
 
+mod lint;
 mod pose;
 
 type V3 = [f64; 3];
@@ -2976,6 +2977,28 @@ fn aabb_row(objs: &[Obj], c: &Candidate) -> Map<String, Value> {
     }
 }
 
+fn exact_pairs(
+    engine: &BlenderEngine,
+    pairs: Vec<Value>,
+    frame: Option<i64>,
+) -> Result<Vec<Value>, CommandError> {
+    let mut req = json!({"pairs": pairs});
+    if let Some(frame) = frame {
+        req["frame"] = json!(frame);
+    }
+    let raw = engine
+        .inspect_op_json("spatial_overlap", &req.to_string())
+        .map_err(shim_err)?;
+    let mut v = parse_shim(&raw, "spatial_overlap")?;
+    match v["pairs"].take() {
+        Value::Array(rows) if rows.len() == pairs.len() => Ok(rows),
+        _ => Err(CommandError::new(
+            ErrorCode::BlenderError,
+            "Incomplete spatial_overlap results",
+        )),
+    }
+}
+
 pub fn handle_overlaps(
     ctx: &mut CommandContext<'_>,
     params: &Value,
@@ -3091,20 +3114,7 @@ pub fn handle_overlaps(
             .iter()
             .map(|c| json!([objs[c.a].name, objs[c.b].name]))
             .collect();
-        let mut req = json!({"pairs": pairs});
-        if let Some(frame) = frame {
-            req["frame"] = json!(frame);
-        }
-        let raw = ctx
-            .engine
-            .inspect_op_json("spatial_overlap", &req.to_string())
-            .map_err(shim_err)?;
-        let v = parse_shim(&raw, "spatial_overlap")?;
-        let results = v
-            .get("pairs")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let results = exact_pairs(ctx.engine, pairs, frame)?;
         for (c, res) in candidates.iter().zip(results.iter()) {
             let tris = res
                 .get("intersecting_tris")
@@ -3159,6 +3169,7 @@ pub fn handle_overlaps(
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("camera.project", handle_project);
     reg.register("camera.fit", handle_fit);
+    reg.register("scene.lint", lint::handle);
     reg.register("scene.overlaps", handle_overlaps);
 }
 

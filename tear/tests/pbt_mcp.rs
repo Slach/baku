@@ -83,10 +83,10 @@ fn p_mcp_1_tools_commands_bijection() {
     let reg = registry();
     let mut defs = ba_mcp::tool_definitions();
     assert_eq!(defs.pop().expect("ba_describe")["name"], DESCRIBE_TOOL);
-    assert_eq!(defs.len(), reg.all().len());
-    assert_eq!(ba_mcp::tool_count(), reg.all().len());
+    assert_eq!(defs.len(), reg.mcp_commands().len());
+    assert_eq!(ba_mcp::tool_count(), reg.mcp_commands().len());
     let (server, _) = server();
-    assert_eq!(server.tool_count(), reg.all().len());
+    assert_eq!(server.tool_count(), reg.mcp_commands().len());
 
     let mut tool_names = BTreeSet::new();
     let mut commands = BTreeSet::new();
@@ -110,7 +110,15 @@ fn p_mcp_1_tools_commands_bijection() {
         assert!(tool_names.insert(name), "duplicate tool name");
         assert!(commands.insert(command), "two tools for one command");
     }
-    assert_eq!(commands, reg.names().into_iter().collect());
+    assert!(reg.get("scene.lint").is_some());
+    assert!(!commands.contains("scene.lint"));
+    assert_eq!(
+        commands,
+        reg.names()
+            .into_iter()
+            .filter(|n| n != "scene.lint")
+            .collect()
+    );
 }
 
 fn reference_tool_name_ok(name: &str) -> bool {
@@ -123,7 +131,7 @@ fn reference_tool_name_ok(name: &str) -> bool {
 
 fn name_like() -> Gen<String> {
     let mut names: Vec<String> = registry().names();
-    names.extend(registry().all().iter().map(|s| s.mcp_tool_name()));
+    names.extend(registry().mcp_commands().iter().map(|s| s.mcp_tool_name()));
     let known = r#gen::constant_from(names);
     r#gen::one_of([
         known.clone(),
@@ -139,7 +147,7 @@ fn name_like() -> Gen<String> {
 fn p_mcp_1_resolve_and_name_rules() {
     property(name_like(), |_cx, name| {
         let expected = registry()
-            .all()
+            .mcp_commands()
             .into_iter()
             .find(|s| s.name == name || s.mcp_tool_name() == name)
             .map(|s| s.name.clone());
@@ -223,7 +231,7 @@ fn modern_meta() -> Gen<Value> {
 /// metadata.
 fn tools_call_params() -> Gen<Value> {
     let specs: Arc<Vec<ba_spec::CommandSpec>> =
-        Arc::new(registry().all().into_iter().cloned().collect());
+        Arc::new(registry().mcp_commands().into_iter().cloned().collect());
     let known = r#gen::usize_range(0..=specs.len() - 1).flat_map(move |i| {
         let spec = specs[i].clone();
         let name = r#gen::constant_from(vec![spec.mcp_tool_name(), spec.name.clone()]);
@@ -551,7 +559,7 @@ fn model_object(obj: &Map<String, Value>, era: &mut Era) -> Option<Expect> {
                 _ => return err(&id, INVALID_PARAMS),
             };
             let Some(spec) = registry()
-                .all()
+                .mcp_commands()
                 .into_iter()
                 .find(|s| &s.name == name || &s.mcp_tool_name() == name)
             else {

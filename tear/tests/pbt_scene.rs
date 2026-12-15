@@ -700,3 +700,151 @@ fn snapshot_bytes() {
     .seed(0x0510_0182)
     .check();
 }
+
+/// P-LINT-1: compare the complete finding set with independently injected faults.
+/// The baseline records the weld even though the default report hides it.
+#[tear_pbt::test(profile = "pr")]
+fn lint_bug_injection() {
+    property(r#gen::tuple((r#gen::i32_range(5..=30),r#gen::bool(),r#gen::i32_range(3..=8))),|_,(cm,reverse,stretch)|{
+        shared_engine(move |engine|{
+            let mut s=Scene::new(engine);
+            let dir=tempfile::tempdir().unwrap();
+            let path=dir.path().join("base.json");
+            s.js(r#"
+                for(const [name,x] of [["Kit",6],["Weld",7.5]]) {
+                    await bpy.ops.mesh.primitive_cube_add({size:2,location:[x,0,0]});
+                    C.view_layer.objects.active.name=name;
+                }
+            "#);
+            let base=s.ok("scene.lint",json!({"frames":"1:3","step":2,"save_baseline":path}));
+            assert_eq!(base["findings"],json!([]));
+            let inner=if reverse {"Zipper"} else {"Button"};
+            s.ok("script.run",json!({"params":{"inner":inner,"x":1.4-cm as f64/100.,"stretch":stretch},"code":r#"
+                for(const [name,x,size] of [["Torso",0,2],["Hand",2,0.8],[params.inner,0,0.2],["Touch",9.5,2]]) {
+                    await bpy.ops.mesh.primitive_cube_add({size,location:[x,0,0]});
+                    C.view_layer.objects.active.name=name;
+                }
+                const hand=D.objects["Hand"];
+                hand.keyframe_insert("location",{frame:1});
+                hand.location=[params.x,0.1,0]; hand.keyframe_insert("location",{frame:3});
+                for(const [name,x,scale] of [["Clean",12,1],["Stretch",14,params.stretch],["Mirror",16,-1]]) {
+                    const ob=D.objects.new(name,D.meshes.new(name)); C.scene.collection.objects.link(ob);
+                    ob.location=[x,0,0];
+                    bulk.mesh_upload({object:name,positions:new Float32Array([0,0,0,1,0,0,1,1,0,0,1,0]),
+                        face_vertices:new Int32Array([0,1,2,3]),face_sizes:new Int32Array([4]),
+                        uvs:new Float32Array([0,0,scale,0,scale,1,0,1])});
+                }
+                C.scene.frame_set(2);
+            "#})) ;
+            let out=s.ok("scene.lint",json!({"frames":"1:3","step":2,"baseline":path}));
+            assert_eq!(out["ok"],true);
+            assert_eq!(out["frames"],json!([1,3]));
+            assert_eq!(s.js("return C.scene.frame_current"),2);
+            let rows=out["findings"].as_array().unwrap();
+            assert_eq!(rows.len(),4,"{out}");
+            let get=|kind:&str|rows.iter().find(|r|r["kind"]==kind).unwrap_or_else(||panic!("missing {kind}: {out}"));
+            let buried=get("containment");
+            assert_eq!(buried["intersecting_tris"],0);
+            assert_eq!(buried["objects"][usize::from(reverse)],inner);
+            assert_eq!(buried["a_in_b"],!reverse);
+            assert_eq!(buried["b_in_a"],reverse);
+            assert!((buried["depth_mm"]["max"].as_f64().unwrap()-900.).abs()<0.001);
+            let clip=get("clipping");
+            assert_eq!(clip["objects"],json!(["Hand","Torso"]));
+            assert_eq!(clip["motion"],"appeared");
+            assert_eq!(clip["frame"],3);
+            assert!((clip["depth_mm"]["max"].as_f64().unwrap()-10.*cm as f64).abs()<0.001,"{clip}");
+            assert!((clip["outline_mm"].as_f64().unwrap()-3200.).abs()<0.001,"{clip}");
+            assert_eq!(get("uv_flipped")["objects"],json!(["Mirror"]));
+            assert_eq!(get("uv_anisotropy")["objects"],json!(["Stretch"]));
+            assert_eq!(get("uv_anisotropy")["ratio"].as_f64(),Some(stretch as f64));
+        });
+    }).property_id("P-LINT-1").seed(0x0510_1215).runs(100).check();
+}
+
+#[test]
+fn lint_crops_and_strict_checks_never_gate_renders() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let dir = tempfile::tempdir().unwrap();
+        let crops = dir.path().join("crops");
+        s.js(r#"
+            const sc=C.scene;
+            sc.render.engine='CYCLES'; sc.cycles.samples=1; sc.cycles.use_denoising=false;
+            sc.render.resolution_x=160; sc.render.resolution_y=128;
+            const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+            sc.collection.objects.link(cam); cam.location=[0,0,8]; sc.camera=cam;
+            for(const [name,x,size] of [['Torso',0,2],['Badge',1.1,0.8],['Far',30,2],['FarClip',31.1,0.8]]) {
+                await bpy.ops.mesh.primitive_cube_add({location:[x,0.1*x,0],size});
+                C.view_layer.objects.active.name=name;
+            }
+            D.objects['Badge'].parent=D.objects['Torso'];
+            const badge=D.objects['Badge']; badge.keyframe_insert('location',{frame:1});
+            return true;
+        "#);
+        assert_eq!(s.js("return (await ba.scene.lint({})).findings"), json!([]));
+        let result = s.ok(
+            "scene.lint",
+            json!({"include_static":true,"fail_on":"error","crops":crops}),
+        );
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["errors"], 1, "{result}");
+        let hit = &result["findings"][0];
+        assert_eq!(hit["objects"], json!(["Badge", "Torso"]));
+        assert_eq!(hit["visible"], true);
+        let img = image::open(hit["crop"].as_str().unwrap())
+            .unwrap()
+            .into_rgba8();
+        assert!(img.width() < 160 && img.pixels().any(|p| p.0 == [255, 60, 30, 255]));
+        assert_eq!(fs::read_dir(&crops).unwrap().count(), 1);
+        let still = dir.path().join("still.png");
+        let sheet = dir.path().join("sheet.png");
+        s.ok("render.frame", json!({"path":still}));
+        s.ok(
+            "render.contact_sheet",
+            json!({"path":sheet,"frames":[1,2],"tile_width":64,"tile_height":64}),
+        );
+        let seq = s.ok(
+            "render.sequence",
+            json!({"out_dir":dir.path(),"frame_start":1,"frame_end":1}),
+        );
+        assert_eq!(seq["frames_rendered"], 1);
+        assert!(image::open(still).is_ok() && image::open(sheet).is_ok());
+    });
+}
+
+#[test]
+fn lint_texture_and_pose() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            const me=D.meshes.new('Unwrapped');
+            me.from_pydata([[0,0,0],[1,0,0],[0,1,0]],[],[[0,1,2]]);
+            const ob=D.objects.new('NoUV',me); C.scene.collection.objects.link(ob);
+            const mat=D.materials.new('Mat'); mat.use_nodes=true; me.materials.append(mat);
+            const nt=mat.node_tree, tex=nt.nodes.new('ShaderNodeTexImage');
+            tex.image=D.images.new('Grid',8,8);
+            nt.links.new(tex.outputs['Color'],nt.nodes.get('Principled BSDF').inputs['Base Color']);
+            const quad=D.objects.new("Quad",D.meshes.new("Quad")); C.scene.collection.objects.link(quad);
+            quad.location=[4,0,0];
+            bulk.mesh_upload({object:"Quad",positions:new Float32Array([0,0,0,1,0,0,1,1,0,0,1,0]),
+                face_vertices:new Int32Array([0,1,2,3]),face_sizes:new Int32Array([4]),
+                uvs:new Float32Array([0,0,1,0,1,1,0,1])});
+            quad.keyframe_insert("scale",{frame:1});
+            quad.scale=[2,1,1]; quad.keyframe_insert("scale",{frame:2});
+        "#);
+        let result = s.ok("scene.lint", json!({"frames":[1,2]}));
+        assert_eq!(result["findings"][0]["kind"], "uv_missing", "{result}");
+        assert_eq!(result["findings"][1]["kind"], "uv_anisotropy");
+        assert_eq!(result["findings"][1]["first_frame"], 2);
+        let quad = json!({"objects":["Quad"],"frames":2,"fail_on":"warning"});
+        assert_eq!(s.ok("scene.lint", quad)["ok"], false);
+        assert_eq!(
+            s.ok(
+                "scene.lint",
+                json!({"objects":["Quad"],"frames":2,"fail_on":"error"})
+            )["ok"],
+            true
+        );
+    });
+}

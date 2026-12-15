@@ -256,7 +256,7 @@ fn catalog_has_expected_core_commands() {
     for (prefix, expected) in [
         ("session.", 6usize),
         ("snapshot.", 3),
-        ("scene.", 4),
+        ("scene.", 5),
         ("config.", 2),
         ("job.", 4),
         ("camera.", 2),
@@ -637,6 +637,7 @@ fn mutating_and_image_flags_are_accurate() {
         ("scene.object_inspect", false, false),
         ("scene.validate", false, false),
         ("scene.overlaps", false, false),
+        ("scene.lint", false, false),
         ("camera.project", false, false),
         ("camera.fit", true, false),
         ("config.get", false, false),
@@ -661,7 +662,7 @@ fn mutating_and_image_flags_are_accurate() {
         ("schema.describe", false, false),
         ("script.run", true, true),
     ];
-    assert_eq!(expectations.len(), 36);
+    assert_eq!(expectations.len(), 37);
     for (name, mutating, returns_image) in expectations {
         let spec = registry()
             .get(name)

@@ -119,10 +119,19 @@ fn dispatch(argv: &[String]) -> i32 {
 }
 
 fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
+    let command = if command == "lint" {
+        "scene.lint"
+    } else {
+        command
+    };
     if tokens
         .iter()
         .any(|token| token == "--help" || token == "-h")
     {
+        if command == "scene.lint" {
+            out::print_text(include_str!("lint_help.txt"));
+            return 0;
+        }
         return registry_cmds::describe(globals, &[command.to_string()]);
     }
 
@@ -132,13 +141,25 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         return error.exit;
     };
 
-    let params = match params::coerce_params(&spec, tokens) {
+    let mut params = match params::coerce_params(&spec, tokens) {
         Ok(params) => params,
         Err(error) => {
             out::print_error(&error, globals.pretty);
             return error.exit;
         }
     };
+
+    // Relative lint files belong to the invoking shell, even with a long-lived daemon.
+    if command == "scene.lint" {
+        for key in ["baseline", "save_baseline", "crops"] {
+            if let Some(path) = params[key].as_str()
+                && !path.starts_with(['~', '/'])
+                && let Ok(absolute) = std::path::absolute(path)
+            {
+                params[key] = Value::String(absolute.to_string_lossy().into_owned());
+            }
+        }
+    }
 
     // One keyed creation, or a command on a session still pending its reset, goes through the
     // shared logical path; every other call keeps the CLI's direct daemon flow.

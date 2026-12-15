@@ -1,6 +1,6 @@
 //! Pure-Rust MCP JSON-RPC 2.0 server over stdio.
 //!
-//! Exposes every ba-spec command as an MCP tool with a generated inputSchema,
+//! Exposes each listed ba-spec command as an MCP tool with a generated inputSchema,
 //! forwards calls to the in-process Blender daemon over its local socket, and
 //! attaches an image block for each preview in the results of commands that render.
 //! With `ba mcp --edit <project>` it also lists one local, session-less `edit` tool
@@ -33,7 +33,7 @@ pub use tools::{ToolEntry, ToolIndex};
 use ba_spec::SpecRegistry;
 
 pub fn tool_count() -> usize {
-    SpecRegistry::load_all().all().len()
+    SpecRegistry::load_all().mcp_commands().len()
 }
 
 /// All MCP tool definitions generated from the global registry.

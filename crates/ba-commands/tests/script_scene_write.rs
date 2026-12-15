@@ -187,6 +187,7 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
         command("scene.inspect", json!({}));
         command("scene.object_inspect", json!({"name": "Cube"}));
         command("scene.overlaps", json!({}));
+        command("scene.lint", json!({"frames": [1, 3]}));
         command("scene.validate", json!({}));
         command("schema.describe", json!({"id": "ShaderNodeBsdfPrincipled"}));
         command("schema.search", json!({"query": "Principled"}));

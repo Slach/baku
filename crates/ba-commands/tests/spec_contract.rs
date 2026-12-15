@@ -1,5 +1,5 @@
 //! Contract test: verifies 100% 1:1 parity between ba-spec and ba-commands
-//! HandlerRegistry (every one of the 35 commands), spec metadata hygiene, and GPU-free
+//! HandlerRegistry, spec metadata hygiene, and GPU-free
 //! in-process dispatch across command families against the real Blender 5.3 engine.
 
 use ba_commands::handlers::config::set_config_path_override;
@@ -10,7 +10,7 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-/// The whole command plane: 36 commands (including image.save and asset.import).
+/// The whole command plane: including CLI-only diagnostics.
 const COMMANDS: &[&str] = &[
     "session.open",
     "session.save",
@@ -25,6 +25,7 @@ const COMMANDS: &[&str] = &[
     "scene.inspect",
     "scene.object_inspect",
     "scene.validate",
+    "scene.lint",
     "scene.overlaps",
     "camera.project",
     "camera.fit",
@@ -51,16 +52,12 @@ const COMMANDS: &[&str] = &[
 ];
 
 #[test]
-fn all_35_specs_match_handlers_and_dispatch_gpu_free() {
+fn all_specs_match_handlers_and_dispatch_gpu_free() {
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
 
     let spec_names: BTreeSet<String> = specs.names().into_iter().collect();
-    assert_eq!(
-        spec_names.len(),
-        36,
-        "the command plane is exactly 36 commands"
-    );
+    assert_eq!(spec_names.len(), COMMANDS.len(), "unexpected command count");
     for name in COMMANDS {
         assert!(spec_names.contains(*name), "{name} is missing");
     }
@@ -149,6 +146,7 @@ fn all_35_specs_match_handlers_and_dispatch_gpu_free() {
         ),
         ("scene.inspect", json!({"detail": true})),
         ("scene.validate", json!({})),
+        ("scene.lint", json!({})),
         ("bake.clear", json!({})),
         ("job.list", json!({})),
         ("snapshot.save", json!({"name": "s1"})),

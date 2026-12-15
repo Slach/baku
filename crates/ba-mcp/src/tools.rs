@@ -1,6 +1,6 @@
 //! MCP tool definitions generated directly from ba-spec.
 //!
-//! The registry is the single source of truth: every command becomes one MCP
+//! The registry is the single source of truth: every listed command becomes one MCP
 //! tool, its description is the registry summary verbatim (what it does and
 //! which neighbour to use instead), its inputSchema is a compact projection of
 //! the registry parameter schema (see [`input_schema`]) and its outputSchema the
@@ -248,7 +248,7 @@ impl ToolIndex {
     }
 
     pub fn from_registry(registry: &SpecRegistry) -> Result<Self, String> {
-        let specs: Vec<CommandSpec> = registry.all().into_iter().cloned().collect();
+        let specs: Vec<CommandSpec> = registry.mcp_commands().into_iter().cloned().collect();
         Self::from_specs(&specs)
     }
 

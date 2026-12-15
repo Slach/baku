@@ -64,6 +64,12 @@ The loop
      or "workbench". Fix defects first. camera.fit computes framing. For a reference, use
      camera.fit {points} then camera.fit {reference:target,render}; check the image, not just rms_px.
      Aim: cam.rotation_euler = Vector(point).sub(cam.location).to_track_quat('-Z', 'Y').to_euler()
+     Optional: ba lint --frames 1:48 --step 2 (script.run: await ba.scene.lint({frames:"1:48",step:2})).
+     Advisory JSON only; no render depends on it. Verify artistic contacts and mirrored islands.
+     Before editing, add --save-baseline before.json; afterwards use --baseline before.json with
+     the same frames to isolate new/deeper contacts and new/worse UV findings. --include-static
+     includes kitbashing and parent attachments. --crops DIR highlights visible ambiguous cases.
+     See ba lint --help. Only explicit --fail-on error|warning makes findings exit 6.
   3. Keep Psychoscript ES modules as source. Use snapshot.save before risky edits, snapshot.diff
      and snapshot.restore {name} or {steps:-1}. Keep hero assets separate from per-shot .blends
      (session.save {path}) so retakes only need changed shots or frame ranges.

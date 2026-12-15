@@ -3256,6 +3256,18 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             );
             return Err(error);
         }
+        if cmd == "scene.lint"
+            && let Some(confined) = policy().filter(|p| p.confined())
+            && ["baseline", "save_baseline", "crops"]
+                .iter()
+                .any(|key| params.get(*key).is_some())
+        {
+            return Err(super::denied(
+                "read or write lint files",
+                confined.origin,
+                "a program carried in a .blend can lint in memory only",
+            ));
+        }
         // A file's program may fit the camera to in-memory points, but not to an image: the fit
         // reads image files through the C helper, file access the closed profile does not have.
         if cmd == "camera.fit"

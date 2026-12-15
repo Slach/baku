@@ -397,6 +397,36 @@ pub fn specs() -> Vec<CommandSpec> {
             plane: CommandPlane::Scene,
         },
         CommandSpec {
+            name: "scene.lint".into(),
+            category: "scene".into(),
+            summary: "Rank animated mesh crossings, buried objects and UV distortion, optionally against a baseline.".into(),
+            description: "Evaluated meshes. Closed solids for parity and sampled max/p95 inward distance. Exact surface crossings exclude touching and coplanar faces. Baseline comparison includes static edits. Density is linear UV scale relative to the mesh median. See ba lint --help.".into(),
+            side_effects: "Optional baseline and crop files; restores the frame.".into(),
+            cost_hint: "Mesh analysis per sampled frame; optional renders for visible findings.".into(),
+            params_schema: json!({
+                "type":"object","additionalProperties":false,"properties":{
+                    "objects":names("Limit to these meshes. Defaults to renderable meshes."),
+                    "camera":{"type":"string","minLength":1,"description":"Camera for visibility and crops; defaults to shot or active camera."},
+                    "frames":{"type":["array","integer","string"],"items":{"type":"integer"},"minItems":1,"maxItems":10000,"description":"Inclusive start:end, one frame, or explicit frame array."},
+                    "step":{"type":"integer","minimum":1,"maximum":1048574,"description":"Stride for a start:end range."},
+                    "include_static":{"type":"boolean","description":"Include static pairs and parent attachments."},
+                    "allowlist":{"type":"array","items":{"type":"object","required":["a","b","reason"],"additionalProperties":false,"properties":{"a":{"type":"string","minLength":1},"b":{"type":"string","minLength":1},"reason":{"type":"string","minLength":1}}},"description":"Intentional pairs in either order, with reasons."},
+                    "baseline":{"type":"string","minLength":1,"description":"Compare with this earlier snapshot."},
+                    "save_baseline":{"type":"string","minLength":1,"description":"Save all measurements before ranking."},
+                    "top":{"type":"integer","minimum":0,"maximum":1000,"default":20,"description":"Maximum returned findings."},
+                    "fail_on":{"type":"string","enum":["error","warning"],"description":"Opt in to ok=false at this severity. Findings are advisory by default."},
+                    "crops":{"type":"string","minLength":1,"description":"Directory for highlighted camera PNGs."}
+                }
+            }),
+            result_schema: json!({"type":"object","required":["ok","frames","errors","warnings","findings"],"properties":{
+                "ok":{"type":"boolean"},"frames":{"type":"array","items":{"type":"integer"}},
+                "errors":{"type":"integer"},"warnings":{"type":"integer"},
+                "findings":{"type":"array","items":{"type":"object"}}
+            }}),
+            examples: vec![CommandExample{params:json!({"frames":"1:48","step":2}),note:"Check a shot every other frame.".into()}],
+            mutating:false, scene_write:crate::schema::SceneWrite::Never, returns_image:false, plane:CommandPlane::Scene,
+        },
+        CommandSpec {
             name: "scene.overlaps".into(),
             category: "scene".into(),
             summary: "Finds overlapping object pairs by world bounding boxes or, with exact, mesh intersection. → camera.project: framing.".into(),

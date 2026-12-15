@@ -17,6 +17,9 @@ pub fn help(globals: &Globals) -> i32 {
         "Beyond one scene (each has --help; guide topics edit, farm, extensions below):\n",
     );
     text.push_str(
+        "  ba lint       check evaluated clipping, containment and UV stretch; ba lint --help\n",
+    );
+    text.push_str(
         "  ba edit       conform PNG shots, holds and 48 kHz WAV trim/fade/pad in one command;\n",
     );
     text.push_str("                verified MP4 export, instead of ffmpeg: init, apply, build, verify, sheet\n");

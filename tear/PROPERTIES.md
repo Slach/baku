@@ -31,6 +31,12 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 
 ## P: native properties
 
+### P-LINT evaluated scene diagnostics
+- **P-LINT-1** Inject four known defects in each of 100 scenes: a buried mesh (both
+  name orders), an animated crossing of known depth and outline, an anisotropic
+  quad and a flipped island. Match the entire reported set, including no findings
+  for a clean quad, touching solids or a baselined kitbash. Restore the playhead.
+
 ### P-FR framing (`ba-protocol::framing`, messages)
 - **P-FR-1** `read_frame(encode_frame(v)) == Some(v)` for any JSON value under the limit
   (nested, unicode, escapes, numbers that round-trip).
@@ -148,7 +154,7 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
   worker session ids are distinct valid ids.
 
 ### P-MCP MCP surface (`ba-mcp`)
-- **P-MCP-1** Tools ↔ commands is a bijection (dots → underscores) plus the server-answered
+- **P-MCP-1** Tools ↔ MCP-listed commands is a bijection (dots → underscores) plus the server-answered
   `ba_describe`, every name valid.
 - **P-MCP-2** The stdio transport never panics on arbitrary lines and answers malformed input with the
   right JSON-RPC error code; a stateless direct request without its metadata is refused before
@@ -275,6 +281,7 @@ Each daemon model opens fresh daemons per trial in the trial's own runtime direc
 | `render_gpu` | yes | M-REN-1..4 with workbench / eevee_fast / eevee_full, render.frame and render.sequence; EEVEE renders from different processes (M-REN-1, M-REN-5) are compared within `PixelTolerance::CROSS_PROCESS` (stock EEVEE isn't reproducible across processes), everything else exactly. **M-REN-5** our render equals stock Blender's (`~/opt/blender/blender -b`, the same 5.3.0) render of the same saved .blend with the same engine, samples and resolution, within a small stated tolerance, over generated scenes that vary material features: backface culling (inverted-hull outlines), blend/alpha modes, transparency, displacement, SSS, emission, and generated node trees. |
 | `jobs` | no | **M-JOB-1** observed job states only move along valid transitions and end terminal; jobs start in submission order (FIFO); every new id is `job-<incarnation>-<sequence>` (one incarnation per daemon, increasing sequence, never a reused bare sequence); `@drain`: a synchronous scene command runs after every job queued before it (a sync read sees a queued job's write); `@control`: control-plane commands (`session.ping`, `job.*`, `config.get`, `session.shutdown`) answer while a job runs, never behind it. **M-JOB-2** cancelling queued/running jobs ends them `cancelled` and later jobs still run. **M-JOB-3** progress is monotone and complete for done jobs. **M-JOB-4** concurrent clients (concurrent steps) never corrupt state: the scene equals some serial order of their ops and every reply matches its request id. |
 | `lifecycle` | no | **M-LIFE-1** after SIGKILL, the supervisor's restart restores the last snapshot. **M-LIFE-2** idle shutdown fires once no work is left (an idle connection and `ba daemon status` polling do not hold it, a job or an in-flight request does) and removes the socket. **M-LIFE-3** `session.shutdown` / `ba daemon stop --session` remove the session's snapshots, socket and record. **M-LIFE-4** auto-start after a stop gives a fresh working session. **M-LIFE-5** after every step a daemon of the session runs exactly when the model says it is up, and running means its life lock is held. **M-LIFE-6** nothing is replaced or deleted under a held lock (the known daemon still holds it, its last snapshot is there); a daemon whose lock file was removed exits deleting nothing and the next command recovers; after its runtime folder (snapshots included) was removed, the next command starts fresh. **M-LIFE-7** a socket file removed under a live daemon is bound again by that daemon. Plants: `life5-forget-live`, `life6-clean-held`. |
+| `lint` | no | **M-LINT-1** A saved static contact, movement and reasoned allowlisting predict the CLI diff and advisory vs explicit failure exits, including top zero. |
 | `frontdoors` | no | **M-FD-1** the same command through the socket, the `ba` CLI and `ba mcp` gives the same result (modulo timing) or the same error code. **M-FD-2** CLI exit status and MCP `isError` agree with the error code. **M-FD-3** CLI and MCP leave the session in the same state the socket path would. |
 | `pooled` | no | **M-POOL-1** a modern pooled stdio server replays a keyed reset after a lost reply or a new MCP process without rerunning the reset or starting a second worker for it; a keyed reset still in flight on one process when a second process replays its key answers that reset's session and leaves the worker PIDs alone; a named reset reuses its one worker; an anonymous unkeyed reset is a new pending document (no worker); the same key with different arguments is `INVALID_STATE` and changes nothing; every reply wait has a deadline, so a silent server fails its step instead of stalling the trial; Finish leaves no session, life lock, socket or record. |
 | `export` | no | **M-EXP-1** `asset.export` to FBX validates its result schema, writes binary FBX 7400 and preserves selection and frame/subframe. **M-EXP-2** Re-importing exported FBX via `wm.fbx_import` preserves object types, mesh verts/polys/UVs/colors/materials/shape keys, camera/light settings, armature bones and animation presence/absence. **M-EXP-3** Invalid export parameters fail with structured `VALIDATION_ERROR`/`NOT_FOUND` and a non-empty fix hint. |

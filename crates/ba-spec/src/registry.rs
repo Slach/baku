@@ -49,6 +49,14 @@ impl SpecRegistry {
         self.specs.values().collect()
     }
 
+    /// CLI/daemon diagnostics need no dedicated tool: agents can call them via script.run.
+    pub fn mcp_commands(&self) -> Vec<&CommandSpec> {
+        self.specs
+            .values()
+            .filter(|s| s.name != "scene.lint")
+            .collect()
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.specs.keys().cloned().collect()
     }

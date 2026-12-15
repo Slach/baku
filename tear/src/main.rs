@@ -21,6 +21,7 @@ mod frontdoors;
 mod harness;
 mod jobs;
 mod lifecycle;
+mod lint;
 mod model;
 mod pooled;
 mod render;
@@ -35,6 +36,7 @@ fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     tests.extend(freestyle::tests());
     tests.extend(frontdoors::tests());
     tests.extend(lifecycle::tests());
+    tests.extend(lint::tests());
     tests.extend(render::tests());
     tests.extend(script::tests());
     tests.extend(snapshots::tests());
