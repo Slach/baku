@@ -240,7 +240,7 @@ jobs:
 
   # x64 MSVC (VS 2022) with Ninja, as tools/build-blender.ps1 and tools/release-build.ps1 build it
   # (tools/windows.md). The stage goes to sign-windows unsigned,
-  # and pack-windows zips it once ba.exe, ba-daemon.exe and baku.dll are signed.
+  # and pack-windows zips it once ba.exe, ba-daemon.exe, baku.dll and ba_media.dll are signed.
   build-windows-x64:
     name: Build Windows x64
     needs: plan
@@ -391,7 +391,7 @@ jobs:
           name: sign-darwin-arm64
           path: ${{ runner.temp }}/out
 
-  # Authenticode-signs ba.exe, ba-daemon.exe and baku.dll through Azure Artifact Signing (Hex's
+  # Authenticode-signs Baku's executables and DLLs through Azure Artifact Signing (Hex's
   # sign-windows). Without the Azure values, dev and check go on without Windows; stable fails.
   sign-windows:
     name: Sign Windows
@@ -440,7 +440,7 @@ jobs:
         with:
           pattern: build-windows-x64-stage
           digests: build-windows-x64-stage=${{ needs.build-windows-x64.outputs.digest }}
-      # Only the three files Baku builds; Blender's and the vendors' DLLs keep their own signatures.
+      # Only the four files Baku builds; Blender's and the vendors' DLLs keep their own signatures.
       - name: Gather the files to sign
         if: steps.credentials.outputs.available == 'true'
         run: |
@@ -563,6 +563,7 @@ jobs:
             foreach ($file in 'ba.exe', 'ba-daemon.exe', 'baku.dll') {
               Copy-Item -Force "$env:RUNNER_TEMP\in\sign-windows-x64\$file" "C:\out\stage\$name\bin\$file"
             }
+            Copy-Item -Force -ErrorAction Stop "$env:RUNNER_TEMP\in\sign-windows-x64\ba_media.dll" "C:\out\stage\$name\lib\edit\ba_media.dll"
           }
           .\tools\release-build.ps1 C:\out -Pack
           if ($LASTEXITCODE) { throw "release-build.ps1 failed ($LASTEXITCODE)" }
@@ -578,6 +579,7 @@ jobs:
           $bin = Join-Path $check bin
           if ($env:SIGNED -eq 'true') {
             $files = foreach ($file in 'ba.exe', 'ba-daemon.exe', 'baku.dll') { Get-Item (Join-Path $bin $file) }
+            $files += Get-Item -LiteralPath (Join-Path $check 'lib\edit\ba_media.dll') -ErrorAction Stop
             foreach ($file in $files) {
               $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
               if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
