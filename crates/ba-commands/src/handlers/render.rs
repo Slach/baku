@@ -23,7 +23,8 @@
 // Every operation in this file is implemented with ba_* C primitives (render/RNA/cycles
 // device) plus pure-Rust imaging; no Python is involved.
 
-use super::render_console::run_captured;
+mod views;
+use super::render_console::{self, run_captured};
 use crate::{CommandContext, HandlerRegistry};
 use ba_imaging::sequence::{frame_from_file_name, wildcard_match};
 use ba_protocol::{CommandError, ErrorCode};
@@ -38,6 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+use views::{View, ViewCamera};
 
 // Farm integration (render.sequence and render.contact_sheet): the unit primitive and the lane
 // that renders this actor's slices. Only compiled with the feature; it does nothing unless the
@@ -873,6 +875,10 @@ impl<'a> CameraOverride<'a> {
                 .with_details(json!({"camera": camera})));
             }
         }
+        Self::through(eng, camera).map(Some)
+    }
+
+    fn through(eng: &'a BlenderEngine, camera: &str) -> Result<Self, CommandError> {
         let guard = Self {
             eng,
             scene_camera: rna_str(eng, "scene.camera"),
@@ -889,7 +895,7 @@ impl<'a> CameraOverride<'a> {
             )?;
         }
         set_camera_pointer(eng, "scene.camera", Some(camera))?;
-        Ok(Some(guard))
+        Ok(guard)
     }
 }
 
@@ -2484,7 +2490,19 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "the scene's engine".to_string()
     };
     let device = DeviceOverride::apply(ctx, params, engine, &engine_source)?;
-    let (camera_name, camera_source) = camera_used(eng, params, frame)?;
+    let view = params
+        .get("view")
+        .map(|value| {
+            let camera = ViewCamera::new(eng)?;
+            camera.aim(&View::parse(value, "view")?)?;
+            Ok::<_, CommandError>(camera)
+        })
+        .transpose()?;
+    let (camera_name, camera_source) = if view.is_some() {
+        (None, Some("view"))
+    } else {
+        camera_used(eng, params, frame)?
+    };
     let camera = CameraOverride::apply(eng, params)?;
     let film = FilmOverride::apply(eng, params)?;
     let _wireframe = (preset == "wireframe")
@@ -2660,8 +2678,10 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     // Read before the overrides go away: device restores the scene's own device on drop.
     let (device_used, cpu_warning) =
         render_device_report(eng, &engine_name, params["device"].as_str());
+    drop(_wireframe);
     drop(film);
     drop(camera);
+    drop(view);
     drop(device);
     let first_render_in_session = note_engine_render(&engine_name);
     note_gpu_backend(eng);
@@ -2742,6 +2762,7 @@ pub fn handle_contact_sheet(
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
     let (chosen, source, cameras) = sheet_source(eng, params, scene_start, scene_end)?;
     let params = chosen.as_ref().unwrap_or(params);
+    let views = params["views"].as_array();
     let shot_plan = plan_shot_tiles(eng, params, scene_start, scene_end)?;
     let frames = match &shot_plan {
         Some(plan) => plan.tiles.iter().map(|t| t.frame).collect(),
@@ -2847,6 +2868,9 @@ pub fn handle_contact_sheet(
     };
     // Held until the call ends: every tile renders on the requested device.
     let _device = DeviceOverride::apply(ctx, params, engine.as_deref(), &engine_source)?;
+    // The wireframe guard also owns RNA handles. Set it up last so it
+    // restores them before the viewpoint's handle table closes.
+    let view_camera = views.map(|_| ViewCamera::new(eng)).transpose()?;
     let _wireframe = (mode == "wireframe")
         .then(super::wireframe::WireframeOverride::apply)
         .transpose()?;
@@ -2888,7 +2912,7 @@ pub fn handle_contact_sheet(
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
     #[cfg(feature = "farm")]
-    let farm_render = if ctx.config.farm {
+    let farm_render = if ctx.config.farm && views.is_none() {
         farm::run_sheet(
             ctx,
             mode,
@@ -2947,25 +2971,29 @@ pub fn handle_contact_sheet(
                 simplify,
             )
         };
-        if warmup {
-            // Throwaway first frame so shader compilation is not billed to the tiles.
-            let t0 = Instant::now();
-            tiles(&render_frames[..1])?;
-            warmup_render_ms = Some(ms_since(t0));
-        }
-        if cameras.is_empty() {
-            let (images, intervals) = tiles(&render_frames)?;
-            rendered = images;
-            per_frame_times = intervals;
+        let mut render = |index: usize, batch: &[i32]| -> Result<(), CommandError> {
+            if let (Some(camera), Some(views)) = (&view_camera, views) {
+                camera.aim(&View::parse(&views[index], &format!("views[{index}]"))?)?;
+            }
+            let _through = cameras
+                .get(index)
+                .map(|name| CameraOverride::through(eng, name))
+                .transpose()?;
+            if warmup && index == 0 {
+                let t0 = Instant::now();
+                tiles(&batch[..1])?;
+                warmup_render_ms = Some(ms_since(t0));
+            }
+            let (images, intervals) = tiles(batch)?;
+            rendered.extend(images);
+            per_frame_times.extend(intervals);
+            Ok(())
+        };
+        if cameras.is_empty() && views.is_none() {
+            render(0, &render_frames)?;
         } else {
-            // One tile per camera: each renders its frame through its camera.
-            for (index, camera) in cameras.iter().enumerate() {
-                let through = CameraOverride::apply(eng, &json!({"camera": camera}))?;
-                let result = tiles(&render_frames[index..=index]);
-                drop(through);
-                let (images, intervals) = result?;
-                rendered.extend(images);
-                per_frame_times.extend(intervals);
+            for (index, frame) in render_frames.iter().enumerate() {
+                render(index, std::slice::from_ref(frame))?;
             }
         }
         anim_total_ms = per_frame_times.iter().sum();
@@ -2974,6 +3002,8 @@ pub fn handle_contact_sheet(
         Ok(())
     })();
     FRAME_MARKS.with(|m| m.borrow_mut().clear());
+    drop(_wireframe);
+    drop(view_camera);
     render_result?;
     // The tiles rendered; a style module that failed on any camera still fails the command
     // before the sheet is written.
@@ -3254,6 +3284,7 @@ const AUTO_SHEET_FRAMES: i32 = 8;
 
 fn explicit_sheet(params: &Value) -> bool {
     [
+        "views",
         "shots",
         "per_shot",
         "frames",
@@ -3279,7 +3310,8 @@ fn sheet_preview(eng: &BlenderEngine, p: &Value) -> Result<bool, CommandError> {
     Ok(end >= start && !crate::shots::scene_shots(eng, start, end).0.is_empty())
 }
 
-/// What a sheet shows. Explicit shots, frames, count or labels_from_markers keep their meaning
+/// What a sheet shows. Custom perspectives supply their own frames and labels.
+/// Explicit shots, frames, count or labels_from_markers keep their meaning
 /// ("shots" / "frames"). Without them the scene decides: its shots when markers have cameras
 /// bound, else one tile per camera at the current frame when it has several cameras, else
 /// AUTO_SHEET_FRAMES frames sampled across an animated range, else the current frame ("still").
@@ -3291,6 +3323,28 @@ fn sheet_source(
     scene_start: i32,
     scene_end: i32,
 ) -> Result<(Option<Value>, &'static str, Vec<String>), CommandError> {
+    if let Some(views) = params["views"].as_array() {
+        let current = current_frame(eng);
+        let mut chosen = params.clone();
+        chosen["frames"] = Value::Array(
+            views
+                .iter()
+                .map(|v| v.get("frame").cloned().unwrap_or_else(|| json!(current)))
+                .collect(),
+        );
+        chosen["labels"] = Value::Array(
+            views
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    v.get("label")
+                        .cloned()
+                        .unwrap_or_else(|| json!(format!("View {}", i + 1)))
+                })
+                .collect(),
+        );
+        return Ok((Some(chosen), "views", Vec::new()));
+    }
     if get_bool(params, "shots")? == Some(true) {
         return Ok((None, "shots", Vec::new()));
     }
@@ -4553,6 +4607,14 @@ pub fn handle_sequence(
     ctx: &mut CommandContext<'_>,
     params: &Value,
 ) -> Result<Value, CommandError> {
+    render_console::run_with_chunks(|console| render_sequence(ctx, params, console))
+}
+
+fn render_sequence(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+    console: &mut render_console::Console,
+) -> Result<Value, CommandError> {
     let started = Instant::now();
     let eng = ctx.engine;
     // One clear per command: a failure in one chunk's style modules stops the sequence.
@@ -4760,23 +4822,26 @@ pub fn handle_sequence(
             }
         }
         let t0 = Instant::now();
-        let (res, intervals) = render_sequence_run(
-            eng,
-            run,
-            step,
-            [width, height, percentage, samples],
-            stage,
-            on_timed_frame,
-        )
-        .map_err(|mut error| {
-            // Native write failures should identify the public frame, not a
-            // transient staging file which has already been cleaned up.
-            error.message = error.message.replace(
-                stage.to_string_lossy().as_ref(),
-                out_dir.to_string_lossy().as_ref(),
-            );
-            error
-        })?;
+        let (res, intervals) = console
+            .chunk(run, step, || {
+                render_sequence_run(
+                    eng,
+                    run,
+                    step,
+                    [width, height, percentage, samples],
+                    stage,
+                    on_timed_frame,
+                )
+            })
+            .map_err(|mut error| {
+                // Native write failures should identify the public frame, not a
+                // transient staging file which has already been cleaned up.
+                error.message = error.message.replace(
+                    stage.to_string_lossy().as_ref(),
+                    out_dir.to_string_lossy().as_ref(),
+                );
+                error
+            })?;
         check_freestyle_script_error()?;
         chunks.push(json!({
             "frame_start": res.frame_start,
@@ -4961,15 +5026,33 @@ pub fn handle_sequence(
 // Registration
 // --------------------------------------------------------------------------- //
 
-/// Choose a process without enumerating devices in the editor. Explicit
-/// CPU and a CPU Cycles scene stay local. File-only sheets need no engine.
+/// Apply strictness once in the submitting session. The GPU worker returns its
+/// ordinary result: a completed but degraded image is not a failed worker.
 fn dispatch(
     ctx: &mut CommandContext<'_>,
     p: &Value,
     op: crate::render_executor::Operation,
     local: crate::HandlerFn,
 ) -> Result<Value, CommandError> {
+    if p["strict_warnings"] == true {
+        let mut request = p.clone();
+        request["strict_warnings"] = json!(false);
+        let result = dispatch_render(ctx, &request, op, local)?;
+        return render_console::strict(result, p);
+    }
+    dispatch_render(ctx, p, op, local)
+}
+
+/// Choose a process without enumerating devices in the editor. Explicit
+/// CPU and a CPU Cycles scene stay local. File-only sheets need no engine.
+fn dispatch_render(
+    ctx: &mut CommandContext<'_>,
+    p: &Value,
+    op: crate::render_executor::Operation,
+    local: crate::HandlerFn,
+) -> Result<Value, CommandError> {
     use crate::render_executor::{self, Operation};
+    views::validate(p)?;
     let _render = super::gpu::render_clock(Instant::now());
     #[cfg(feature = "farm")]
     let _demand = if ctx.config.farm {
@@ -5018,7 +5101,7 @@ fn dispatch(
     // subframe. It isn't covered by the tile digest. Put it back on both
     // success and error before a mirror can accept another patch.
     let subframe = rna_f64(ctx.engine, "scene.frame_subframe").filter(|v| *v != 0.);
-    let result = run_captured(|| local(ctx, p));
+    let result = local(ctx, p);
     if let Some(old) = subframe
         && rna_f64(ctx.engine, "scene.frame_subframe") != Some(old)
     {
@@ -5036,7 +5119,7 @@ pub fn register(reg: &mut HandlerRegistry) {
             ctx,
             p,
             crate::render_executor::Operation::Frame,
-            handle_frame,
+            |ctx, p| run_captured(|| handle_frame(ctx, p)),
         )
         .map_err(|e| with_gpu_free_retry(e, "render.frame"))
     });
@@ -5045,7 +5128,7 @@ pub fn register(reg: &mut HandlerRegistry) {
             ctx,
             p,
             crate::render_executor::Operation::Sheet,
-            handle_contact_sheet,
+            |ctx, p| run_captured(|| handle_contact_sheet(ctx, p)),
         )
         .map_err(|e| with_gpu_free_retry(e, "render.contact_sheet"))
     });

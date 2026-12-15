@@ -429,6 +429,12 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     } else {
         ScriptOrigin::Caller
     };
+    if params["rollback"] == true && (params["atomic"] == false || params.get("post").is_some()) {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "script.run rollback:true requires atomic:true (the default) and cannot run post steps",
+        ));
+    }
     let Some(post) = params.get("post") else {
         return vm::run(ctx, params, origin);
     };
@@ -1049,6 +1055,8 @@ mod vm {
     /// no wrapper, alias or spelling in the program can reach past it.
     struct Policy {
         origin: ScriptOrigin,
+        /// Only permit effects covered by the atomic transaction.
+        rollback: bool,
         /// The run's fs: the caller's root when one was given, its module paths, and the byte cap.
         fs: Arc<crate::handlers::script_fs::Roots>,
     }
@@ -1068,6 +1076,9 @@ mod vm {
             path: &str,
             write: bool,
         ) -> Result<std::path::PathBuf, CommandError> {
+            if self.rollback && write {
+                return Err(rollback_refused(capability));
+            }
             if !self.confined() {
                 return Ok(std::path::PathBuf::from(path));
             }
@@ -1083,9 +1094,36 @@ mod vm {
                 .map_err(|message| super::denied(capability, self.origin, &message))
         }
 
-        /// Whether the command may run: the closed profile's roots.
-        fn permits_command(&self, cmd: &str) -> bool {
-            self.origin.permits_command(cmd)
+        /// Keep the origin's restrictions, then narrow probes to scene operations,
+        /// read-only queries and the one file writer that journals its output.
+        fn command_refusal(&self, cmd: &str) -> Option<CommandError> {
+            if !self.origin.permits_command(cmd) {
+                return Some(super::denied(
+                    &format!("run ba.{cmd}"),
+                    self.origin,
+                    "the command is outside the closed profile of in-memory scene editing (no configuration, session lifecycle, file, render, bake or snapshot authority)",
+                ));
+            }
+            if self.rollback
+                && !matches!(
+                    cmd,
+                    "camera.fit"
+                        | "camera.project"
+                        | "config.get"
+                        | "image.save"
+                        | "mesh.bmesh_ops"
+                        | "scene.inspect"
+                        | "scene.object_inspect"
+                        | "scene.overlaps"
+                        | "scene.validate"
+                        | "schema.describe"
+                        | "schema.search"
+                        | "session.info"
+                )
+            {
+                return Some(rollback_refused(&format!("ba.{cmd}")));
+            }
+            None
         }
     }
 
@@ -1104,6 +1142,41 @@ mod vm {
         }
         let _restore = Restore(POLICY.with(|p| p.borrow_mut().replace(policy)));
         f()
+    }
+
+    fn rollback_refused(capability: &str) -> CommandError {
+        CommandError::new(
+            ErrorCode::ScriptError,
+            format!("script.run rollback:true does not support {capability}"),
+        )
+        .with_hint("Use in-memory scene edits, fs.write, fs.write_bytes or ba.image.save. Run persistent operations separately.")
+    }
+
+    /// Admit known scene operations, not everything outside a list of known exporters:
+    /// some Blender operators write caches, preferences or files without a path argument.
+    fn rollback_operator(op: &str) -> bool {
+        matches!(
+            op.split_once('.'),
+            Some(("mesh" | "curve" | "transform", _))
+                | Some((
+                    "object",
+                    "add"
+                        | "text_add"
+                        | "camera_add"
+                        | "light_add"
+                        | "empty_add"
+                        | "convert"
+                        | "join"
+                        | "delete"
+                        | "duplicate"
+                        | "select_all"
+                        | "mode_set"
+                        | "origin_set"
+                        | "transform_apply"
+                        | "modifier_add"
+                        | "modifier_apply"
+                ))
+        ) && !ba_bl_ops::requires_file_io(op)
     }
 
     /// The policy of the run on this thread.
@@ -1796,6 +1869,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         prerun: Option<std::path::PathBuf>,
         prerun_filepath: Option<String>,
         prerun_dirty: Option<bool>,
+        prerun_inputs: Option<crate::render_inputs::InputSnapshot>,
         /// The scene's Freestyle trust before the run: a rollback restores the scene's own
         /// permission, including when the run opened another file that changed it.
         prerun_trust: Option<bool>,
@@ -1925,6 +1999,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         run.since_checkpoint = true;
         if run.atomic && run.prerun.is_none() {
             let path = ctx.state.scratch_dir.join("script-prerun.blend");
+            run.prerun_inputs = ctx.state.inputs.checkpoint_sequences()?;
             run.prerun_pixels = keep_unsaved_pixels();
             save_scene_file(ctx, &path)?;
             run.prerun = Some(path);
@@ -2075,14 +2150,18 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         with_run(materialize).unwrap_or(Ok(()))
     }
 
-    /// After the program: on success the digest is added; on failure the scene is rolled back
-    /// (atomic) or what was kept is reported.
+    /// Only a commit publishes a staged setter or computes a change receipt. Both
+    /// rollback exits restore the same preimages, after the result has been serialized.
     fn after_run(
         ctx: &mut CommandContext<'_>,
         run: &mut RunState,
         result: Result<Value, CommandError>,
+        rollback: bool,
     ) -> Result<Value, CommandError> {
         let result = result.and_then(|mut value| {
+            if rollback {
+                return Ok(value);
+            }
             if let Some(edit) = &run.location {
                 #[cfg(debug_assertions)]
                 let before = capture_ids_now(ctx);
@@ -2101,105 +2180,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             }
             Ok(value)
         });
-        let result = match result {
-            Err(mut error) => {
-                // The files the run wrote, before the scene: the reopened scene reads them as
-                // they were.
-                let files = match run.file_point {
-                    // Files made by the run go; a state that cannot be kept for a later snapshot is
-                    // reported, never a reason to leave the run's writes in place.
-                    Some(point) if run.atomic => ctx
-                        .state
-                        .plan_files(point, ctx.config.file_rollback_max_bytes, true, false)
-                        .map(|plan| ctx.state.apply_files(plan))
-                        .unwrap_or_default(),
-                    _ => Default::default(),
-                };
-                let mut rolled = false;
-                if run.atomic && (run.prerun.is_some() || run.location.is_some()) {
-                    // The staged value was never published; there is no file to reopen.
-                    rolled = run
-                        .prerun
-                        .as_ref()
-                        .is_none_or(|path| open_scene(ctx, path).is_ok());
-                    let mut lost_pixels = Vec::new();
-                    if rolled {
-                        if run.prerun.is_some() {
-                            lost_pixels = restore_unsaved_pixels(&run.prerun_pixels);
-                        }
-                        if let Some(fp) = run.prerun_filepath.take() {
-                            // Opening the pre-run copy made Blender report that copy's path: the
-                            // file bpy.data.filepath names is the session's own again.
-                            let _ = ctx
-                                .engine
-                                .file_set_filepath((!fp.is_empty()).then_some(fp.as_str()));
-                        }
-                        if let Some(dirty) = run.prerun_dirty.take() {
-                            ctx.state.dirty = dirty;
-                        }
-                        // The scene, not the process, holds the trust: a run that opened another
-                        // file (or opted into its scripts) and then failed must not leave that
-                        // grant on the scene it rolled back to.
-                        if let Some(trusted) = run.prerun_trust.take() {
-                            ctx.state.freestyle_scripts_trusted = trusted;
-                            ctx.engine.freestyle_set_allow_scripts(trusted);
-                        }
-                    }
-                    let details = error.details.get_or_insert_with(|| json!({}));
-                    details["rolled_back"] = json!(rolled);
-                    if !lost_pixels.is_empty() {
-                        // Their unsaved pixels are as the pre-run file has them, not as they were.
-                        details["pixels_not_restored"] = json!(lost_pixels);
-                    }
-                    if rolled {
-                        let rolled_back = match rolled_back_to(ctx, run) {
-                            Some((scene, sentence)) => {
-                                details["scene"] = scene;
-                                if let Some(replaced) = &run.replaced {
-                                    details["undone"] = replaced.clone();
-                                }
-                                sentence
-                            }
-                            None => "The scene was rolled back to before the run.".into(),
-                        };
-                        error.fix_hint = Some(match error.fix_hint.take() {
-                            Some(hint) => format!("{hint} {rolled_back}"),
-                            None => rolled_back,
-                        });
-                        // Rolling back reverts the live scene, not what the run saved.
-                        if !run.saved.is_empty() {
-                            details["saved"] = json!(run.saved);
-                            let hint = error.fix_hint.get_or_insert_default();
-                            hint.push_str(&format!(
-                                " Saved during the run, still holding its state: {}.",
-                                run.saved.join(", ")
-                            ));
-                        }
-                    }
-                }
-                // bpy.app writes are process state the pre-run file does not hold, written by a
-                // run that may not have touched the scene at all.
-                if run.atomic {
-                    for (name, before) in run.app_before.drain(..) {
-                        let _ = app::set(&name, &before);
-                    }
-                }
-                if !files.is_empty() {
-                    // Images showing a restored file show it again, scene rolled back or not, and
-                    // the next render takes the restored file as the input it reads.
-                    let changed = files.changed_paths();
-                    crate::file_rollback::reload_images(&changed);
-                    crate::file_rollback::rebase_inputs(&mut ctx.state.inputs, &changed);
-                    error.details.get_or_insert_with(|| json!({}))["files"] = files.to_json();
-                }
-                // Kept changes (atomic: false, or a rollback that failed): say what they were.
-                if !rolled && run.touched {
-                    let changed = describe_changes(ctx, run);
-                    error.details.get_or_insert_with(|| json!({}))["changed"] = changed;
-                }
-                Err(error)
-            }
-            ok => ok,
+        let result = if rollback || result.is_err() {
+            restore(ctx, run, result)
+        } else {
+            result
         };
         if let Some(path) = &run.prerun {
             let _ = std::fs::remove_file(path);
@@ -2207,6 +2191,138 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         ctx.state.file_run = None;
         ctx.state.forget_files();
         result
+    }
+
+    /// Finish a non-committing run. Attempt every part of restoration even if
+    /// another part fails. Never turn an incomplete restore into a successful probe.
+    fn restore(
+        ctx: &mut CommandContext<'_>,
+        run: &mut RunState,
+        result: Result<Value, CommandError>,
+    ) -> Result<Value, CommandError> {
+        let mut failures = Vec::new();
+        // Files first: the reopened scene reads them as they were.
+        let files = match run.file_point {
+            Some(point) => ctx
+                .state
+                .plan_files(point, ctx.config.file_rollback_max_bytes, true, false)
+                .map(|plan| ctx.state.apply_files(plan))
+                .unwrap_or_else(|err| {
+                    failures.push(err.message);
+                    Default::default()
+                }),
+            None => Default::default(),
+        };
+        let mut lost_pixels = Vec::new();
+        let restoring_scene = run.atomic && (run.prerun.is_some() || run.location.is_some());
+        // A staged location was never published: there is no file to reopen.
+        let mut rolled = restoring_scene;
+        if let Some(path) = &run.prerun {
+            match open_scene(ctx, path) {
+                Ok(()) => {
+                    if let Some(fp) = run.prerun_filepath.take()
+                        && let Err(err) = ctx
+                            .engine
+                            .file_set_filepath((!fp.is_empty()).then_some(fp.as_str()))
+                    {
+                        failures.push(err.message);
+                    }
+                    if let Some(inputs) = run.prerun_inputs.take() {
+                        match inputs.restore() {
+                            Ok(restored) => ctx.state.inputs = restored,
+                            Err(err) => failures.push(err.message),
+                        }
+                    }
+                    lost_pixels = restore_unsaved_pixels(&run.prerun_pixels);
+                    if let Some(dirty) = run.prerun_dirty {
+                        ctx.state.dirty = dirty;
+                    }
+                    if let Some(trusted) = run.prerun_trust {
+                        ctx.state.freestyle_scripts_trusted = trusted;
+                        ctx.engine.freestyle_set_allow_scripts(trusted);
+                    }
+                }
+                Err(err) => {
+                    rolled = false;
+                    failures.push(err.message);
+                }
+            }
+        }
+        // Process state isn't part of the scene copy.
+        for (name, before) in run.app_before.drain(..) {
+            if let Err(err) = app::set(&name, &before) {
+                crate::eligibility::note_app_write();
+                failures.push(format!("bpy.app.{name}: {}", err.message));
+            }
+        }
+        if !files.is_empty() {
+            let changed = files.changed_paths();
+            crate::file_rollback::reload_images(&changed);
+            crate::file_rollback::rebase_inputs(&mut ctx.state.inputs, &changed);
+        }
+        let mut error = match result {
+            Ok(mut value)
+                if failures.is_empty()
+                    && lost_pixels.is_empty()
+                    && files.not_restored.is_empty()
+                    && files.changed_outside.is_empty()
+                    && files.kept_new.is_empty() =>
+            {
+                // These files were temporary, not outputs to collect.
+                if let Some(receipt) = value.as_object_mut() {
+                    receipt.remove("files");
+                }
+                return Ok(value);
+            }
+            Ok(_) => CommandError::new(
+                ErrorCode::InvalidState,
+                "script.run rollback incomplete; see details for unrestored state",
+            ),
+            Err(error) => error,
+        };
+        if !failures.is_empty() {
+            error.details.get_or_insert_with(|| json!({}))["restore_errors"] = json!(failures);
+        }
+        if !files.is_empty() {
+            error.details.get_or_insert_with(|| json!({}))["files"] = files.to_json();
+        }
+        if restoring_scene {
+            let details = error.details.get_or_insert_with(|| json!({}));
+            details["rolled_back"] = json!(rolled);
+            if !lost_pixels.is_empty() {
+                details["pixels_not_restored"] = json!(lost_pixels);
+            }
+            if rolled {
+                let rolled_back = match rolled_back_to(ctx, run) {
+                    Some((scene, sentence)) => {
+                        details["scene"] = scene;
+                        if let Some(replaced) = &run.replaced {
+                            details["undone"] = replaced.clone();
+                        }
+                        sentence
+                    }
+                    None => "The scene was rolled back to before the run.".into(),
+                };
+                error.fix_hint = Some(match error.fix_hint.take() {
+                    Some(hint) => format!("{hint} {rolled_back}"),
+                    None => rolled_back,
+                });
+                // Rolling back reverts the live scene, not what the run saved.
+                if !run.saved.is_empty() {
+                    details["saved"] = json!(run.saved);
+                    let hint = error.fix_hint.get_or_insert_default();
+                    hint.push_str(&format!(
+                        " Saved during the run, still holding its state: {}.",
+                        run.saved.join(", ")
+                    ));
+                }
+            }
+        }
+        // Kept changes (atomic: false, or a rollback that failed).
+        if !rolled && run.touched {
+            error.details.get_or_insert_with(|| json!({}))["changed"] = describe_changes(ctx, run);
+        }
+        Err(error)
     }
 
     /// When the run replaced the file or the pre-run scene is empty, what the rolled-back
@@ -2620,6 +2736,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // dispatch, bpy.ops, the RNA functions and the file helpers).
         let policy = Arc::new(Policy {
             origin,
+            rollback: params["rollback"] == true,
             fs: Arc::clone(&fs),
         });
         let written: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
@@ -2756,13 +2873,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             )),
         };
         // Still inside the RNA table: a restore re-checks the program's handles.
-        let result = after_run(ctx, &mut run, result);
+        let result = after_run(ctx, &mut run, result, policy.rollback);
         // No successful exit may strand an unsealed write on an acknowledged base. A failed run
         // restored the pre-run scene, which no base describes. A save alone is not a write.
         if result.is_err() || run.since_checkpoint || !run.mirrored.is_empty() {
             ctx.state.mirror.invalidate();
         }
-        if rna::end() {
+        // Reloading images after a file-only rollback can itself touch RNA.
+        if rna::end() && !policy.rollback {
             ctx.state.dirty = true;
             crate::eval::mark(ctx.state, Pending::Tagged);
         }
@@ -3037,18 +3155,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             .map_err(crate::handlers::scene::shim_err)
     }
 
-    /// Restore the scene from an exact copy, keeping the session's own file path.
+    /// Reopen the exact copy. The caller restores the original session path.
     fn open_scene(
         ctx: &mut CommandContext<'_>,
         path: &std::path::Path,
     ) -> Result<(), CommandError> {
-        let keep = ctx.engine.file_path();
         ctx.engine
             .file_open_copy(path)
             .map_err(crate::handlers::scene::shim_err)?;
-        let _ = ctx
-            .engine
-            .file_set_filepath((!keep.is_empty()).then_some(keep.as_str()));
         ctx.state.dirty = true;
         ctx.state.eval_pending = None;
         // Every RNA handle the program holds is checked again before its next use.
@@ -3132,14 +3246,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // The command dispatch is the authority boundary below JavaScript: a program the .blend
         // carries reaches only the commands of its closed profile, whatever name it reaches them
         // by (a ba namespace it builds itself, an alias, a result of ba.describe).
-        if let Some(policy) = policy()
-            && !policy.permits_command(cmd)
-        {
-            let error = super::denied(
-                &format!("run ba.{cmd}"),
-                policy.origin,
-                "the command is outside the closed profile of in-memory scene editing (no configuration, session lifecycle, file, render, bake or snapshot authority)",
-            );
+        if let Some(error) = policy().and_then(|p| p.command_refusal(cmd)) {
             record(
                 stats,
                 cmd,
@@ -3870,7 +3977,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     /// Why the program may not make this `ba.fluid.solve` call, if it may not.
     ///
-    /// `fluid.solve` is a host object rather than a ba command, so `Policy::permits_command` —
+    /// `fluid.solve` is a host object rather than a ba command, so `Policy::command_refusal` —
     /// the dispatch boundary that gives a program the .blend carries its closed profile — never
     /// sees it, and it has to be held to the same profile here: a solve is the `bake` authority,
     /// reaching the GPU solver, writing cache directories and publishing the surface.
@@ -3880,6 +3987,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// without a root keeps the session's own path handling, as its ba calls do.
     fn fluid_solve_refusal(params: &Value, bake: bool) -> Option<CommandError> {
         let policy = policy()?;
+        if bake && policy.rollback {
+            return Some(rollback_refused("ba.fluid.solve"));
+        }
         if bake && policy.confined() {
             return Some(super::denied(
                 "run ba.fluid.solve",
@@ -5855,6 +5965,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // and another when run.
         let canonical = canonical_operator(op);
         let shown = op.trim();
+        if policy().is_some_and(|p| p.rollback) && !rollback_operator(&canonical) {
+            return Err(rollback_refused(&format!("bpy.ops.{canonical}")));
+        }
         // The spelling itself must be an identifier (no surrounding whitespace, no
         // CATEGORY_OT_name): canonicalisation is for dispatch and the poll, not a way to spell an
         // operator however one likes.
@@ -6983,6 +7096,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// catalogs have no API at all. The result comes back as JSON for bpy to shape.
     fn rna_library<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let cmd = text_arg(cx, &args, 0)?;
+        if policy().is_some_and(|p| p.rollback) {
+            return Err(cx.error(&rollback_refused("D.libraries").message));
+        }
         // A program the .blend carries may not load another .blend: D.libraries.load reads a file
         // and appends its data into the open scene.
         if let Some(policy) = policy().filter(|policy| policy.confined()) {
@@ -7369,6 +7485,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     fn rna_call<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let (h, func) = (number(cx, &args, 0)?, number(cx, &args, 1)? as u32);
+        if policy().is_some_and(|p| p.rollback) {
+            let Some((ty, name)) = rna_function_name(h, func) else {
+                return Err(cx.error(&rollback_refused("an unclassified RNA function").message));
+            };
+            if matches!(name.as_str(), "save" | "save_render" | "unpack")
+                || (name == "write" && ty != "Text")
+            {
+                return Err(cx.error(&rollback_refused(&format!("{ty}.{name}")).message));
+            }
+        }
         let list = args.get(2);
         let len = cx
             .get(list, "length")
@@ -7407,7 +7533,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 if crate::mirror::descriptor(h)
                     .is_some_and(|ty| ty["funcs"][func as usize][0] == "load")
                 {
-                    if let Err(e) = ctx.state.inputs.imported(ctx.engine) {
+                    if let Err(e) = ctx.state.inputs.rna_loaded(ctx.engine, &value) {
                         run.warnings.push(e.message)
                     }
                 } else {
@@ -7496,19 +7622,29 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// cannot restore, so it also pins this worker: eligibility must not park it afterwards.
     fn rna_app_set<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let (name, value) = (text_arg(cx, &args, 0)?, text_arg(cx, &args, 1)?);
-        with_run(|_, run| {
-            if run.atomic && !run.app_before.iter().any(|(n, _)| *n == name) {
-                let before = app::values_json()
-                    .ok()
-                    .and_then(|json| serde_json::from_str::<Value>(&json).ok())
-                    .and_then(|values| values.get(&name).map(Value::to_string));
-                if let Some(before) = before {
-                    run.app_before.push((name.clone(), before));
-                }
+        let rollback = policy().is_some_and(|p| p.rollback);
+        let first =
+            with_run(|_, run| run.atomic && !run.app_before.iter().any(|(n, _)| *n == name))
+                .unwrap_or(false);
+        let mut before = None;
+        if first {
+            before = app::values_json()
+                .ok()
+                .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+                .and_then(|values| values.get(&name).map(Value::to_string));
+            if rollback && before.is_none() {
+                return Err(cx.error(&rollback_refused(&format!("bpy.app.{name}")).message));
             }
-        });
+        }
         app::set(&name, &value).map_err(|e| cx.error(&e.message))?;
-        crate::eligibility::note_app_write();
+        // Journal only accepted writes. A caught read-only assignment must not
+        // cause another refusal at restore time.
+        if let Some(before) = before {
+            with_run(|_, run| run.app_before.push((name, before)));
+        }
+        if !rollback {
+            crate::eligibility::note_app_write();
+        }
         Ok(Val::undefined())
     }
 

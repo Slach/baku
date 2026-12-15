@@ -1,7 +1,7 @@
 //! GPU surface extraction: anisotropic PCA splatting, narrow-band SDF smoothing
-//! and Marching Cubes, followed by CPU-side welding and Taubin smoothing.
+//! and indexed Marching Cubes, followed by constrained Taubin filtering.
 //!
-//! The mesher drives the two standalone WGSL shaders shipped with this crate
+//! The mesher drives the standalone WGSL shaders shipped with this crate
 //! and matches their bindings and entry points exactly:
 //!
 //! `shaders/surface_sdf.wgsl`
@@ -11,8 +11,9 @@
 //! - `@binding(3)` read-write `array<f32>` (`sdf_a`)
 //! - `@binding(4)` read-write `array<f32>` (`sdf_b`)
 //! - `@binding(5)` read-write `array<vec4<f32>>` (surface velocity)
-//! - entry points: `clear_surface`, `splat_particles_sdf`, `finalize_sdf`,
-//!   `smooth_sdf_narrow_band`
+//! - `@binding(6)` read-write volume histogram and target
+//! - `@binding(7)` read current obstacle SDF
+//! - entry points include band compaction, PCA, splat, filtering, iso fit and carving
 //!
 //! `shaders/marching_cubes.wgsl`
 //! - `@binding(0)` uniform `GpuSurfaceParams` (reinterpreted field layout)
@@ -20,19 +21,24 @@
 //! - `@binding(2)` read `array<vec4<f32>>` (surface velocity)
 //! - `@binding(3)` read `array<i32>` (256 x 16 triangle table)
 //! - `@binding(4)` read-write `array<vec2<u32>>` (active cells)
-//! - `@binding(5)` read-write `array<GpuMeshVertex>`
+//! - `@binding(5)` read-write `array<IndexedVertex>`
 //! - `@binding(6)` read-write `array<u32>` (indices)
 //! - `@binding(7)` read-write `array<atomic<u32>>` (8 counters)
+//! - `@binding(8)` read-write edge indices and page table (splat scratch)
 //! - entry points: `classify_active_cells`, `extract_triangles`
+//!
+//! `shaders/mc_dispatch.wgsl` builds the indirect workgroup counts;
+//! `shaders/mc_filter.wgsl` reuses the MC bindings (0, 5–8) to smooth the
+//! indexed surface before readback. The edge table becomes ring scratch.
 //!
 //! Host pipeline per [`GpuMesher::extract`] call, recorded into **one
 //! `CommandEncoder` and one `queue.submit()` with zero mid-pipeline CPU
 //! stalls**: `clear_surface` -> `splat_particles_sdf` -> `finalize_sdf` ->
 //! `smooth_sdf_narrow_band` x `meshing.sdf_smoothing_iters` (with `sdf_a` /
 //! `sdf_b` ping-ponged) -> `classify_active_cells` -> `build_mc_dispatch` ->
-//! `dispatch_workgroups_indirect(extract_triangles)` -> one 32-byte counter
+//! `dispatch_workgroups_indirect(extract_triangles)` -> Taubin passes -> 40-byte summary
 //! read-back -> exact vertex/index byte copy (second submit) ->
-//! [`FluidMesh::taubin_smooth`].
+//! constrained signed-volume and contact projection -> normals.
 //!
 //! The classifier and the triangle extractor used to be separated by a
 //! blocking counter read-back. They now share a single compute pass, and a
@@ -40,7 +46,7 @@
 //! [`GpuDispatchArgs`] inside an `INDIRECT | STORAGE` buffer, so the GPU sizes
 //! its own Marching Cubes dispatch while the CPU is still recording.
 //!
-//! Both standalone shaders linearize a 2D dispatch as
+//! The direct kernels linearize a 2D dispatch as
 //! `gid.x + gid.y * (num_workgroups.x * WORKGROUP_SIZE)`, so a pass wider than
 //! `max_compute_workgroups_per_dimension` workgroups is split over Y instead of
 //! being rejected: resolutions such as 208^3 .. 512^3 mesh cleanly on every
@@ -52,12 +58,14 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use bytemuck::{bytes_of, pod_read_unaligned};
+use bytemuck::{Pod, Zeroable, bytes_of, pod_read_unaligned};
 
+use crate::collider::{ColliderPose, ColliderShape};
 use crate::config::DomainConfig;
 use crate::error::{FluidError, FluidResult};
 use crate::gpu_context::GpuContext;
-use crate::types::{GpuCounters, GpuDispatchArgs, GpuMeshVertex, GpuParticle, GpuSurfaceParams};
+use crate::types::{GpuCounters, GpuDispatchArgs, GpuParticle, GpuSurfaceParams};
+use glam::Vec3;
 
 /// Compute workgroup size declared by every entry point of both meshing shaders.
 ///
@@ -65,14 +73,22 @@ use crate::types::{GpuCounters, GpuDispatchArgs, GpuMeshVertex, GpuParticle, Gpu
 /// this value to size the indirect Marching Cubes dispatch.
 const WORKGROUP_SIZE: u32 = 128;
 
-/// Bytes per [`GpuMeshVertex`] (48).
-const VERTEX_STRIDE: u64 = size_of::<GpuMeshVertex>() as u64;
+/// Compact readback. Normals come from the final, constrained surface.
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[repr(C)]
+struct IndexedVertex {
+    pos: [f32; 4],
+    velocity: [f32; 4],
+}
+
+const VERTEX_STRIDE: u64 = size_of::<IndexedVertex>() as u64;
 /// Bytes per 32-bit index (4).
 const INDEX_STRIDE: u64 = size_of::<u32>() as u64;
 /// Bytes per [`GpuParticle`] (80).
 const PARTICLE_STRIDE: u64 = size_of::<GpuParticle>() as u64;
 /// Bytes per [`GpuCounters`] (32).
 const COUNTERS_BYTES: u64 = size_of::<GpuCounters>() as u64;
+const SUMMARY_BYTES: u64 = COUNTERS_BYTES + 8; // plus split active parcel volume
 /// Bytes per [`GpuDispatchArgs`] (16; the hardware reads the first 12).
 const DISPATCH_ARGS_BYTES: u64 = size_of::<GpuDispatchArgs>() as u64;
 /// Entries in the flattened Marching Cubes triangle table (256 cases x 16).
@@ -83,6 +99,8 @@ const READBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Fixed-point accumulation bytes per voxel (`array<atomic<i32>>`, 4 lanes).
 const SDF_FIXED_STRIDE: u64 = 16;
+/// 512 subcell bins, split rest volume and calibrated iso (surface_sdf.wgsl).
+const VOLUME_BYTES: u64 = (512 + 3) * 4;
 /// Scalar SDF bytes per voxel (`sdf_a` and `sdf_b` are 4 bytes each).
 const SDF_SCALAR_STRIDE: u64 = 4;
 /// Surface velocity bytes per voxel (`array<vec4<f32>>`).
@@ -107,39 +125,278 @@ const COUNTER_TRIANGLE_OVERFLOW: u32 = 4;
 /// `dispatch_workgroups_indirect` from that buffer, inside the same compute
 /// pass: no counter read-back, no CPU round trip, no stall between
 /// classification and triangle extraction.
-const MC_DISPATCH_WGSL: &str = r#"
-// ba-fluid-gpu Marching Cubes dispatch builder (private to mesher.rs).
-struct GpuDispatchArgs {
-  x: u32,   // workgroups along the flat cell-index axis
-  y: u32,
-  z: u32,
-  pad: u32,
-};
+const MC_DISPATCH_WGSL: &str = crate::shaders::MC_DISPATCH;
 
-@group(0) @binding(0) var<storage, read_write> counters: array<atomic<u32>>;
-@group(0) @binding(1) var<storage, read_write> dispatch_args: GpuDispatchArgs;
-@group(0) @binding(2) var<storage, read> active_cells: array<vec2<u32>>;
-
-const WORKGROUP_SIZE: u32 = 128u;
-// max_compute_workgroups_per_dimension on every backend wgpu targets; a grid
-// above 128 * 65535 active cells is split over Y and packed along X, which
-// extract_triangles linearizes as gid.x + gid.y * (num_workgroups.x * 128).
-const MC_MAX_WORKGROUPS: u32 = 65535u;
-
-@compute @workgroup_size(1)
-fn build_mc_dispatch() {
-  // counters[2] is the active cell count written by classify_active_cells.
-  let capacity = arrayLength(&active_cells);
-  let live = min(atomicLoad(&counters[2]), capacity);
-  let groups = max((live + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE, 1u);
-  let lim = MC_MAX_WORKGROUPS;
-  let y = max((groups + lim - 1u) / lim, 1u);
-  let x = max((groups + y - 1u) / y, 1u);
-  dispatch_args.x = x;
-  dispatch_args.y = y;
-  dispatch_args.z = 1u;
+/// Conservative world bounds for rejecting distant primitives during
+/// final, post-filter surface contact. A mesh may have millions of nodes.
+struct Barrier<'a> {
+    shape: &'a ColliderShape,
+    pose: ColliderPose,
+    centre: Vec3,
+    half: Vec3,
 }
-"#;
+
+impl<'a> Barrier<'a> {
+    fn new(shape: &'a ColliderShape, pose: ColliderPose) -> Self {
+        let (centre, half) = match *shape {
+            ColliderShape::Box {
+                center,
+                half_extents,
+            } => {
+                let [x, y, z] = half_extents;
+                (
+                    pose.world(center.into()),
+                    (pose.rotation * Vec3::X).abs() * x
+                        + (pose.rotation * Vec3::Y).abs() * y
+                        + (pose.rotation * Vec3::Z).abs() * z,
+                )
+            }
+            ColliderShape::Sphere { center, radius } => {
+                (pose.world(center.into()), Vec3::splat(radius))
+            }
+            ColliderShape::Cylinder {
+                center,
+                radius,
+                half_height,
+            } => (
+                pose.world(center.into()),
+                Vec3::splat(radius.hypot(half_height)),
+            ),
+            ColliderShape::Capsule { a, b, radius } => {
+                let a = pose.world(a.into());
+                let b = pose.world(b.into());
+                ((a + b) * 0.5, (a - b).abs() * 0.5 + Vec3::splat(radius))
+            }
+            _ => (Vec3::ZERO, Vec3::splat(f32::INFINITY)),
+        };
+        Self {
+            shape,
+            pose,
+            centre,
+            half,
+        }
+    }
+
+    fn near(&self, p: Vec3, band: f32) -> bool {
+        ((p - self.centre).abs() - self.half).max_element() < band
+    }
+}
+
+fn selected(mut mask: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let bit = mask.trailing_zeros();
+        mask &= mask - 1;
+        Some(bit as usize)
+    })
+}
+
+fn constrain(point: Vec3, inward: Vec3, dx: f32, walls: &[Barrier<'_>], mask: u64) -> Vec3 {
+    let skin = 0.025 * dx;
+    let mut p = point;
+    for _ in 0..3 {
+        let mut moved = false;
+        for i in selected(mask) {
+            let wall = &walls[i];
+            if wall.near(p, skin) {
+                let (n, d) = wall.pose.evaluate(wall.shape, p);
+                if d < skin {
+                    p += n * (skin - d + dx * 1e-5);
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            return p;
+        }
+    }
+    // Alternating projections can cycle across coincident planes (closed
+    // leaf/leaf seam, or an opening leaf sliding through a jamb pocket).
+    // Look for the nearest feasible exit from the UNION, preferring the
+    // liquid side. Do not let the last collider win.
+    let free = |q: Vec3| {
+        walls
+            .iter()
+            .all(|w| !w.near(q, skin) || w.pose.evaluate(w.shape, q).1 >= skin)
+    };
+    if free(p) {
+        return p;
+    }
+    let axis = inward.normalize_or_zero();
+    for r in [0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56] {
+        let len = dx * r;
+        if free(point + len * axis) {
+            return point + len * axis;
+        }
+        let mut best = None;
+        let mut score = -2.0;
+        for k in 0..27 {
+            if k == 13 {
+                continue;
+            }
+            let dir = Vec3::new(
+                (k % 3) as f32 - 1.0,
+                ((k / 3) % 3) as f32 - 1.0,
+                (k / 9) as f32 - 1.0,
+            )
+            .normalize();
+            let candidate = point + len * dir;
+            if dir.dot(axis) > score && free(candidate) {
+                best = Some(candidate);
+                score = dir.dot(axis);
+            }
+        }
+        if let Some(q) = best {
+            return q;
+        }
+    }
+    p
+}
+
+/// Three legal vertices need not make a legal triangle: a chord between
+/// adjacent sides can cut straight through a box edge or a rounded rail.
+/// Find a separating support plane of this convex primitive. A whole
+/// triangle in its outward half-space is clear by convexity.
+fn protect_faces(mesh: &mut FluidMesh, walls: &[Barrier<'_>], candidates: &[u64], dx: f32) {
+    if walls.is_empty() {
+        return;
+    }
+    let mut touched = Vec::new();
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let ids = tri.map(|v| v as usize);
+        let [a, b, c] = ids.map(|j| candidates[j]);
+        let mut mask = a & b & c;
+        if mask == 0 {
+            continue;
+        }
+        let [x, y, z] = ids.map(|j| Vec3::from(mesh.positions[j]));
+        let lo = x.min(y).min(z);
+        let hi = x.max(y).max(z);
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let w = &walls[k];
+            let clear = (lo - w.centre).max(w.centre - hi) - w.half;
+            if clear.max_element() > dx {
+                continue;
+            }
+            // Retain a one-ring apron around a corner: moving a shared
+            // vertex can create a new contact on the adjacent triangle.
+            if let ColliderShape::Box { half_extents, .. } = w.shape {
+                let centre = (x + y + z) / 3.0;
+                let q = (w.pose.rotation.conjugate() * (centre - w.centre)).abs()
+                    - Vec3::from(*half_extents);
+                if q.cmpgt(Vec3::splat(-2.0 * dx)).bitmask().count_ones() < 2
+                    && clear.max_element() > 0.0
+                {
+                    continue;
+                }
+            }
+            touched.push((ids, k));
+        }
+    }
+    let mut pending = Vec::new();
+    for _ in 0..6 {
+        pending.clear();
+        for &(ids, k) in &touched {
+            let wall = &walls[k];
+            let v = ids.map(|j| Vec3::from(mesh.positions[j]));
+            let lo = v[0].min(v[1]).min(v[2]);
+            let hi = v[0].max(v[1]).max(v[2]);
+            if lo.cmpgt(wall.centre + wall.half).any() || hi.cmplt(wall.centre - wall.half).any() {
+                continue;
+            }
+            let mid = (v[0] + v[1] + v[2]) / 3.0;
+            let (mut n, d) = wall.pose.evaluate(wall.shape, mid);
+            let mut s = v.map(|p| d + (p - mid).dot(n));
+            if s.iter().all(|&x| x >= 0.0) {
+                continue;
+            }
+            if let ColliderShape::Box { half_extents, .. } = wall.shape {
+                // The SDF gradient at an edge can choose either face.
+                // Also test the outward bisectors, choosing the least
+                // displacement of the shared vertices, in bind space.
+                let q = v.map(|p| wall.pose.rotation.conjugate() * (p - wall.centre));
+                let sign = (q[0] + q[1] + q[2]).signum();
+                let h = Vec3::from(*half_extents);
+                let cost = |a: [f32; 3]| Vec3::from(a).min(Vec3::ZERO).length_squared();
+                let mut best = f32::INFINITY;
+                for axis in [
+                    Vec3::X,
+                    Vec3::Y,
+                    Vec3::Z,
+                    Vec3::new(1., 1., 0.),
+                    Vec3::new(1., 0., 1.),
+                    Vec3::new(0., 1., 1.),
+                    Vec3::ONE,
+                ] {
+                    let local = (axis * sign).normalize();
+                    let trial = q.map(|p| p.dot(local) - local.abs().dot(h));
+                    let outward = wall.pose.rotation * local;
+                    let score = cost(trial);
+                    if score >= best {
+                        continue;
+                    }
+                    // Never prefer an inaccessible face (e.g. the underside
+                    // of a cabinet resting on the floor).
+                    let mut penalty = 0.0;
+                    for j in 0..3 {
+                        if trial[j] >= 0.0 {
+                            continue;
+                        }
+                        let p = v[j] + outward * (0.04 * dx - trial[j]);
+                        for (other, adjacent) in walls.iter().enumerate() {
+                            if k != other && adjacent.near(p, 0.0) {
+                                let (normal, dist) = adjacent.pose.evaluate(adjacent.shape, p);
+                                if dist < 0.0 {
+                                    penalty += if normal.dot(outward) < -0.9 {
+                                        dx * dx * 16.0
+                                    } else {
+                                        dist * dist
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    if score + penalty < best {
+                        best = score + penalty;
+                        s = trial;
+                        n = outward;
+                    }
+                }
+            }
+            for j in 0..3 {
+                if s[j] < -dx * 1e-5 {
+                    pending.push((ids[j], n * (0.04 * dx - s[j])));
+                }
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
+        // Solve all incident contact planes together. Sequential projection
+        // can ping-pong a vertex between two opposing corners at a seam.
+        pending.sort_unstable_by_key(|p| p.0);
+        for group in pending.chunk_by(|a, b| a.0 == b.0) {
+            let point = &mut mesh.positions[group[0].0];
+            let mut delta = Vec3::ZERO;
+            for &(_, offset) in group {
+                let normal = offset.normalize_or_zero();
+                delta += normal * (offset.length() - normal.dot(delta)).max(0.0);
+            }
+            *point = constrain(
+                Vec3::from(*point) + delta,
+                delta,
+                dx,
+                walls,
+                candidates[group[0].0],
+            )
+            .to_array();
+        }
+    }
+}
 
 /// CPU-side fluid surface mesh produced by [`GpuMesher::extract`].
 ///
@@ -188,7 +445,7 @@ impl FluidMesh {
     /// Weld coincident vertices, then apply Taubin `lambda` / `mu` volume
     /// preserving Laplacian smoothing and recompute smooth vertex normals.
     ///
-    /// Marching Cubes emits one vertex per triangle corner, so welding through a
+    /// Imported triangle soups repeat corners, so welding through a
     /// quantized spatial hash turns the triangle soup into a connected indexed
     /// mesh before any topology-aware filter runs. Taubin smoothing alternates a
     /// positive Laplacian step (`lambda`, shrinkage) with a negative one (`mu`,
@@ -200,38 +457,36 @@ impl FluidMesh {
     /// disables smoothing pays no adjacency or stencil cost at all.
     pub fn taubin_smooth(&mut self, iters: u32, lambda: f32, mu: f32) {
         self.weld();
-        self.finish_taubin_smooth(iters, lambda, mu, false);
+        self.finish_taubin_smooth(iters, lambda, mu);
     }
 
-    /// Weld by exact canonical Marching Cubes grid edge IDs (guaranteeing 0 open
-    /// boundary loops) and preserve smooth GPU gradient normals when `taubin_iters == 0`
-    /// and `preserve_gpu_normals` is true.
-    fn weld_by_edge_ids_and_smooth(
-        &mut self,
-        edge_ids: &[u32],
-        iters: u32,
-        lambda: f32,
-        mu: f32,
-        preserve_gpu_normals: bool,
-    ) {
-        if edge_ids.len() == self.positions.len()
-            && !edge_ids.is_empty()
-            && edge_ids.iter().all(|&id| (id & 0x2000_0000) != 0)
-        {
-            self.weld_by_canonical_edges(edge_ids);
-        } else {
-            self.weld();
+    // On a closed oriented MC surface every edge has exactly one
+    // outgoing occurrence at each endpoint. Scatter these directly;
+    // no per-vertex vector allocation or adjacency deduplication.
+    fn smooth_indexed(&mut self, iterations: u32) {
+        if iterations == 0 || self.is_empty() {
+            return;
         }
-        self.finish_taubin_smooth(iters, lambda, mu, preserve_gpu_normals);
+        let mut sums = vec![glam::Vec4::ZERO; self.vertex_count()];
+        for _ in 0..iterations {
+            for factor in [0.5, -0.53] {
+                sums.fill(glam::Vec4::ZERO);
+                for &[a, b, c] in self.indices.as_chunks::<3>().0 {
+                    let [a, b, c] = [a, b, c].map(|i| i as usize);
+                    sums[a] += Vec3::from(self.positions[b]).extend(1.0);
+                    sums[b] += Vec3::from(self.positions[c]).extend(1.0);
+                    sums[c] += Vec3::from(self.positions[a]).extend(1.0);
+                }
+                for (p, v) in self.positions.iter_mut().zip(&sums) {
+                    if v.w > 0.0 {
+                        *p = Vec3::from(*p).lerp(v.truncate() / v.w, factor).to_array();
+                    }
+                }
+            }
+        }
     }
 
-    fn finish_taubin_smooth(
-        &mut self,
-        iters: u32,
-        lambda: f32,
-        mu: f32,
-        preserve_gpu_normals: bool,
-    ) {
+    fn finish_taubin_smooth(&mut self, iters: u32, lambda: f32, mu: f32) {
         if self.positions.is_empty() {
             self.normals.clear();
             return;
@@ -239,15 +494,7 @@ impl FluidMesh {
 
         let iterations = iters.min(64);
         if iterations == 0 || self.indices.is_empty() {
-            let have_valid_normals = preserve_gpu_normals
-                && self.normals.len() == self.positions.len()
-                && self.normals.iter().any(|n| {
-                    let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
-                    l2 > 0.25 && l2.is_finite()
-                });
-            if !have_valid_normals {
-                self.recompute_normals();
-            }
+            self.recompute_normals();
             return;
         }
 
@@ -261,130 +508,6 @@ impl FluidMesh {
         }
 
         self.recompute_normals();
-    }
-
-    /// Exact topological weld by canonical Marching Cubes grid edge ID.
-    /// Adjacent cubes sharing any grid edge map to the exact same vertex slot,
-    /// eliminating floating-point quantization cracks (guaranteed 0 open loops!).
-    /// Smooth GPU SDF-gradient normals and velocities are averaged and preserved.
-    fn weld_by_canonical_edges(&mut self, edge_ids: &[u32]) {
-        let source_count = self.positions.len();
-        if source_count == 0 {
-            self.normals.clear();
-            self.velocities.clear();
-            self.indices.clear();
-            return;
-        }
-
-        let has_velocity = self.velocities.len() == source_count;
-        let has_normals = self.normals.len() == source_count;
-
-        // Open-addressing hash table keyed by canonical u32 grid edge ID (zero SipHash!).
-        // Every valid canonical edge_id has tag bit 29 set, so 0 is a free empty sentinel.
-        let cap = (source_count.saturating_mul(2)).next_power_of_two().max(64);
-        let mask = cap - 1;
-        let mut keys: Vec<u32> = vec![0; cap];
-        let mut vals: Vec<u32> = vec![0; cap];
-        let mut remap: Vec<u32> = vec![0; source_count];
-        let mut position_sums: Vec<[f64; 3]> = Vec::with_capacity(source_count / 3);
-        let mut normal_sums: Vec<[f64; 3]> = Vec::with_capacity(source_count / 3);
-        let mut velocity_sums: Vec<[f64; 3]> = Vec::with_capacity(source_count / 3);
-        let mut weights: Vec<u32> = Vec::with_capacity(source_count / 3);
-
-        for (i, &eid) in edge_ids.iter().enumerate() {
-            let mut h = (eid.wrapping_mul(0x9E37_79B1) as usize) & mask;
-            let slot = loop {
-                let k = keys[h];
-                if k == eid {
-                    break vals[h];
-                }
-                if k == 0 {
-                    let s = u32::try_from(position_sums.len()).unwrap_or(u32::MAX);
-                    keys[h] = eid;
-                    vals[h] = s;
-                    position_sums.push([0.0; 3]);
-                    normal_sums.push([0.0; 3]);
-                    velocity_sums.push([0.0; 3]);
-                    weights.push(0);
-                    break s;
-                }
-                h = (h + 1) & mask;
-            };
-            remap[i] = slot;
-            let target = slot as usize;
-            let p = self.positions[i];
-            position_sums[target][0] += f64::from(p[0]);
-            position_sums[target][1] += f64::from(p[1]);
-            position_sums[target][2] += f64::from(p[2]);
-            if has_normals {
-                let n = self.normals[i];
-                normal_sums[target][0] += f64::from(n[0]);
-                normal_sums[target][1] += f64::from(n[1]);
-                normal_sums[target][2] += f64::from(n[2]);
-            }
-            if has_velocity {
-                let v = self.velocities[i];
-                velocity_sums[target][0] += f64::from(v[0]);
-                velocity_sums[target][1] += f64::from(v[1]);
-                velocity_sums[target][2] += f64::from(v[2]);
-            }
-            weights[target] += 1;
-        }
-
-        let welded = position_sums.len();
-        let mut positions = Vec::with_capacity(welded);
-        let mut normals = Vec::with_capacity(welded);
-        let mut velocities = Vec::with_capacity(welded);
-
-        for i in 0..welded {
-            let w = f64::from(weights[i].max(1));
-            positions.push([
-                (position_sums[i][0] / w) as f32,
-                (position_sums[i][1] / w) as f32,
-                (position_sums[i][2] / w) as f32,
-            ]);
-            if has_normals {
-                let nx = normal_sums[i][0];
-                let ny = normal_sums[i][1];
-                let nz = normal_sums[i][2];
-                let len = (nx * nx + ny * ny + nz * nz).sqrt();
-                if len > 1e-12 {
-                    normals.push([(nx / len) as f32, (ny / len) as f32, (nz / len) as f32]);
-                } else {
-                    normals.push([0.0, 0.0, 1.0]);
-                }
-            }
-            velocities.push(if has_velocity {
-                [
-                    (velocity_sums[i][0] / w) as f32,
-                    (velocity_sums[i][1] / w) as f32,
-                    (velocity_sums[i][2] / w) as f32,
-                ]
-            } else {
-                [0.0; 3]
-            });
-        }
-
-        let mut indices = Vec::with_capacity(self.indices.len());
-        for triangle in self.indices.as_chunks::<3>().0 {
-            let (Some(&a), Some(&b), Some(&c)) = (
-                remap.get(triangle[0] as usize),
-                remap.get(triangle[1] as usize),
-                remap.get(triangle[2] as usize),
-            ) else {
-                continue;
-            };
-            if a != b && b != c && a != c {
-                indices.push(a);
-                indices.push(b);
-                indices.push(c);
-            }
-        }
-
-        self.positions = positions;
-        self.normals = normals;
-        self.velocities = velocities;
-        self.indices = indices;
     }
 
     /// Count open boundary edges (edges used by only 1 triangle) and disjoint
@@ -465,6 +588,103 @@ impl FluidMesh {
             vol6 += ax * crx + ay * cry + az * crz;
         }
         vol6 / 6.0
+    }
+
+    /// The volume histogram integrates trilinear density. Planar MC facets
+    /// and the post-weld filter leave a small residual. Use the first
+    /// variation dV = integral (n dot du) dA, not a world-space scale about
+    /// the origin. Tiny slivers have tiny area weights; an isolated drop
+    /// cannot be blown up to make good an under-resolved pool.
+    fn finish_surface(
+        &mut self,
+        target: f64,
+        dx: f32,
+        solids: &[(&ColliderShape, ColliderPose)],
+        near: &[bool],
+    ) {
+        if self.vertex_overflow || self.triangle_overflow || self.is_empty() {
+            return;
+        }
+        let floor = 0.12 * dx * dx;
+        let walls: Vec<_> = solids
+            .iter()
+            .map(|(shape, pose)| Barrier::new(shape, *pose))
+            .collect();
+        // A wall can consume a sizeable fraction of a one-sample sheet.
+        // Project first, then use *free* area for dV: a contact vertex
+        // whose normal points through the wall cannot contribute.
+        let mut candidates = vec![0u64; self.vertex_count()];
+        for ((p, &near), mask) in self.positions.iter_mut().zip(near).zip(&mut candidates) {
+            if !near {
+                continue;
+            }
+            let point = Vec3::from(*p);
+            for (idx, wall) in walls.iter().enumerate() {
+                if wall.near(point, 3.0 * dx) {
+                    *mask |= 1u64 << idx;
+                }
+            }
+            if *mask != 0 {
+                *p = constrain(point, Vec3::ZERO, dx, &walls, *mask).to_array();
+            }
+        }
+        let mut gradient = vec![Vec3::ZERO; self.vertex_count()];
+        for pass in 0..3 {
+            let volume = self.signed_volume();
+            if volume <= 0.35 * target || target <= 0.0 || (volume - target).abs() < 0.001 * target
+            {
+                break;
+            }
+            gradient.fill(Vec3::ZERO);
+            for &[a, b, c] in self.indices.as_chunks::<3>().0 {
+                let [i, j, k] = [a, b, c].map(|x| x as usize);
+                let [u, v, w] = [i, j, k].map(|x| Vec3::from(self.positions[x]));
+                let area = (v - u).cross(w - u) / 6.0;
+                gradient[i] += area;
+                gradient[j] += area;
+                gradient[k] += area;
+            }
+            let sign = if target > volume { 1.0 } else { -1.0 };
+            let mut free_area = 0.0;
+            for ((p, g), &mask) in self.positions.iter().zip(&mut gradient).zip(&candidates) {
+                if mask != 0 {
+                    let q = Vec3::from(*p);
+                    for j in selected(mask) {
+                        let w = &walls[j];
+                        if w.near(q, 0.055 * dx) {
+                            let (n, d) = w.pose.evaluate(w.shape, q);
+                            let proj = n.dot(*g);
+                            if d < 0.055 * dx && proj * sign < 0.0 {
+                                *g -= n * proj;
+                            }
+                        }
+                    }
+                }
+                let len = g.length();
+                *g /= len.max(floor);
+                free_area += f64::from(len * g.length());
+            }
+            if free_area <= 0.0 {
+                break;
+            }
+            let shift = (((target - volume) / free_area) as f32).clamp(-0.10 * dx, 0.14 * dx);
+            for ((point, &g), &mask) in self.positions.iter_mut().zip(&gradient).zip(&candidates) {
+                let p = Vec3::from(*point) + g * shift;
+                *point = if mask != 0 {
+                    constrain(p, -g, dx, &walls, mask)
+                } else {
+                    p
+                }
+                .to_array();
+            }
+            // Deep bulk is already well resolved. Iterate only when the
+            // first signed-volume differential hit the trust region.
+            if pass == 0 && shift.abs() < 0.08 * dx {
+                break;
+            }
+        }
+        protect_faces(self, &walls, &candidates, dx);
+        self.recompute_normals();
     }
 
     /// Merge vertices whose quantized positions collide, averaging position and
@@ -655,6 +875,7 @@ impl FluidMesh {
         self.normals = normals;
     }
 }
+
 /// Quantize a position onto the welding lattice.
 fn quantized_key(p: [f32; 3], inv_quantum: f32) -> (i64, i64, i64) {
     let axis = |value: f32| -> i64 {
@@ -670,7 +891,7 @@ fn quantized_key(p: [f32; 3], inv_quantum: f32) -> (i64, i64, i64) {
 
 /// Open-addressing lattice table used by [`FluidMesh::weld`].
 ///
-/// Marching Cubes emits one vertex per triangle corner, so welding hashes every
+/// Imported triangle soups can contain repeated corners. Welding hashes every
 /// vertex position. A `std::collections::HashMap` spends most of that time in
 /// SipHash and in growing a per-key allocation; this table mixes the three
 /// lattice coordinates with an FxHash-style multiply/xor and linearly probes one
@@ -831,11 +1052,6 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// Replace NaN / infinite components produced by a degraded GPU buffer.
-fn finite_or_zero(value: f32) -> f32 {
-    if value.is_finite() { value } else { 0.0 }
-}
-
 /// Bind group layout entry for a uniform buffer.
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -872,12 +1088,14 @@ fn buffer_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_>
     }
 }
 
-/// Map `size` bytes of `buffer`, copy them out and unmap again.
-fn map_and_read(device: &wgpu::Device, buffer: &wgpu::Buffer, size: u64) -> FluidResult<Vec<u8>> {
-    if size == 0 {
-        return Ok(Vec::new());
-    }
-
+/// Decode directly from the staging view. Avoid making an additional
+/// full-frame copy of the interleaved GPU payload.
+fn map_and_read<T>(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    size: u64,
+    decode: impl FnOnce(&[u8]) -> T,
+) -> FluidResult<T> {
     let (sender, receiver) = mpsc::channel();
     buffer
         .slice(0..size)
@@ -944,7 +1162,7 @@ fn map_and_read(device: &wgpu::Device, buffer: &wgpu::Buffer, size: u64) -> Flui
             )));
         }
     };
-    let bytes = view.to_vec();
+    let bytes = decode(&view);
     drop(view);
     buffer.unmap();
     Ok(bytes)
@@ -981,6 +1199,7 @@ fn check_workgroups_2d(items: u64, what: &str, max_workgroups: u32) -> Result<(u
 struct CachedSurfaceGroups {
     /// The particle buffer both groups were built against.
     particles: wgpu::Buffer,
+    solids: wgpu::Buffer,
     /// `sdf_a` -> `sdf_b` direction (clear, splat, finalize, even smoothing).
     forward: wgpu::BindGroup,
     /// `sdf_b` -> `sdf_a` direction (odd smoothing iterations).
@@ -1000,6 +1219,8 @@ pub struct GpuMesher {
     max_vertices: u64,
     max_triangles: u64,
     max_workgroups: u32,
+    no_solids: wgpu::Buffer,
+    volume: wgpu::Buffer,
     sdf_fixed: wgpu::Buffer,
     sdf_a: wgpu::Buffer,
     sdf_b: wgpu::Buffer,
@@ -1028,14 +1249,23 @@ pub struct GpuMesher {
     mc_field_a: Option<wgpu::BindGroup>,
     /// Marching Cubes group over `sdf_b` (odd smoothing iteration count).
     mc_field_b: Option<wgpu::BindGroup>,
+    band: [u32; 4],
+    mark_band: wgpu::ComputePipeline,
+    compact_band: wgpu::ComputePipeline,
     clear_pipeline: wgpu::ComputePipeline,
     accumulate_moments_pipeline: wgpu::ComputePipeline,
     finalize_moments_pipeline: wgpu::ComputePipeline,
     splat_pipeline: wgpu::ComputePipeline,
     finalize_pipeline: wgpu::ComputePipeline,
     smooth_pipeline: wgpu::ComputePipeline,
+    histogram_pipeline: wgpu::ComputePipeline,
+    match_pipeline: wgpu::ComputePipeline,
+    cap_pipeline: wgpu::ComputePipeline,
     classify_pipeline: wgpu::ComputePipeline,
     extract_pipeline: wgpu::ComputePipeline,
+    clear_rings: wgpu::ComputePipeline,
+    gather_rings: wgpu::ComputePipeline,
+    ring_steps: [wgpu::ComputePipeline; 2],
     dispatch_pipeline: wgpu::ComputePipeline,
 }
 
@@ -1049,25 +1279,58 @@ impl GpuMesher {
     pub fn new(ctx: Arc<GpuContext>, config: DomainConfig) -> FluidResult<Self> {
         config.validate()?;
 
-        let [nx, ny, nz] = config.resolution;
+        let scale = config.meshing.surface_scale;
+        let [nx, ny, nz] = config.resolution.map(|n| n * scale);
         if nx < 2 || ny < 2 || nz < 2 {
             return Err(FluidError::InvalidConfig(format!(
                 "surface extraction needs at least 2 voxels per axis (got {nx}x{ny}x{nz})"
             )));
         }
 
-        let dx = config.voxel_size();
+        let dx = config.voxel_size() / scale as f32;
         let device = &ctx.device;
         let limits = device.limits();
-        if limits.max_storage_buffers_per_shader_stage < 7 {
+        if limits.max_storage_buffers_per_shader_stage < 8 {
             return Err(FluidError::GpuUnavailable(format!(
-                "Marching Cubes needs 7 storage buffers per compute stage, device allows {}",
+                "Marching Cubes needs 8 storage buffers per compute stage, device allows {}",
                 limits.max_storage_buffers_per_shader_stage
             )));
         }
 
-        let cells = u64::from(nx) * u64::from(ny) * u64::from(nz);
-        let active_capacity = u64::from(nx - 1) * u64::from(ny - 1) * u64::from(nz - 1);
+        // At 2x store only 8³ pages touched by compact kernels plus one MC
+        // apron. Reserve a bounded pool; report exhaustion, never silently
+        // publish a cropped surface or fall back to a coarser solve.
+        let (band, cells, active_capacity, header_bytes) = if scale == 2 {
+            let [bx, by, bz] = [nx, ny, nz].map(|n| n.div_ceil(8));
+            let total = bx * by * bz;
+            let allowed = limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size);
+            let budget = config.memory_budget.max_vram_bytes;
+            let max_pages = (allowed.saturating_sub(4 * (u64::from(total) + 1))
+                / (512 * SDF_FIXED_STRIDE + 4))
+                .saturating_sub(1);
+            let cap = config
+                .surface_pages()
+                .min(max_pages)
+                .min(budget / (64 * 512)) as u32;
+            if cap == 0 {
+                return Err(FluidError::InvalidConfig(
+                    "surface tile table exceeds the device limit".into(),
+                ));
+            }
+            let pool = (u64::from(cap) + 1) * 512;
+            (
+                [bx, by, total, cap],
+                pool,
+                pool,
+                u64::from(1 + total + cap) * 4,
+            )
+        } else {
+            let n = u64::from(nx) * u64::from(ny) * u64::from(nz);
+            let m = u64::from(nx - 1) * u64::from(ny - 1) * u64::from(nz - 1);
+            ([0; 4], n, m, 0)
+        };
         let max_vertices = u64::from(config.meshing.max_vertices);
         let max_triangles = u64::from(config.meshing.max_triangles);
         let max_workgroups = limits.max_compute_workgroups_per_dimension.max(1);
@@ -1079,7 +1342,7 @@ impl GpuMesher {
         check_workgroups_2d(cells, "surface SDF", max_workgroups)
             .map_err(FluidError::InvalidConfig)?;
 
-        let sdf_fixed_bytes = cells * SDF_FIXED_STRIDE;
+        let sdf_fixed_bytes = header_bytes + cells * SDF_FIXED_STRIDE;
         let sdf_scalar_bytes = cells * SDF_SCALAR_STRIDE;
         let surf_vel_bytes = cells * SURF_VEL_STRIDE;
         let active_bytes = active_capacity * ACTIVE_CELL_STRIDE;
@@ -1089,6 +1352,8 @@ impl GpuMesher {
         let readback_bytes = vertex_bytes + index_bytes;
 
         let total_bytes = sdf_fixed_bytes
+            + VOLUME_BYTES
+            + 16
             + sdf_scalar_bytes * 2
             + surf_vel_bytes
             + active_bytes
@@ -1147,6 +1412,8 @@ impl GpuMesher {
             })
         };
 
+        let no_solids = make_buffer("fluid-mesher-no-solids", 16, storage_usage);
+        let volume = make_buffer("fluid-mesher-volume", VOLUME_BYTES, storage_usage);
         let sdf_fixed = make_buffer("fluid-mesher-sdf-fixed", sdf_fixed_bytes, storage_usage);
         let sdf_a = make_buffer("fluid-mesher-sdf-a", sdf_scalar_bytes, storage_usage);
         let sdf_b = make_buffer("fluid-mesher-sdf-b", sdf_scalar_bytes, storage_usage);
@@ -1187,7 +1454,7 @@ impl GpuMesher {
         );
         let counters_staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fluid-mesher-counters-readback"),
-            size: COUNTERS_BYTES,
+            size: SUMMARY_BYTES,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1225,6 +1492,8 @@ impl GpuMesher {
                 storage_entry(3, false),
                 storage_entry(4, false),
                 storage_entry(5, false),
+                storage_entry(6, false),
+                storage_entry(7, true),
             ],
         });
         let mc_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1238,6 +1507,7 @@ impl GpuMesher {
                 storage_entry(5, false),
                 storage_entry(6, false),
                 storage_entry(7, false),
+                storage_entry(8, false),
             ],
         });
 
@@ -1257,6 +1527,10 @@ impl GpuMesher {
         let mc_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("marching_cubes.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/marching_cubes.wgsl").into()),
+        });
+        let filter_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("mc_filter.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::MC_FILTER.into()),
         });
         let dispatch_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mc_dispatch.wgsl"),
@@ -1331,6 +1605,13 @@ impl GpuMesher {
             &surface_module,
             "smooth_sdf_narrow_band",
         );
+        let field_pass =
+            |entry| make_pipeline(entry, &surface_pipeline_layout, &surface_module, entry);
+        let mark_band = field_pass("mark_surface_band");
+        let compact_band = field_pass("compact_surface_band");
+        let histogram_pipeline = field_pass("volume_histogram");
+        let match_pipeline = field_pass("match_volume");
+        let cap_pipeline = field_pass("apply_volume_and_solids");
         let classify_pipeline = make_pipeline(
             "fluid-mesher-classify-cells",
             &mc_pipeline_layout,
@@ -1343,6 +1624,10 @@ impl GpuMesher {
             &mc_module,
             "extract_triangles",
         );
+        let filter = |entry| make_pipeline(entry, &mc_pipeline_layout, &filter_module, entry);
+        let clear_rings = filter("clear_rings");
+        let gather_rings = filter("gather_rings");
+        let ring_steps = [filter("shrink_rings"), filter("expand_rings")];
         let dispatch_pipeline = make_pipeline(
             "fluid-mesher-build-mc-dispatch",
             &dispatch_pipeline_layout,
@@ -1373,6 +1658,8 @@ impl GpuMesher {
             max_triangles,
             max_workgroups,
             sdf_fixed,
+            no_solids,
+            volume,
             sdf_a,
             sdf_b,
             surf_vel,
@@ -1393,14 +1680,23 @@ impl GpuMesher {
             surface_groups: None,
             mc_field_a: None,
             mc_field_b: None,
+            band,
+            mark_band,
+            compact_band,
             clear_pipeline,
             accumulate_moments_pipeline,
             finalize_moments_pipeline,
             splat_pipeline,
             finalize_pipeline,
             smooth_pipeline,
+            histogram_pipeline,
+            match_pipeline,
+            cap_pipeline,
             classify_pipeline,
             extract_pipeline,
+            clear_rings,
+            gather_rings,
+            ring_steps,
             dispatch_pipeline,
         })
     }
@@ -1418,7 +1714,7 @@ impl GpuMesher {
     /// triangle extraction - is recorded into **one `CommandEncoder` and one
     /// `queue.submit()`**. The CPU never waits between classification and
     /// extraction, because the GPU sizes that dispatch itself from
-    /// `counters[2]`; one 32-byte counter read-back then decides how many mesh
+    /// `counters[2]`; one 40-byte summary read-back then decides how many mesh
     /// bytes to fetch, and a second submit copies exactly those bytes into the
     /// reused staging buffer.
     ///
@@ -1431,6 +1727,16 @@ impl GpuMesher {
         &mut self,
         particles_buf: &wgpu::Buffer,
         particle_count: u32,
+    ) -> FluidResult<FluidMesh> {
+        self.extract_with_solids(particles_buf, particle_count, &self.no_solids.clone(), &[])
+    }
+
+    pub(crate) fn extract_with_solids(
+        &mut self,
+        particles_buf: &wgpu::Buffer,
+        particle_count: u32,
+        solids: &wgpu::Buffer,
+        shapes: &[(&ColliderShape, ColliderPose)],
     ) -> FluidResult<FluidMesh> {
         let started = Instant::now();
 
@@ -1463,7 +1769,7 @@ impl GpuMesher {
         let classify_groups =
             self.check_workgroups_2d(self.active_capacity, "cell classification")?;
 
-        self.ensure_bind_groups(particles_buf);
+        self.ensure_bind_groups(particles_buf, solids);
         let Some(surface_groups) = self.surface_groups.as_ref() else {
             return Err(FluidError::InvalidState(
                 "surface bind groups were not created".into(),
@@ -1489,12 +1795,24 @@ impl GpuMesher {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("fluid-mesher"),
             });
+        encoder.clear_buffer(&self.volume, 0, None);
+        if self.band[2] > 0 {
+            encoder.clear_buffer(&self.sdf_fixed, 0, Some(u64::from(1 + self.band[2]) * 4));
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("fluid-mesher"),
                 timestamp_writes: None,
             });
 
+            if self.band[2] > 0 {
+                pass.set_pipeline(&self.mark_band);
+                pass.set_bind_group(0, &surface_groups.forward, &[]);
+                pass.dispatch_workgroups(splat_groups.0, splat_groups.1, 1);
+                let pages = self.check_workgroups_2d(u64::from(self.band[2]), "surface pages")?;
+                pass.set_pipeline(&self.compact_band);
+                pass.dispatch_workgroups(pages.0, pages.1, 1);
+            }
             pass.set_pipeline(&self.clear_pipeline);
             pass.set_bind_group(0, &surface_groups.forward, &[]);
             pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
@@ -1530,6 +1848,19 @@ impl GpuMesher {
                 }
             }
 
+            let field = if smooth_iters.is_multiple_of(2) {
+                &surface_groups.forward
+            } else {
+                &surface_groups.reverse
+            };
+            pass.set_pipeline(&self.histogram_pipeline);
+            pass.set_bind_group(0, field, &[]);
+            pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
+            pass.set_pipeline(&self.match_pipeline);
+            pass.dispatch_workgroups(1, 1, 1);
+            pass.set_pipeline(&self.cap_pipeline);
+            pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
+
             pass.set_pipeline(&self.classify_pipeline);
             pass.set_bind_group(0, mc_field, &[]);
             pass.dispatch_workgroups(classify_groups.0, classify_groups.1, 1);
@@ -1544,13 +1875,39 @@ impl GpuMesher {
             pass.set_pipeline(&self.extract_pipeline);
             pass.set_bind_group(0, mc_field, &[]);
             pass.dispatch_workgroups_indirect(&self.mc_dispatch_args, 0);
+
+            if self.config.meshing.taubin_iters > 0 {
+                pass.set_pipeline(&self.clear_rings);
+                pass.dispatch_workgroups_indirect(&self.mc_dispatch_args, 0);
+                for _ in 0..self.config.meshing.taubin_iters {
+                    for step in &self.ring_steps {
+                        pass.set_pipeline(&self.gather_rings);
+                        pass.dispatch_workgroups_indirect(&self.mc_dispatch_args, 0);
+                        pass.set_pipeline(step);
+                        pass.dispatch_workgroups_indirect(&self.mc_dispatch_args, 0);
+                    }
+                }
+            }
         }
         encoder.copy_buffer_to_buffer(&self.counters, 0, &self.counters_staging, 0, COUNTERS_BYTES);
+        encoder.copy_buffer_to_buffer(
+            &self.volume,
+            512 * 4,
+            &self.counters_staging,
+            COUNTERS_BYTES,
+            8,
+        );
         self.ctx.queue.submit(Some(encoder.finish()));
 
-        // The only counter read-back of the frame: 32 bytes carry the active
+        // The only counter read-back of the frame: 40 bytes carry the active
         // cell, vertex and triangle counts together.
-        let extracted = self.read_counters()?;
+        let (extracted, rest_volume) = self.read_counters()?;
+        if extracted.overflow_flags & 8 != 0 {
+            return Err(FluidError::InvalidConfig(format!(
+                "surface band exceeded {} pages: tighten domain bounds or raise the particle/memory budget",
+                self.band[3]
+            )));
+        }
         if extracted.overflow_flags & COUNTER_ACTIVE_OVERFLOW != 0 {
             return Err(FluidError::BufferOverflow {
                 kind: "marching cubes active cells",
@@ -1571,10 +1928,8 @@ impl GpuMesher {
         let vertex_overflow = extracted.overflow_flags & COUNTER_VERTEX_OVERFLOW != 0;
         let triangle_overflow = extracted.overflow_flags & COUNTER_TRIANGLE_OVERFLOW != 0;
 
-        let mut vertex_count = u64::from(extracted.vertex_count).min(self.max_vertices);
-        vertex_count -= vertex_count % 3;
-        let mut triangle_count = u64::from(extracted.triangle_count).min(self.max_triangles);
-        triangle_count = triangle_count.min(vertex_count / 3);
+        let vertex_count = u64::from(extracted.vertex_count).min(self.max_vertices);
+        let triangle_count = u64::from(extracted.triangle_count).min(self.max_triangles);
 
         if vertex_count == 0 || triangle_count == 0 {
             return Ok(FluidMesh {
@@ -1607,70 +1962,38 @@ impl GpuMesher {
         );
         self.ctx.queue.submit(Some(encoder.finish()));
 
-        let raw = map_and_read(&self.ctx.device, &staging, total_read_bytes)?;
-        let split = usize::try_from(vertex_read_bytes).map_err(|_| {
-            FluidError::GpuExecution("mesh read-back exceeds the host address space".into())
-        })?;
-        let (vertex_data, index_data) = raw.split_at(split.min(raw.len()));
-
-        // Zero-copy slice decode: `bytemuck` reinterprets the mapped bytes in
-        // place when the allocation is aligned (the common case) and copies once
-        // into an aligned scratch only when it is not, so the old per-vertex
-        // `pod_read_unaligned` byte-by-byte copy is gone.
-        let mut aligned_vertices: Vec<GpuMeshVertex> = Vec::new();
-        if bytemuck::try_cast_slice::<u8, GpuMeshVertex>(vertex_data).is_err() {
-            let count = vertex_data.len() / size_of::<GpuMeshVertex>();
-            aligned_vertices = vec![GpuMeshVertex::default(); count];
-            bytemuck::cast_slice_mut::<GpuMeshVertex, u8>(&mut aligned_vertices)
-                .copy_from_slice(&vertex_data[..count * size_of::<GpuMeshVertex>()]);
-        }
-        let vertices: &[GpuMeshVertex] = bytemuck::try_cast_slice::<u8, GpuMeshVertex>(vertex_data)
-            .unwrap_or(aligned_vertices.as_slice());
-
-        let mut positions: Vec<[f32; 3]> = Vec::with_capacity(vertices.len());
-        let mut normals: Vec<[f32; 3]> = Vec::with_capacity(vertices.len());
-        let mut velocities: Vec<[f32; 3]> = Vec::with_capacity(vertices.len());
-        let mut edge_ids: Vec<u32> = Vec::with_capacity(vertices.len());
-        for vertex in vertices {
-            positions.push([
-                finite_or_zero(vertex.pos[0]),
-                finite_or_zero(vertex.pos[1]),
-                finite_or_zero(vertex.pos[2]),
-            ]);
-            edge_ids.push(vertex.pos[3].to_bits());
-            normals.push([
-                finite_or_zero(vertex.normal[0]),
-                finite_or_zero(vertex.normal[1]),
-                finite_or_zero(vertex.normal[2]),
-            ]);
-            velocities.push([
-                finite_or_zero(vertex.velocity[0]),
-                finite_or_zero(vertex.velocity[1]),
-                finite_or_zero(vertex.velocity[2]),
-            ]);
-        }
-
-        let mut aligned_indices: Vec<u32> = Vec::new();
-        if bytemuck::try_cast_slice::<u8, u32>(index_data).is_err() {
-            let count = index_data.len() / size_of::<u32>();
-            aligned_indices = vec![0; count];
-            bytemuck::cast_slice_mut::<u32, u8>(&mut aligned_indices)
-                .copy_from_slice(&index_data[..count * size_of::<u32>()]);
-        }
-        let raw_indices: &[u32] =
-            bytemuck::try_cast_slice::<u8, u32>(index_data).unwrap_or(aligned_indices.as_slice());
-
-        let index_limit = u32::try_from(vertex_count).unwrap_or(u32::MAX);
-        let mut indices: Vec<u32> = Vec::with_capacity(triangle_count as usize * 3);
-        for triangle in raw_indices.as_chunks::<3>().0 {
-            if triangle[0] < index_limit && triangle[1] < index_limit && triangle[2] < index_limit {
-                indices.extend_from_slice(triangle);
-            }
+        let (positions, velocities, near, indices) =
+            map_and_read(&self.ctx.device, &staging, total_read_bytes, |raw| {
+                let (vertex_data, index_data) = raw.split_at(vertex_read_bytes as usize);
+                let mut positions = Vec::with_capacity(vertex_count as usize);
+                let mut velocities = Vec::with_capacity(vertex_count as usize);
+                let mut near = Vec::with_capacity(vertex_count as usize);
+                for row in vertex_data.as_chunks::<{ size_of::<IndexedVertex>() }>().0 {
+                    let vertex = pod_read_unaligned::<IndexedVertex>(row);
+                    let [x, y, z, contact] = vertex.pos;
+                    let [u, v, w, _] = vertex.velocity;
+                    positions.push([x, y, z]);
+                    velocities.push([u, v, w]);
+                    near.push(contact > 0.0 || self.config.meshing.taubin_iters > 1);
+                }
+                let mut indices = Vec::with_capacity(triangle_count as usize * 3);
+                for row in index_data.as_chunks::<12>().0 {
+                    let tri = pod_read_unaligned::<[u32; 3]>(row);
+                    if tri.iter().all(|&i| u64::from(i) < vertex_count) {
+                        indices.extend_from_slice(&tri);
+                    }
+                }
+                (positions, velocities, near, indices)
+            })?;
+        if !vertex_overflow && indices.len() != 3 * triangle_count as usize {
+            return Err(FluidError::GpuExecution(
+                "invalid indexed MC vertex reference".into(),
+            ));
         }
 
         let mut mesh = FluidMesh {
             positions,
-            normals,
+            normals: vec![],
             velocities,
             indices,
             active_cells,
@@ -1678,13 +2001,16 @@ impl GpuMesher {
             triangle_overflow,
             extract_ms: 0.0,
         };
-        mesh.weld_by_edge_ids_and_smooth(
-            &edge_ids,
-            self.config.meshing.taubin_iters,
-            0.5,
-            -0.53,
-            self.config.meshing.smooth_normals,
-        );
+        // Same guard as mc_filter.wgsl: four atomic words per vertex,
+        // or an incomplete MC surface that cannot be processed in situ.
+        if vertex_overflow || triangle_overflow || vertex_count * 16 > self.sdf_fixed.size() {
+            mesh.smooth_indexed(self.config.meshing.taubin_iters);
+        }
+        if triangle_overflow || vertex_overflow {
+            mesh.recompute_normals();
+        } else {
+            mesh.finish_surface(rest_volume, self.dx, shapes, &near);
+        }
         mesh.extract_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(mesh)
     }
@@ -1692,6 +2018,7 @@ impl GpuMesher {
     /// Uniform block for `surface_sdf.wgsl`.
     fn surface_params(&self, particle_count: u32) -> GpuSurfaceParams {
         GpuSurfaceParams {
+            band: self.band,
             grid_dims: [self.nx, self.ny, self.nz, particle_count],
             domain_min_dx: [
                 self.config.domain_min[0],
@@ -1700,7 +2027,13 @@ impl GpuMesher {
                 self.dx,
             ],
             kernel: [
-                self.config.meshing.particle_radius_voxels,
+                // Half-pitch samples need overlap even at low PPC. Keep
+                // the support smaller in *physical* units than the base grid.
+                if self.band[2] > 0 {
+                    (self.config.meshing.particle_radius_voxels * 1.82).min(3.0)
+                } else {
+                    self.config.meshing.particle_radius_voxels
+                },
                 self.config.meshing.iso_level,
                 self.config.meshing.anisotropic_kr,
                 1.0,
@@ -1716,9 +2049,10 @@ impl GpuMesher {
         }
     }
 
-    /// Uniform block for `marching_cubes.wgsl` (same 64-byte struct, other use).
+    /// Uniform block for `marching_cubes.wgsl` (same 80-byte struct, other use).
     fn mc_params(&self) -> GpuSurfaceParams {
         GpuSurfaceParams {
+            band: self.band,
             grid_dims: [
                 self.nx,
                 self.ny,
@@ -1748,13 +2082,14 @@ impl GpuMesher {
     /// handle); the Marching Cubes groups only reference the mesher's own
     /// `sdf_a` / `sdf_b` fields and are therefore built once, on first use.
     /// A steady-state frame therefore allocates no bind group at all.
-    fn ensure_bind_groups(&mut self, particles: &wgpu::Buffer) {
-        let reused = matches!(&self.surface_groups, Some(cached) if &cached.particles == particles);
+    fn ensure_bind_groups(&mut self, particles: &wgpu::Buffer, solids: &wgpu::Buffer) {
+        let reused = matches!(&self.surface_groups, Some(cached) if &cached.particles == particles && &cached.solids == solids);
         if !reused {
             self.surface_groups = Some(CachedSurfaceGroups {
                 particles: particles.clone(),
-                forward: self.build_surface_bind_group(particles, false),
-                reverse: self.build_surface_bind_group(particles, true),
+                solids: solids.clone(),
+                forward: self.build_surface_bind_group(particles, solids, false),
+                reverse: self.build_surface_bind_group(particles, solids, true),
             });
         }
         if self.mc_field_a.is_none() {
@@ -1766,7 +2101,12 @@ impl GpuMesher {
     }
 
     /// Surface bind group; `reverse` swaps the `sdf_a` / `sdf_b` ping-pong roles.
-    fn build_surface_bind_group(&self, particles: &wgpu::Buffer, reverse: bool) -> wgpu::BindGroup {
+    fn build_surface_bind_group(
+        &self,
+        particles: &wgpu::Buffer,
+        solids: &wgpu::Buffer,
+        reverse: bool,
+    ) -> wgpu::BindGroup {
         let (read_field, write_field) = if reverse {
             (&self.sdf_b, &self.sdf_a)
         } else {
@@ -1788,6 +2128,8 @@ impl GpuMesher {
                     buffer_entry(3, read_field),
                     buffer_entry(4, write_field),
                     buffer_entry(5, &self.surf_vel),
+                    buffer_entry(6, &self.volume),
+                    buffer_entry(7, solids),
                 ],
             })
     }
@@ -1808,20 +2150,38 @@ impl GpuMesher {
                     buffer_entry(5, &self.out_vertices),
                     buffer_entry(6, &self.out_indices),
                     buffer_entry(7, &self.counters),
+                    buffer_entry(8, &self.sdf_fixed),
                 ],
             })
     }
 
     /// Read the eight GPU counters through the persistent staging buffer.
-    fn read_counters(&self) -> FluidResult<GpuCounters> {
-        let raw = map_and_read(&self.ctx.device, &self.counters_staging, COUNTERS_BYTES)?;
-        Ok(pod_read_unaligned::<GpuCounters>(&raw))
+    fn read_counters(&self) -> FluidResult<(GpuCounters, f64)> {
+        map_and_read(
+            &self.ctx.device,
+            &self.counters_staging,
+            SUMMARY_BYTES,
+            |raw| {
+                let (counters, rest) = raw.split_at(COUNTERS_BYTES as usize);
+                let units = pod_read_unaligned::<u64>(rest);
+                (
+                    pod_read_unaligned::<GpuCounters>(counters),
+                    units as f64 * f64::from(self.dx).powi(3) / 6144.0,
+                )
+            },
+        )
     }
 
     /// Grow (if needed) and return the mesh read-back staging buffer.
     fn ensure_readback(&mut self, required: u64) -> FluidResult<wgpu::Buffer> {
         if self.readback.is_none() || self.readback_capacity < required {
-            let size = required.max(4);
+            // A growing wave should not recreate a staging allocation on
+            // every frame. Respect the preflight peak and adapter limit.
+            let size = required
+                .max(4)
+                .next_power_of_two()
+                .min(self.max_vertices * VERTEX_STRIDE + self.max_triangles * 3 * INDEX_STRIDE)
+                .min(self.ctx.device.limits().max_buffer_size);
             let buffer = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("fluid-mesher-readback"),
                 size,

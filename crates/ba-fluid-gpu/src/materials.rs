@@ -5,10 +5,10 @@
 //! * **Liquids** use a [`BeerLambertLiquidShader`]: a Principled BSDF driven in full
 //!   transmission (glass-like) plus a matching Volume Absorption + Volume Scatter pair.
 //!   The pair follows the Beer-Lambert law `T = exp(-sigma_t * d)` with
-//!   `sigma_t = density * (1 - color)` per channel, so `volume_absorption_density` is
+//!   `sigma_t = sigma_a + sigma_s` per channel, so `volume_absorption_density` is
 //!   expressed in inverse meters and is independent of the render's domain scale.
-//!   Refractive index and roughness are real measured values (water `n = 1.333`,
-//!   blood `n = 1.36`, honey `n = 1.49`), which keeps caustics and the Fresnel
+//!   The cinematic profiles use physical refractive indices (water `n = 1.333`,
+//!   blood `n = 1.37`, honey `n = 1.49`), which keeps caustics and the Fresnel
 //!   reflectance `F0 = ((n - 1) / (n + 1))^2` physically correct.
 //!
 //! * **Gas / smoke / fire** use a [`VolumeFireShader`]: a Principled Volume whose
@@ -38,7 +38,7 @@ pub const MAX_ATTRIBUTE_NAME_LEN: usize = 64;
 /// Cycles Beer-Lambert liquid shader preset (Principled BSDF transmission + volume pair).
 ///
 /// The surface node and the volume nodes must stay in sync: `volume_absorption_color`
-/// is the color that survives a unit optical depth, so it is the *complement* of the
+/// is the *complement* of the normalized
 /// per-channel extinction coefficient.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,7 +57,7 @@ pub struct BeerLambertLiquidShader {
     pub coat_weight: f32,
     /// Principled BSDF `Coat Roughness`.
     pub coat_roughness: f32,
-    /// Volume Absorption `Color`: the color transmitted after one optical depth.
+    /// Volume Absorption `Color`: C in T(d) = exp(-density * (1-C) * d).
     pub volume_absorption_color: [f32; 3],
     /// Volume Absorption `Density` in inverse meters (`sigma_a` at unit color distance).
     pub volume_absorption_density: f32,
@@ -83,12 +83,12 @@ impl BeerLambertLiquidShader {
         r * r
     }
 
-    /// Per-channel extinction coefficient `sigma_t = density * (1 - color)` in inverse meters.
+    /// Direct-beam extinction in inverse metres: absorption plus out-scatter.
     pub fn extinction_coefficient(&self) -> [f32; 3] {
         let density = self.volume_absorption_density.max(0.0);
-        let mut out = [0.0_f32; 3];
+        let mut out = self.scattering_coefficient();
         for (slot, channel) in out.iter_mut().zip(self.volume_absorption_color) {
-            *slot = density * (1.0 - channel.clamp(0.0, 1.0));
+            *slot += density * (1.0 - channel.clamp(0.0, 1.0));
         }
         out
     }
@@ -349,37 +349,44 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
             volume_scatter_density: 0.02,
             volume_anisotropy: 0.30,
         },
-        // Oxygenated arterial blood: n = 1.36, haemoglobin absorbs green/blue hard,
-        // forward-scattering red cells, fresh glistening coat on the free surface.
-        LiquidPreset::ArterialBlood => BeerLambertLiquidShader {
-            name: "arterial_blood".to_string(),
-            base_color: [0.36, 0.022, 0.024, 1.0],
-            ior: 1.360,
-            roughness: 0.10,
-            transmission_weight: 1.0,
-            coat_weight: 0.80,
-            coat_roughness: 0.06,
-            volume_absorption_color: [0.55, 0.012, 0.015],
-            volume_absorption_density: 6.0,
-            volume_scatter_color: [0.78, 0.06, 0.05],
-            volume_scatter_density: 0.90,
-            volume_anisotropy: 0.72,
-        },
-        // Coagulating thick blood: n = 1.38, darker and far more attenuating, matte coat.
-        LiquidPreset::ThickBlood => BeerLambertLiquidShader {
-            name: "thick_blood".to_string(),
-            base_color: [0.22, 0.012, 0.014, 1.0],
-            ior: 1.380,
-            roughness: 0.24,
-            transmission_weight: 0.92,
-            coat_weight: 0.55,
-            coat_roughness: 0.14,
-            volume_absorption_color: [0.38, 0.008, 0.010],
-            volume_absorption_density: 16.0,
-            volume_scatter_color: [0.55, 0.03, 0.03],
-            volume_scatter_density: 2.40,
-            volume_anisotropy: 0.85,
-        },
+        // Calibrated in metres, not the millimetres of a screen-space
+        // overlay. White interfaces let path length colour the liquid.
+        LiquidPreset::ArterialBlood | LiquidPreset::ThickBlood => {
+            let thick = preset == LiquidPreset::ThickBlood;
+            let extinction = if thick {
+                [46.0, 1680.0, 2000.0]
+            } else {
+                [32.0, 1500.0, 1800.0]
+            };
+            // Split the desired direct-beam wedge between absorption and
+            // scatter. Cycles adds these coefficients in the volume closure.
+            let albedo = [0.96, 0.015, 0.025];
+            let scatter = 24.0;
+            let absorption: [f32; 3] = std::array::from_fn(|i| extinction[i] - scatter * albedo[i]);
+            let density = absorption[2];
+            BeerLambertLiquidShader {
+                name: if thick {
+                    "thick_blood"
+                } else {
+                    "arterial_blood"
+                }
+                .into(),
+                base_color: [1.0; 4],
+                ior: 1.37,
+                roughness: if thick { 0.025 } else { 0.018 },
+                transmission_weight: 1.0,
+                coat_weight: 1.0,
+                coat_roughness: 0.01,
+                volume_absorption_color: absorption.map(|v| 1.0 - v / density),
+                volume_absorption_density: density,
+                // The 1–2 mm fringe remains transmissive. At longer
+                // paths, red-cell backscatter keeps the body garnet even
+                // when all transmitted backlight has been absorbed.
+                volume_scatter_color: albedo,
+                volume_scatter_density: scatter,
+                volume_anisotropy: 0.22,
+            }
+        }
         // Toxic ooze: n = 1.42, green-absorbing dye, heavy dense scatter, wet gel coat.
         LiquidPreset::Ooze => BeerLambertLiquidShader {
             name: "ooze".to_string(),
@@ -567,10 +574,22 @@ fn resolve_preset_key(key: &str) -> Option<MaterialPreset> {
     let liquid = |preset| Some(MaterialPreset::Liquid(liquid_material_preset(preset)));
     let gas = |preset| Some(MaterialPreset::Volume(gas_material_preset(preset)));
     match key {
-        "water" | "h2o" => liquid(LiquidPreset::Water),
-        "arterial_blood" | "blood" | "blood_arterial" | "blood_splatter" => {
-            liquid(LiquidPreset::ArterialBlood)
-        }
+        "water" | "h2o" | "lake_splash" => liquid(LiquidPreset::Water),
+        "swamp_plunge" | "swamp" => Some(MaterialPreset::Liquid(BeerLambertLiquidShader {
+            name: "swamp_plunge".into(),
+            roughness: 0.025,
+            volume_absorption_color: [0.58, 0.65, 0.18],
+            volume_absorption_density: 6.5,
+            volume_scatter_color: [0.36, 0.40, 0.11],
+            volume_scatter_density: 0.8,
+            ..liquid_material_preset(LiquidPreset::Water)
+        })),
+        "arterial_blood"
+        | "blood"
+        | "blood_arterial"
+        | "blood_splatter"
+        | "wall_splat_rivulets"
+        | "blood_spray" => liquid(LiquidPreset::ArterialBlood),
         "thick_blood" | "coagulated_blood" | "viscous_blood" => liquid(LiquidPreset::ThickBlood),
         "ooze" | "slime" | "goo" | "mud" => liquid(LiquidPreset::Ooze),
         "honey" | "syrup" => liquid(LiquidPreset::Honey),
@@ -722,8 +741,8 @@ mod tests {
         ));
         assert!(approx(
             liquid_material_preset(LiquidPreset::ArterialBlood).ior,
-            1.36,
-            0.01
+            1.37,
+            0.001
         ));
         assert!(approx(
             liquid_material_preset(LiquidPreset::Honey).ior,
@@ -771,7 +790,21 @@ mod tests {
         let sigma = shader.extinction_coefficient()[0];
         let expected = (-sigma * 0.1_f32).exp();
         assert!(approx(shader.transmittance(0.1)[0], expected, 1e-6));
-        assert!(approx(1.0 - shader.volume_absorption_color[0], 0.45, 1e-5));
+        for (d, expected) in [
+            (0.0005, [0.984, 0.472, 0.407]),
+            (0.001, [0.969, 0.223, 0.165]),
+            (0.002, [0.938, 0.0498, 0.0273]),
+            (0.005, [0.852, 0.00055, 0.00012]),
+            (0.05, [0.202, 0.0, 0.0]),
+            (0.1, [0.041, 0.0, 0.0]),
+        ] {
+            for (actual, goal) in shader.transmittance(d).into_iter().zip(expected) {
+                assert!(
+                    approx(actual, goal, 0.001),
+                    "path={d} actual={actual}, expected {goal}"
+                );
+            }
+        }
     }
 
     #[test]

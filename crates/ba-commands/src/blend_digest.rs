@@ -327,6 +327,9 @@ fn normalize_path_cstr(s: &mut [u8]) {
 #[derive(Default, Clone)]
 struct Layout {
     pointers: Vec<usize>,
+    /// bNodeTreeInterfacePanel stores a separate raw array of pointers.
+    /// (items_array offset, items_num offset), including embedded root panels.
+    interface_items: Vec<(usize, usize)>,
     /// Offsets of bNode.type_legacy (SDNA "type") and its stable idname.
     node_type: Option<(usize, usize)>,
     /// (offset, length, bits kept)
@@ -374,6 +377,13 @@ impl Sdna {
 
     /// Pointer members and proven text fields, flattened through nested structs.
     fn collect_members(&self, si: usize, base: usize, layout: &mut Layout, depth: u32) {
+        let st = self.struct_name(si);
+        if st == "bNodeTreeInterfacePanel"
+            && let Some((array, 8)) = self.member(st, &["items_array"])
+            && let Some((count, 4)) = self.member(st, &["items_num"])
+        {
+            layout.interface_items.push((base + array, base + count));
+        }
         let mut off = 0;
         for (t, name) in &self.structs[si].members {
             let size = self.member_size(*t, name);
@@ -872,12 +882,24 @@ impl<'a> Canon<'a> {
 
     /// Digest of one datablock: its identity, then each block's struct and canonicalised data.
     fn hash_group<M: Mode>(&mut self, gi: usize, scan: bool) -> M::Hash {
+        self.visit_group::<M>(gi, scan, |_, _| {})
+    }
+
+    /// The optional visitor sees the canonical bytes for diagnostics in Fast
+    /// mode. The ordinary digest does not allocate a trace.
+    fn visit_group<M: Mode>(
+        &mut self,
+        gi: usize,
+        scan: bool,
+        mut visit: impl FnMut(usize, &[u8]),
+    ) -> M::Hash {
         let g = &self.groups[gi];
         let mut h = M::sink();
         h.write(&g.code);
         h.write(g.name.as_bytes());
         let mut seen: BTreeSet<usize> = BTreeSet::new();
         let mut path_blocks: BTreeSet<usize> = BTreeSet::new();
+        let mut interface_arrays = BTreeSet::new();
         for bi in g.blocks.clone() {
             if seen.contains(&bi) {
                 continue;
@@ -894,13 +916,33 @@ impl<'a> Canon<'a> {
             if path_blocks.contains(&bi) {
                 let mut data = b.data.to_vec();
                 normalize_path_cstr(&mut data);
+                visit(bi, &data);
                 h.write(&data);
                 continue;
             }
-            let size = self.dna.struct_size(st).unwrap_or(0);
-            let layout = self.layout(b.sdna).clone();
+            // Blender's node_tree_interface.cc writes each panel, then its
+            // pointer array, then the children. Only this explicitly typed
+            // array is a list of references; ordinary raw DATA stays opaque.
+            let interface = interface_arrays.contains(&bi);
+            let (size, count, layout) = if interface {
+                (
+                    8,
+                    b.data.len() / 8,
+                    Layout {
+                        pointers: vec![0],
+                        ..Layout::default()
+                    },
+                )
+            } else {
+                (
+                    self.dna.struct_size(st).unwrap_or(0),
+                    b.nr,
+                    self.layout(b.sdna).clone(),
+                )
+            };
             let (pointers, masks) = (&layout.pointers, &layout.masks);
-            let is_struct = size > 0 && b.data.len() == size * b.nr && st != "raw_data";
+            let is_struct =
+                interface || (size > 0 && b.data.len() == size * b.nr && st != "raw_data");
             if !is_struct
                 || (pointers.is_empty()
                     && masks.is_empty()
@@ -910,6 +952,7 @@ impl<'a> Canon<'a> {
                     && layout.node_type.is_none()
                     && layout.filepath_socket.is_none())
             {
+                visit(bi, &b.data);
                 h.write(&b.data);
                 continue;
             }
@@ -918,8 +961,18 @@ impl<'a> Canon<'a> {
             // Each pointer-sized field, with what it hashes as: the data between them is
             // written byte for byte, so a pointer is never a saved address.
             let mut slots: Vec<(usize, Slot<'_, M::Hash>)> = Vec::new();
-            for k in 0..b.nr {
+            for k in 0..count {
                 let base = k * size;
+                for &(array, count) in &layout.interface_items {
+                    if let Some(target) =
+                        read_u64(&data, base + array).and_then(|v| self.local_block(gi, v))
+                        && self.dna.struct_name(self.blocks[target].sdna) == "raw_data"
+                        && let Some(n) = read_u32(&data, base + count)
+                        && (n as usize).checked_mul(8) == Some(self.blocks[target].data.len())
+                    {
+                        interface_arrays.insert(target);
+                    }
+                }
                 // Blender 5.3 node.cc:get_next_auto_legacy_type randomizes
                 // the start on every process launch. Only generated positive
                 // IDs (BKE_node.hh:NODE_LEGACY_TYPE_GENERATION_START) are
@@ -1007,6 +1060,7 @@ impl<'a> Canon<'a> {
                     }
                 }
             }
+            visit(bi, &data);
             // The data between pointers, then each pointer's canonical value.
             let mut from = 0;
             for (at, slot) in slots {
@@ -1153,25 +1207,9 @@ fn digest_scene(
     digest_exact(&ExactSave::from(bytes), cameras, include_scene_routing)
 }
 
-/// Digest a streamed exact re-save, borrowing unchanged input ranges.
-pub fn digest_exact(
-    bytes: &ExactSave<'_>,
-    cameras: &[String],
-    include_scene_routing: bool,
-) -> Result<SceneDigest, String> {
-    let Parsed {
-        blocks,
-        dna,
-        groups,
-        owner,
-        id_by_old,
-        local_by_old,
-    } = parse_scene(bytes)?;
-
-    let uncacheable = uncacheable(&blocks, &dna);
-
+fn render_exclusions(dna: &Sdna) -> Vec<(usize, usize)> {
     // Active camera, markers and the current frame are not part of the scene digest.
-    let scene_zero: Vec<(usize, usize)> = [
+    [
         &["camera"][..],
         &["markers"][..],
         &["r", "cfra"][..],
@@ -1181,26 +1219,30 @@ pub fn digest_exact(
     ]
     .iter()
     .filter_map(|path| dna.member("Scene", path))
-    .collect();
+    .collect()
+}
+
+/// Digest a streamed exact re-save, borrowing unchanged input ranges.
+pub fn digest_exact(
+    bytes: &ExactSave<'_>,
+    cameras: &[String],
+    include_scene_routing: bool,
+) -> Result<SceneDigest, String> {
+    let scene = parse_scene(bytes)?;
+    let Parsed {
+        blocks,
+        dna,
+        groups,
+        owner,
+        id_by_old,
+        ..
+    } = &scene;
+    let uncacheable = uncacheable(blocks, dna);
 
     // Canonicalise and hash every datablock; record who points at whom (ignoring membership
     // structs and UI datablocks).
-    let mut canon = Canon {
-        blocks: &blocks,
-        dna: &dna,
-        groups: &groups,
-        id_by_old: &id_by_old,
-        local_by_old: &local_by_old,
-        layouts: HashMap::new(),
-        idp: IdpLayout::new(&dna),
-        referrers: vec![BTreeSet::new(); groups.len()],
-        scene_zero: if include_scene_routing {
-            Vec::new()
-        } else {
-            scene_zero
-        },
-        include_scene_routing,
-    };
+    let mut canon = scene.canon(include_scene_routing);
+    canon.referrers = vec![BTreeSet::new(); groups.len()];
     let mut group_hash = vec![0u64; groups.len()];
     for (gi, g) in groups.iter().enumerate() {
         group_hash[gi] = canon.hash_group::<Fast>(gi, !is_ui(g));
@@ -1286,7 +1328,7 @@ pub fn digest_exact(
                 && !named_in_expression(cam)
                 && containers.get(gi).is_none_or(|cs| {
                     cs.iter()
-                        .all(|c| plain(*c, &groups, &referrers, &containers, &mut BTreeSet::new()))
+                        .all(|c| plain(*c, groups, &referrers, &containers, &mut BTreeSet::new()))
                 })
         });
         seeds.insert(cam.clone(), isolated);
@@ -1393,37 +1435,19 @@ pub(crate) fn sequence_digest(bytes: &[u8]) -> Result<[u8; 32], String> {
 
 /// SHA-256 over every render-relevant datablock in name order, with scene routing included.
 fn strong_scene_hash(scene: &Parsed<'_>) -> [u8; 32] {
-    let Parsed {
-        blocks,
-        dna,
-        groups,
-        id_by_old,
-        local_by_old,
-        ..
-    } = scene;
-    let mut canon = Canon {
-        blocks: blocks.as_slice(),
-        dna,
-        groups: groups.as_slice(),
-        id_by_old,
-        local_by_old: local_by_old.as_slice(),
-        layouts: HashMap::new(),
-        idp: IdpLayout::new(dna),
-        // The whole take is the unit here: no membership scan, no per-camera split.
-        referrers: Vec::new(),
-        // Camera, markers and timeline markers are routing and stay in. The frame a request
-        // asks for and where its frames are written are the request's, not the take's.
-        scene_zero: [
-            &["r", "cfra"][..],
-            &["r", "subframe"][..],
-            &["r", "pic"][..],
-            &["r", "filepath"][..],
-        ]
-        .iter()
-        .filter_map(|path| dna.member("Scene", path))
-        .collect(),
-        include_scene_routing: true,
-    };
+    let Parsed { dna, groups, .. } = scene;
+    let mut canon = scene.canon(true);
+    // Keep camera and markers. The frame a request asks for and the output
+    // path belong to the request, not to what its frames show.
+    canon.scene_zero = [
+        &["r", "cfra"][..],
+        &["r", "subframe"][..],
+        &["r", "pic"][..],
+        &["r", "filepath"][..],
+    ]
+    .iter()
+    .filter_map(|path| dna.member("Scene", path))
+    .collect();
     // Name order, not save order, so a re-save that reorders datablocks digests the same.
     let library = |gi: usize| groups[gi].library.map(|lib| groups[lib].name.as_str());
     let mut order: Vec<usize> = (0..groups.len())
@@ -1445,6 +1469,30 @@ fn strong_scene_hash(scene: &Parsed<'_>) -> [u8; 32] {
     }
     Strong::finish(h)
 }
+
+impl Parsed<'_> {
+    fn canon(&self, include_scene_routing: bool) -> Canon<'_> {
+        Canon {
+            blocks: &self.blocks,
+            dna: &self.dna,
+            groups: &self.groups,
+            id_by_old: &self.id_by_old,
+            local_by_old: &self.local_by_old,
+            layouts: HashMap::new(),
+            idp: IdpLayout::new(&self.dna),
+            referrers: Vec::new(),
+            scene_zero: if include_scene_routing {
+                Vec::new()
+            } else {
+                render_exclusions(&self.dna)
+            },
+            include_scene_routing,
+        }
+    }
+}
+
+mod difference;
+pub use difference::{RenderDifference, first_render_difference};
 
 /// What changed between two [`digest_blend_ids`] maps, grouped by datablock kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1549,26 +1597,8 @@ pub fn diff_saved_ids(before: &[u8], after: &ExactSave<'_>) -> Result<IdDigestDi
 }
 
 fn id_digests(scene: &Parsed<'_>, unchanged: &[bool]) -> BTreeMap<(String, String), u64> {
-    let Parsed {
-        blocks,
-        dna,
-        groups,
-        id_by_old,
-        local_by_old,
-        ..
-    } = scene;
-    let mut canon = Canon {
-        blocks,
-        dna,
-        groups,
-        id_by_old,
-        local_by_old,
-        layouts: HashMap::new(),
-        idp: IdpLayout::new(dna),
-        referrers: Vec::new(),
-        scene_zero: Vec::new(),
-        include_scene_routing: true,
-    };
+    let groups = &scene.groups;
+    let mut canon = scene.canon(true);
     let mut out = BTreeMap::new();
     for (gi, group) in groups.iter().enumerate() {
         if is_ui(group) {
@@ -1826,6 +1856,83 @@ mod tests {
         let mut v = vec![0u8; cap];
         v[..text.len()].copy_from_slice(text);
         v
+    }
+
+    /// A compositor interface contains an untyped pointer array. The same
+    /// sockets get different saved addresses when the renderer reloads them.
+    #[test]
+    fn compositor_interface_pointers_hash_as_ordered_references() {
+        fn scene(socket: u64, reversed: bool, value: u16, node_type: &[u8]) -> Vec<u8> {
+            let mut tree = fixed_str(b"NTVignette", 26);
+            tree.extend(12u64.to_le_bytes());
+            tree.extend(2u32.to_le_bytes());
+            let order = if reversed {
+                [socket + 1, socket]
+            } else {
+                [socket, socket + 1]
+            };
+            let table: Vec<_> = order.into_iter().flat_map(u64::to_le_bytes).collect();
+            let mut node = fixed_str(node_type, 64);
+            node.extend(5110u16.to_le_bytes());
+            node.extend(value.to_le_bytes());
+            synthetic_blend(
+                &[
+                    ("char", 1),
+                    ("short", 2),
+                    ("int", 4),
+                    ("raw_data", 0),
+                    ("ID", 26),
+                    ("bNodeTreeInterfacePanel", 12),
+                    ("bNodeTree", 38),
+                    ("bNode", 68),
+                    ("bNodeTreeInterfaceSocket", 2),
+                ],
+                &[
+                    (3, &[]),
+                    (4, &[("name[16]", 0), ("flag", 1), ("*lib", 0)]),
+                    (5, &[("**items_array", 0), ("items_num", 2)]),
+                    (6, &[("id", 4), ("root_panel", 5)]),
+                    (7, &[("idname[64]", 0), ("type", 1), ("custom1", 1)]),
+                    (8, &[("identifier", 1)]),
+                ],
+                &[
+                    (*b"NT\0\0", 3, 10, 1, &tree),
+                    (*b"DATA", 4, 11, 1, &node),
+                    (*b"DATA", 0, 12, 1, &table),
+                    (*b"DATA", 5, socket, 1, &1u16.to_le_bytes()),
+                    (*b"DATA", 5, socket + 1, 1, &2u16.to_le_bytes()),
+                ],
+            )
+        }
+        for node in [
+            b"CompositorNodeRLayers".as_slice(),
+            b"CompositorNodeImageCoordinates",
+        ] {
+            let a = scene(0x100, false, 7, node);
+            let b = scene(0x200, false, 7, node);
+            let digest = |b: &[u8]| digest_blend(b, &[]).unwrap().global;
+            assert_eq!(digest(&a), digest(&b));
+            assert!(first_render_difference(&a, &b).unwrap().is_none());
+            let difference = first_render_difference(&a, &scene(0x200, false, 8, node))
+                .unwrap()
+                .unwrap();
+            assert_eq!(difference.kind, "node_trees");
+            assert_eq!(difference.name, "Vignette");
+            assert_eq!(difference.section, "bNode.custom1");
+            let difference = first_render_difference(&a, &scene(0x200, true, 7, node))
+                .unwrap()
+                .unwrap();
+            assert_eq!(difference.section, "bNodeTreeInterfacePanel.items_array");
+            assert_eq!(sequence_digest(&a).unwrap(), sequence_digest(&b).unwrap());
+            assert_eq!(digest_blend_ids(&a).unwrap(), digest_blend_ids(&b).unwrap());
+            for edited in [scene(0x200, true, 7, node), scene(0x200, false, 8, node)] {
+                assert_ne!(digest(&a), digest(&edited));
+                assert_ne!(
+                    sequence_digest(&a).unwrap(),
+                    sequence_digest(&edited).unwrap()
+                );
+            }
+        }
     }
 
     #[test]

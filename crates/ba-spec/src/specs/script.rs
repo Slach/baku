@@ -107,6 +107,19 @@ pub fn specs() -> Vec<CommandSpec> {
                     "default": true,
                     "description": "Roll the scene back to before the run when the run fails, bpy.app writes and the files image.save, fs.write and fs.write_bytes wrote included (details.files); false keeps the changes made up to the failure. Files the run saved with session.save, renders and exports keep its state; details.saved lists the saves; config.set changes stay. When the run opened, reset or restored the file, or started from an empty scene, details.scene is what the session holds after the rollback (filepath, objects, camera) and details.undone the call it undid."
                 },
+                "rollback": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": concat!(
+                        "Build temporary geometry or text, measure it or await ba.camera.project, then return JSON normally (ok:true; result_file in scratch over 32 KiB). ",
+                        "Requires atomic:true (default) and no post. Before replying, undo successful runs too: restore the scene, filepath, dirty flag and bpy.app values without a named snapshot. ",
+                        "fs.write, fs.write_bytes and ba.image.save are visible during the run; overwritten files are restored byte for byte and new files removed. No changed, problems or files receipt. ",
+                        "Program errors still fail and roll back. An incomplete restore fails the request (details.files reports failures or outside edits, which are left alone). ",
+                        "Allowed commands: camera.fit/project, mesh.bmesh_ops, scene.inspect/object_inspect/overlaps/validate, schema.describe/search, config.get, session.info and image.save. ",
+                        "Use D, C and bulk for scene edits. Raw Blender operators are limited to non-file mesh, curve, transform and object.{add,text_add,camera_add,light_add,empty_add,convert,join,delete,duplicate,select_all,mode_set,origin_set,transform_apply,modifier_add,modifier_apply}. ",
+                        "Session changes, snapshots, asset/library commands, config changes, renders, bakes, fluid solves and untracked output are refused. A text program retains its closed profile."
+                    )
+                },
                 "post": {
                     "title": "After commit: inspect, save a new .blend copy, preview, checkpoint, append log",
                     "type": "object",
@@ -211,7 +224,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "changed": {
                     "type": "object",
-                    "description": "Present when the run wrote to the scene: an RNA write, or a call whose spec's scene_write says it changes the scene with its parameters (camera.fit only with apply; config.set never), for which the run can discard a staged position or restore its pre-run copy. Objects and materials with added/removed/changed counts and up to 10 names; every other datablock kind under datablocks. With post.save, zero counters and empty groups are omitted unless detail:true.",
+                    "description": "Present when the run committed writes to the scene: an RNA write, or a call whose spec's scene_write says it changes the scene with its parameters (camera.fit only with apply; config.set never), for which the run can discard a staged position or restore its pre-run copy. Objects and materials with added/removed/changed counts and up to 10 names; every other datablock kind under datablocks. With post.save, zero counters and empty groups are omitted unless detail:true.",
                     "properties": {"objects": {"type": "object"}, "materials": {"type": "object"}, "datablocks": {"type": "object"}}
                 },
                 "problems": {

@@ -96,9 +96,12 @@ impl SupervisorError {
             Self::DaemonNotFound { .. } => {
                 "Build the workspace (cargo build -p ba-daemon) or set BAKU_DAEMON_BIN to the ba-daemon binary."
             }
-            Self::DaemonExited { .. } => {
-                "Read the daemon's log tail for why it exited at that stage (a missing libbaku.so, a Blender or GPU init failure)."
-            }
+            Self::DaemonExited {
+                stage, log_tail, ..
+            } => stage.diagnosis(log_tail).map_or(
+                "Check the daemon's log tail for why it exited at this stage.",
+                |(_, hint)| hint,
+            ),
             Self::BootStalled { .. } => {
                 "The daemon was stuck at that stage (blocked on disk or a GPU driver): read its log tail, check the machine (kernel log for the GPU), then retry."
             }
@@ -116,7 +119,7 @@ impl SupervisorError {
         }
     }
 
-    /// Structured details for a failed boot: the daemon's pid, its stage and its log.
+    /// Structured details for a failed boot: pid, stage, log and the cause when known.
     pub fn details(&self) -> Option<Value> {
         match self {
             Self::DaemonExited {
@@ -130,11 +133,19 @@ impl SupervisorError {
                 stage,
                 log_file,
                 ..
-            } => Some(json!({
-                "pid": pid,
-                "stage": stage.as_str(),
-                "log_file": log_file.display().to_string(),
-            })),
+            } => {
+                let mut details = json!({
+                    "pid": pid,
+                    "stage": stage.as_str(),
+                    "log_file": log_file.display().to_string(),
+                });
+                if let Self::DaemonExited { log_tail, .. } = self
+                    && let Some((cause, _)) = stage.diagnosis(log_tail)
+                {
+                    details["cause"] = json!(cause);
+                }
+                Some(details)
+            }
             _ => None,
         }
     }
@@ -261,6 +272,65 @@ impl From<ErrorBody> for SupervisorError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exited(stage: Stage, log: &str) -> SupervisorError {
+        SupervisorError::DaemonExited {
+            pid: 123,
+            stage,
+            status: "exit status: 1".into(),
+            log_file: "s.log".into(),
+            log_tail: log.to_string(),
+        }
+    }
+
+    #[test]
+    fn missing_gpu_at_blender_init_is_not_a_runtime_folder_problem() {
+        for log in [
+            "daemon error: ba_init failed: no GPU backend could be initialised",
+            "MTLCreateSystemDefaultDevice returned nil",
+            "No usable GPU device",
+        ] {
+            let error = exited(Stage::Blender, log);
+            assert!(
+                error.hint().contains("BAKU_GPU=0"),
+                "{log}: {}",
+                error.hint()
+            );
+            assert_eq!(error.to_body().details.unwrap()["cause"], "gpu_unavailable");
+        }
+    }
+
+    #[test]
+    fn socket_denial_requires_bind_evidence_in_the_socket_stage() {
+        let denied = "daemon error: cannot bind /run/s.sock: Permission denied (os error 13)";
+        let error = exited(Stage::Socket, denied);
+        assert_eq!(error.details().unwrap()["cause"], "socket_bind_denied");
+        assert!(error.hint().contains("Unix socket"));
+        for (stage, log) in [
+            (Stage::Blender, denied),
+            (
+                Stage::Socket,
+                "daemon error: cannot bind /run/s.sock: Address already in use (os error 98)",
+            ),
+            (
+                Stage::Socket,
+                "daemon error: cannot chmod /run/s.sock: Permission denied (os error 13)",
+            ),
+            (
+                Stage::Devices,
+                "No Metal devices found\ndaemon error: checkpoint unavailable",
+            ),
+            (Stage::Socket, "No usable GPU device"),
+            (
+                Stage::Devices,
+                "No Metal devices found\n[ba-daemon] boot: devices\ncheckpoint unavailable",
+            ),
+        ] {
+            let error = exited(stage, log);
+            assert!(error.details().unwrap().get("cause").is_none(), "{log}");
+            assert!(!error.hint().contains("BAKU_GPU=0"), "{log}");
+        }
+    }
 
     /// The hint for a runtime folder it cannot use names the mode Unix needs; Windows has none.
     #[test]

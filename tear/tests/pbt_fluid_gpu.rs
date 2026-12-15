@@ -241,6 +241,8 @@ fn valid_obstacle() -> Collider {
         },
         linear_velocity: [0.0; 3],
         angular_velocity: [0.0; 3],
+        keyframes: Vec::new(),
+        pivot: None,
         sticky: true,
         friction_override: None,
         adhesion_override: None,
@@ -566,6 +568,8 @@ fn p_fluid_malformed_mesh_and_collider_rejection() {
             shape: ColliderShape::TriangleMesh(mesh.clone()),
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
+            keyframes: Vec::new(),
+            pivot: None,
             sticky: false,
             friction_override: None,
             adhesion_override: None,
@@ -2206,6 +2210,8 @@ fn p_fluid_v2_physics_and_ergonomics_regressions() {
             },
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
+            keyframes: Vec::new(),
+            pivot: None,
             sticky: true,
             friction_override: None,
             adhesion_override: None,
@@ -2332,5 +2338,185 @@ fn p_fluid_v2_physics_and_ergonomics_regressions() {
         "P-FLUID-V2-THINFILM: vertical film must flow downward ({:.4} -> {:.4})",
         st0.center_of_mass_v,
         st_end.center_of_mass_v
+    );
+}
+
+/// P-FLUID-GPU-7: unlike a particles-only oracle this checks the *published*
+/// surface and its reloaded, independently keyed droplet and receiver tracks.
+#[test]
+fn p_fluid_v3_moving_seal_stain_spray_and_optical_depth() {
+    use ba_fluid_gpu::materials::material_preset_by_name;
+    use ba_fluid_gpu::sequence::{Layer, Output, Sequence};
+    use ba_fluid_gpu::wetting::{Face, Receiver};
+    use serde_json::json;
+
+    for label in [
+        "arterial_blood",
+        "thick_blood",
+        "wall_splat_rivulets",
+        "blood_spray",
+        "swamp_plunge",
+        "lake_splash",
+        "water",
+    ] {
+        let look = material_preset_by_name(label).unwrap();
+        let glass = look.as_liquid().unwrap();
+        assert!(glass.transmission_weight >= 0.95 && glass.volume_absorption_density > 0.0);
+        if matches!(label, "water" | "lake_splash" | "swamp_plunge") {
+            assert!((glass.ior - 1.333).abs() < 0.001);
+        } else {
+            assert!((glass.ior - 1.37).abs() < 0.001);
+            let sheet = glass.transmittance(0.002);
+            let pool = glass.transmittance(0.15);
+            assert!(sheet[0] > 0.85 && sheet[1] < 0.06 && sheet[2] < 0.06);
+            assert!(pool[0] < 0.01);
+        }
+    }
+    if !gpu_available() {
+        return;
+    }
+    let mut cfg = valid_domain(32, SolverMode::Liquid);
+    cfg.resolution = [32, 48, 32];
+    cfg.domain_min = [-0.4, -0.6, 0.0];
+    cfg.domain_max = [0.4, 0.6, 0.8];
+    cfg.fps = 60.0;
+    cfg.liquid.max_particles = 50_000;
+    cfg.liquid.whitewater.max_particles = 256;
+    cfg.liquid.whitewater.lifetime_s = 0.22;
+    cfg.liquid.whitewater.velocity_threshold = 0.8;
+    cfg.liquid.whitewater.crest_threshold = 0.06;
+    cfg.meshing.surface_scale = 2;
+    cfg.meshing.max_vertices = 300_000;
+    cfg.meshing.max_triangles = 400_000;
+    let mut s = FluidSession::new();
+    s.init_domain(cfg).unwrap();
+    s.add_emitter(LiquidEmitter {
+        id: "head".into(),
+        shape: LiquidEmitterShape::Box {
+            min: [-0.33, 0.065, 0.04],
+            max: [0.33, 0.52, 0.6],
+        },
+        initial_velocity: [0.0, -2.3, 0.0],
+        particles_per_cell: 4,
+        continuous: false,
+        start_frame: 0,
+        end_frame: None,
+        jitter: 0.35,
+        enabled: true,
+    })
+    .unwrap();
+    for side in [-1.0, 1.0] {
+        let c = serde_json::from_value(json!({
+            "id":if side<0.0{"L"}else{"R"},
+            "shape":{"Box":{"center":[0.21*side,0.0,0.40],"half_extents":[0.21,0.017,0.41]}},
+            "keyframes":[{"frame":12},{"frame":27,"translation":[0.43*side,0,0]}],
+            "linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"sticky":false,"enabled":true
+        }))
+        .unwrap();
+        s.add_obstacle(c).unwrap();
+    }
+    s.set_receivers(&[Receiver {
+        collider: "L".into(),
+        face: Face::PositiveY,
+        resolution: [28, 48],
+    }])
+    .unwrap();
+    s.validate_scene_strict().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut seq = Sequence::new(&s, 1, 36, Output::default()).unwrap();
+    let mut initial = 0.0;
+    let mut old = 0;
+    let mut last = 0;
+    let mut emitted = 0;
+    let mut at_hold = 0;
+    for f in 1..=36 {
+        let l = s.step_frame().unwrap().liquid.unwrap();
+        assert!(l.max_speed < 50.0);
+        let primary = s.read_particles().unwrap();
+        let secondary = s.read_whitewater().unwrap();
+        assert_eq!(secondary.len(), l.whitewater_count as usize);
+        let surface = seq
+            .capture(&mut s, Layer::Liquid, f, Some(cache.path()))
+            .unwrap()
+            .unwrap();
+        let mesh = &surface.mesh;
+        let gap = 0.43 * ((f as f32 - 12.0) / 15.0).clamp(0.0, 1.0);
+        let clear = |x: f32, y: f32| y >= 0.017 || (f > 12 && (y <= -0.017 || x.abs() < gap));
+        assert!(
+            primary.iter().all(|p| clear(p.pos_mass[0], p.pos_mass[1])),
+            "primary leak F{f}"
+        );
+        assert!(
+            secondary
+                .iter()
+                .all(|p| clear(p.pos_life[0], p.pos_life[1])),
+            "drop leak F{f}"
+        );
+        assert!(
+            mesh.positions.iter().all(|p| clear(p[0], p[1])),
+            "mesh leak F{f}"
+        );
+        if f == 1 {
+            initial = mesh.signed_volume();
+            assert!(initial > 0.12);
+        }
+        assert!(
+            (mesh.signed_volume() / initial - 1.0).abs() < 0.05,
+            "volume F{f}: {} vs {initial}",
+            mesh.signed_volume()
+        );
+        if [1, 12, 22, 36].contains(&f) {
+            assert_eq!(mesh.open_boundary_stats(), (0, 0));
+        }
+        let spray = seq
+            .capture(&mut s, Layer::Spray, f, Some(cache.path()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(spray.mesh.vertex_count(), secondary.len());
+        emitted += secondary.len();
+        for w in &secondary {
+            assert_eq!(w.meta[1], 0.22);
+            assert!((0.0..=0.22).contains(&w.pos_life[3]));
+            old += usize::from(w.meta[1] - w.pos_life[3] > 2.0 / 60.0);
+        }
+        seq.capture(&mut s, Layer::Wetting, f, Some(cache.path()))
+            .unwrap();
+        if f == 12 {
+            at_hold = s
+                .wetting_state()
+                .unwrap()
+                .iter()
+                .filter(|c| c[3] > 0.1)
+                .count();
+        }
+        last = primary.iter().filter(|p| p.pos_mass[1] < -0.1).count();
+    }
+    assert!(at_hold > 0 && last > 100 && old > 0);
+    let final_wet = s
+        .wetting_state()
+        .unwrap()
+        .iter()
+        .filter(|c| c[3] > 0.1)
+        .count();
+    assert!(final_wet * 2 >= at_hold);
+    seq.seal(cache.path()).unwrap();
+    let reloaded = Sequence::open(cache.path()).unwrap();
+    let mut loaded = 0;
+    for f in (1..=36).rev() {
+        let points = reloaded.load(cache.path(), Layer::Spray, f).unwrap();
+        loaded += points.mesh.vertex_count();
+        assert!(
+            points
+                .scalars
+                .iter()
+                .all(|(_, data)| data.len() == points.mesh.vertex_count())
+        );
+    }
+    assert_eq!(loaded, emitted);
+    let stain = reloaded.load(cache.path(), Layer::Wetting, 36).unwrap();
+    assert!(!stain.mesh.is_empty());
+    assert!(stain.mesh.positions.iter().all(|p| p[0] < -0.42));
+    eprintln!(
+        "V3: {last} downstream, {loaded} droplets ({old} aged), wet texels {at_hold}->{final_wet}"
     );
 }

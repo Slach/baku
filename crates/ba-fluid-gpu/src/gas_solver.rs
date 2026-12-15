@@ -56,11 +56,10 @@
 //!   -> reduce_max_temperature (last substep only)
 //! ```
 //!
-//! Two private kernels live in this module (`GATHER_WGSL`, `STATS_WGSL`). They
+//! Two standalone helpers (`gas_brick_gather`, `gas_frame_statistics`)
 //! only move and reduce data the public shaders already produced — a brick
 //! gather for [`GpuGasSolver::extract_volume_frame`] and a max-temperature
-//! reduction for [`GpuGasSolver::step_frame`] — so the eleven public shaders
-//! stay untouched and standalone.
+//! reduction for [`GpuGasSolver::step_frame`].
 //!
 //! Every pass uses the shaders' flat dispatch convention
 //! (`idx = global_invocation_id.x + global_invocation_id.y * WG_SIZE`), which caps
@@ -159,96 +158,11 @@ const _: () = assert!(COUNTER_MAX_TEMP < size_of::<GpuCounters>() / size_of::<u3
 
 /// Private brick-gather kernel: packs every active `8^3` brick into a dense,
 /// brick-major pair of buffers for [`GpuGasSolver::extract_volume_frame`].
-const GATHER_WGSL: &str = r#"
-// ba-fluid-gpu gas brick gather (private to gas_solver.rs).
-struct ExtractParams {
-  grid_dims: vec4<u32>,   // nx, ny, nz, active_brick_count
-};
-
-@group(0) @binding(0) var<uniform> params: ExtractParams;
-@group(0) @binding(1) var<storage, read> scalars_in: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> vel_in: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> active_bricks: array<u32>;
-@group(0) @binding(4) var<storage, read_write> scalars_out: array<vec4<f32>>;
-@group(0) @binding(5) var<storage, read_write> vel_out: array<vec4<f32>>;
-
-const BRICK_AXIS: u32 = 8u;
-const BRICK_VOXELS: u32 = 512u;
-const WG_SIZE: u32 = 64u;
-
-@compute @workgroup_size(64)
-fn gather_bricks(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let nx = params.grid_dims.x;
-  let ny = params.grid_dims.y;
-  let nz = params.grid_dims.z;
-  let total = params.grid_dims.w * BRICK_VOXELS;
-  let row = gid.x + gid.y * (nwg.x * WG_SIZE);
-  if (row >= total) {
-    return;
-  }
-  let brick = row / BRICK_VOXELS;
-  if (brick >= arrayLength(&active_bricks)) {
-    return;
-  }
-  let local = row - brick * BRICK_VOXELS;
-  let key = active_bricks[brick];
-  let base_x = (key & 1023u) * BRICK_AXIS;
-  let base_y = ((key >> 10u) & 1023u) * BRICK_AXIS;
-  let base_z = (key >> 20u) * BRICK_AXIS;
-  let x = base_x + (local & 7u);
-  let y = base_y + ((local >> 3u) & 7u);
-  let z = base_z + (local >> 6u);
-
-  var s = vec4<f32>(0.0);
-  var v = vec4<f32>(0.0);
-  if (x < nx && y < ny && z < nz) {
-    let cell = x + y * nx + z * nx * ny;
-    if (cell < arrayLength(&scalars_in)) {
-      s = scalars_in[cell];
-    }
-    if (cell < arrayLength(&vel_in)) {
-      v = vel_in[cell];
-    }
-  }
-  if (row < arrayLength(&scalars_out)) {
-    scalars_out[row] = s;
-  }
-  if (row < arrayLength(&vel_out)) {
-    vel_out[row] = v;
-  }
-}
-"#;
+const GATHER_WGSL: &str = crate::shaders::GAS_BRICK_GATHER;
 
 /// Private reduction kernel: `max(temperature_k)` over the grid into
 /// [`GpuCounters`] slot [`COUNTER_MAX_TEMP`], carried as raw float bits.
-const STATS_WGSL: &str = r#"
-// ba-fluid-gpu gas frame statistics (private to gas_solver.rs).
-struct StatsParams {
-  grid_dims: vec4<u32>,   // nx, ny, nz, cell_count
-};
-
-@group(0) @binding(0) var<uniform> params: StatsParams;
-@group(0) @binding(1) var<storage, read> scalars_in: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> counters: array<atomic<u32>>;
-
-const WG_SIZE: u32 = 64u;
-
-@compute @workgroup_size(64)
-fn reduce_max_temperature(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let count = params.grid_dims.w;
-  let row = gid.x + gid.y * (nwg.x * WG_SIZE);
-  if (row >= count) {
-    return;
-  }
-  if (row >= arrayLength(&scalars_in) || arrayLength(&counters) <= 6u) {
-    return;
-  }
-  // Non-negative IEEE-754 bit patterns order exactly like the floats they
-  // encode, so an integer atomicMax is a float max with no float atomics.
-  let temperature = max(scalars_in[row].y, 0.0);
-  atomicMax(&counters[6], bitcast<u32>(temperature));
-}
-"#;
+const STATS_WGSL: &str = crate::shaders::GAS_FRAME_STATISTICS;
 
 /// One active `8^3` gas brick, unpacked for host-side consumers (VDB export,
 /// volume rendering, CPU tests).
@@ -2505,6 +2419,8 @@ mod tests {
             },
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
+            keyframes: Vec::new(),
+            pivot: None,
             sticky: false,
             friction_override: None,
             adhesion_override: None,

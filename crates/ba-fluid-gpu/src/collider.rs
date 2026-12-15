@@ -30,6 +30,8 @@
 //!     shape: ColliderShape::Plane { normal: [0.0, 0.0, 1.0], offset: 0.0 },
 //!     linear_velocity: [0.0; 3],
 //!     angular_velocity: [0.0; 3],
+//!     keyframes: Vec::new(),
+//!     pivot: None,
 //!     sticky: true,
 //!     friction_override: None,
 //!     adhesion_override: Some(0.9),
@@ -46,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::DomainConfig;
 use crate::error::{FluidError, FluidResult};
 use crate::types::GpuColliderPrim;
+use glam::{Quat, Vec3};
 
 /// Far-field signed distance written to every cell outside the narrow band.
 ///
@@ -326,7 +329,7 @@ impl TriangleMeshData {
 /// Geometry of a single obstacle / collider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ColliderShape {
-    /// Infinite half-space `dot(p, normal) > offset`. `normal` must be non-zero.
+    /// Infinite half-space `dot(p, normal) <= offset`. `normal` must be non-zero.
     Plane { normal: [f32; 3], offset: f32 },
     /// Axis-aligned box.
     Box {
@@ -455,8 +458,190 @@ impl ColliderShape {
 // Collider
 // ---------------------------------------------------------------------------
 
+/// Absolute rigid offset from the authored shape at a source frame. Translation
+/// is in world metres; quaternion components are XYZW (identity = [0,0,0,1]).
+/// The pose at integer f is the END of the step producing frame f.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColliderKeyframe {
+    pub frame: i32,
+    #[serde(default)]
+    pub translation: [f32; 3],
+    #[serde(default = "identity_rotation", alias = "rotation_xyzw")]
+    pub rotation: [f32; 4],
+}
+
+fn identity_rotation() -> [f32; 4] {
+    Quat::IDENTITY.to_array()
+}
+
+/// Rigid transform, shared by emitter clipping, meshing, receivers and the
+/// actual substep descriptors. Geometry is expressed in the bind pose.
+#[derive(Clone, Copy, Debug)]
+pub struct ColliderPose {
+    pub pivot: Vec3,
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub linear_velocity: Vec3,
+    pub angular_velocity: Vec3,
+}
+
+impl ColliderPose {
+    pub fn world(&self, local: Vec3) -> Vec3 {
+        self.pivot + self.translation + self.rotation * (local - self.pivot)
+    }
+
+    pub fn local(&self, world: Vec3) -> Vec3 {
+        self.pivot + self.rotation.conjugate() * (world - self.pivot - self.translation)
+    }
+
+    pub fn velocity(&self, world: Vec3) -> Vec3 {
+        self.linear_velocity
+            + self
+                .angular_velocity
+                .cross(world - self.pivot - self.translation)
+    }
+
+    pub fn evaluate(&self, shape: &ColliderShape, world: Vec3) -> (Vec3, f32) {
+        let (normal, d) = shape.evaluate_sdf(self.local(world).to_array());
+        (self.rotation * Vec3::from(normal), d)
+    }
+}
+
+impl Collider {
+    fn reference(&self) -> Vec3 {
+        if let Some(pivot) = self.pivot {
+            return Vec3::from(pivot);
+        }
+        match &self.shape {
+            ColliderShape::Box { center, .. }
+            | ColliderShape::Cylinder { center, .. }
+            | ColliderShape::Sphere { center, .. } => Vec3::from(*center),
+            ColliderShape::Capsule { a, b, .. } => 0.5 * (Vec3::from(*a) + Vec3::from(*b)),
+            ColliderShape::Plane { normal, offset } => {
+                Vec3::from(*normal).normalize_or_zero() * *offset
+            }
+            ColliderShape::TriangleMesh(_) => Vec3::ZERO,
+        }
+    }
+
+    /// Linear translation and shortest-arc SLERP. Hold outside the keys;
+    /// derivative at a key belongs to the interval just completed. The
+    /// velocity-only V2 conveyor boundary stays stationary geometrically.
+    pub fn pose(&self, frame: f64, frame_dt: f32) -> ColliderPose {
+        let mut pose = ColliderPose {
+            pivot: self.reference(),
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            linear_velocity: self.linear_velocity.into(),
+            angular_velocity: self.angular_velocity.into(),
+        };
+        let keys = &self.keyframes;
+        if keys.is_empty() {
+            return pose;
+        }
+        let end = keys.partition_point(|k| f64::from(k.frame) < frame);
+        let b = &keys[end.min(keys.len() - 1)];
+        let qb = Quat::from_array(b.rotation).normalize();
+        pose.translation = b.translation.into();
+        pose.rotation = qb;
+        if end > 0 && end < keys.len() {
+            let a = &keys[end - 1];
+            let span = f64::from(b.frame) - f64::from(a.frame);
+            let fraction = ((frame - f64::from(a.frame)) / span) as f32;
+            let seconds = span as f32 * frame_dt;
+            let qa = Quat::from_array(a.rotation).normalize();
+            let delta = (qb * qa.conjugate()).normalize();
+            let axis = if delta.w < 0.0 { -delta } else { delta }.to_scaled_axis();
+            let start = Vec3::from(a.translation);
+            pose.linear_velocity = (pose.translation - start) / seconds;
+            pose.angular_velocity = axis / seconds;
+            pose.translation = start.lerp(pose.translation, fraction);
+            pose.rotation = (Quat::from_scaled_axis(axis * fraction) * qa).normalize();
+        }
+        pose
+    }
+
+    /// Bound |v| + |omega| r over the moving solid for the CFL test.
+    pub(crate) fn sweep_distance(&self, frame: u32, domain: &DomainConfig) -> f32 {
+        if !self.enabled || self.keyframes.len() < 2 {
+            return 0.0;
+        }
+        let pose = self.pose(f64::from(frame) + 1.0, domain.frame_dt());
+        let r = match &self.shape {
+            ColliderShape::Box {
+                center,
+                half_extents,
+            } => pose.pivot.distance((*center).into()) + Vec3::from(*half_extents).length(),
+            ColliderShape::Sphere { center, radius } => {
+                pose.pivot.distance((*center).into()) + radius
+            }
+            ColliderShape::Cylinder {
+                center,
+                radius,
+                half_height,
+            } => pose.pivot.distance((*center).into()) + radius.hypot(*half_height),
+            ColliderShape::Capsule { a, b, radius } => {
+                pose.pivot
+                    .distance((*a).into())
+                    .max(pose.pivot.distance((*b).into()))
+                    + radius
+            }
+            _ => {
+                let pivot = pose.pivot + pose.translation;
+                (Vec3::from(domain.domain_min) - pivot)
+                    .abs()
+                    .max((Vec3::from(domain.domain_max) - pivot).abs())
+                    .length()
+            }
+        };
+        domain.frame_dt() * (pose.linear_velocity.length() + pose.angular_velocity.length() * r)
+    }
+
+    fn validate_motion(&self) -> FluidResult<()> {
+        if let Some(p) = self.pivot {
+            check_vec3("collider.pivot", p, MAX_WORLD_COORD)?;
+        }
+        if self.keyframes.is_empty() {
+            return Ok(());
+        }
+        if !self.shape.is_analytic() {
+            return Err(FluidError::InvalidGeometry(format!(
+                "{}: keyframes require an analytic primitive; use a rigid compound of boxes, capsules, cylinders or spheres",
+                self.id
+            )));
+        }
+        if self.linear_velocity != [0.0; 3] || self.angular_velocity != [0.0; 3] {
+            return Err(FluidError::InvalidGeometry(format!(
+                "{}: keyframes derive surface velocities; omit linear_velocity and angular_velocity",
+                self.id
+            )));
+        }
+        let mut prev = None;
+        for k in &self.keyframes {
+            check_vec3("keyframe.translation", k.translation, MAX_WORLD_COORD)?;
+            if prev.is_some_and(|f| f >= k.frame) {
+                return Err(FluidError::InvalidGeometry(format!(
+                    "{}: keyframes must be strictly increasing (frame {})",
+                    self.id, k.frame
+                )));
+            }
+            let q = Quat::from_array(k.rotation);
+            if !q.is_finite() || (q.length_squared() - 1.0).abs() > 0.002 {
+                return Err(FluidError::InvalidGeometry(format!(
+                    "{}: rotation must be a unit [x,y,z,w] quaternion at frame {}",
+                    self.id, k.frame
+                )));
+            }
+            prev = Some(k.frame);
+        }
+        Ok(())
+    }
+}
+
 /// A rigid obstacle that repels / carries fluid, with per-collider wetting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Collider {
     /// Stable identifier used for debugging, lookups, and serialized scenes.
     pub id: String,
@@ -466,6 +651,12 @@ pub struct Collider {
     pub linear_velocity: [f32; 3],
     /// Rigid-body angular velocity (rad/s); the surface moves by `omega x r`.
     pub angular_velocity: [f32; 3],
+    /// Prescribed rigid motion sampled on every liquid substep.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyframes: Vec<ColliderKeyframe>,
+    /// Shared world-space rotation origin for a compound object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<[f32; 3]>,
     /// Sticky walls keep an extra adhesion grip (blood / ooze filming).
     pub sticky: bool,
     /// Wall friction override in `[0, 100]`; `None` uses the domain default.
@@ -496,6 +687,7 @@ impl Collider {
             ));
         }
         self.shape.validate()?;
+        self.validate_motion()?;
         check_vec3(
             "collider.linear_velocity",
             self.linear_velocity,
@@ -518,11 +710,12 @@ impl Collider {
     /// True when the collider surface is moving (and therefore `moving` in the
     /// GPU flag word).
     pub fn is_moving(&self) -> bool {
-        self.linear_velocity.iter().any(|v| *v != 0.0)
+        !self.keyframes.is_empty()
+            || self.linear_velocity.iter().any(|v| *v != 0.0)
             || self.angular_velocity.iter().any(|w| *w != 0.0)
     }
 
-    /// Packs an analytic collider into the 80-byte [`GpuColliderPrim`] layout.
+    /// Packs an analytic collider into the 128-byte [`GpuColliderPrim`] layout.
     ///
     /// Triangle meshes and disabled colliders return `None`. Field packing
     /// matches `shaders/collider_sdf.wgsl`:
@@ -537,6 +730,11 @@ impl Collider {
     ///
     /// A `.w` of `-1.0` means "no override, use the domain default".
     pub fn to_gpu_prim(&self) -> Option<GpuColliderPrim> {
+        self.primitive_at(0.0, 1.0)
+    }
+
+    pub(crate) fn primitive_at(&self, frame: f64, frame_dt: f32) -> Option<GpuColliderPrim> {
+        let pose = self.pose(frame, frame_dt);
         if !self.enabled {
             return None;
         }
@@ -587,21 +785,14 @@ impl Collider {
         };
 
         Some(GpuColliderPrim {
-            kind_flags: [kind, flag_bits, 0, 0],
+            kind_flags: [kind, flag_bits, u32::from(!self.keyframes.is_empty()), 0],
+            rotation: pose.rotation.to_array(),
+            pivot: pose.pivot.extend(0.0).to_array(),
+            translation: pose.translation.extend(0.0).to_array(),
             p0,
             p1,
-            vel_lin: [
-                self.linear_velocity[0],
-                self.linear_velocity[1],
-                self.linear_velocity[2],
-                adhesion,
-            ],
-            vel_ang_adh: [
-                self.angular_velocity[0],
-                self.angular_velocity[1],
-                self.angular_velocity[2],
-                friction,
-            ],
+            vel_lin: pose.linear_velocity.extend(adhesion).to_array(),
+            vel_ang_adh: pose.angular_velocity.extend(friction).to_array(),
         })
     }
 
@@ -1608,6 +1799,8 @@ mod tests {
             shape,
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
+            keyframes: Vec::new(),
+            pivot: None,
             sticky: false,
             friction_override: None,
             adhesion_override: None,

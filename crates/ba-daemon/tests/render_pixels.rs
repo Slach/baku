@@ -1193,3 +1193,77 @@ fn a_copy_save_keeps_the_warm_renderer_patching() {
     assert_patched("save-inline", &client, &direct, &inline, &root);
     assert_eq!(worker(&client), warm, "one warm renderer throughout");
 }
+
+/// The Render Layers node already has an implicit scene. Even an explicitly
+/// bound vignette must survive a second reload in a different process.
+#[test]
+#[ignore = "needs the GPU"]
+fn compositor_group_survives_replica_reload() {
+    let root = common::root("compositor-reload");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let manager = manager(&root, &root.join("slots/gpu-slot"));
+    let _guard = Guard {
+        root: root.clone(),
+        manager: manager.clone(),
+        pids: Arc::default(),
+    };
+    let client = manager.ensure_running("compositor-reload").unwrap();
+    script(
+        &client,
+        r#"
+        const sc=C.scene, t=D.node_groups.new("Vignette","CompositorNodeTree");
+        sc.render.engine="BLENDER_EEVEE";
+        sc.eevee.taa_render_samples=1;
+        sc.render.resolution_x=96; sc.render.resolution_y=64;
+        t.interface.new_socket("Image",{in_out:"OUTPUT",socket_type:"NodeSocketColor"});
+        const layers=t.nodes.new("CompositorNodeRLayers"), output=t.nodes.new("NodeGroupOutput");
+        layers.name="Source"; output.name="Output";
+        t.links.new(layers.outputs.get("Image"),output.inputs.get("Image"));
+        sc.compositing_node_group=t;
+        sc.render.use_compositing=true;
+    "#,
+    );
+    let plain = root.join("plain.blend");
+    call(&client, "session.save", json!({"path":plain}));
+    let original = render(&client, &root.join("plain.png"));
+    call(&client, "session.open", json!({"path":plain}));
+    render(&client, &root.join("reloaded.png"));
+    script(
+        &client,
+        r#"
+        const t=C.scene.compositing_node_group, layers=t.nodes.get("Source");
+        layers.scene=C.scene;
+        const coords=t.nodes.new("CompositorNodeImageCoordinates"), dist=t.nodes.new("ShaderNodeVectorMath");
+        dist.operation="DISTANCE";dist.inputs[1].default_value=[0.5,0.5,0];
+        const mix=t.nodes.new("ShaderNodeMix");mix.data_type="RGBA";mix.blend_type="MULTIPLY";
+        t.links.new(layers.outputs.get("Image"),coords.inputs.get("Image"));
+        t.links.new(coords.outputs.get("Normalized"),dist.inputs[0]);
+        t.links.new(dist.outputs.get("Value"),mix.inputs.get("B"));
+        t.links.new(layers.outputs.get("Image"),mix.inputs.get("A"));
+        t.links.new(mix.outputs.get("Result"),t.nodes.get("Output").inputs.get("Image"));
+    "#,
+    );
+    let vignette = root.join("vignette.blend");
+    call(&client, "session.save", json!({"path":vignette}));
+    for i in 0..2 {
+        call(&client, "session.open", json!({"path":vignette}));
+        let actual = render(&client, &root.join(format!("vignette{i}.png")));
+        assert_ne!(
+            original.pixels, actual.pixels,
+            "the vignette affects the frame"
+        );
+    }
+    call(&client, "session.open", json!({"path":vignette}));
+    call(
+        &client,
+        "render.contact_sheet",
+        json!({"path":root.join("sheet.png"),"tile_width":96,"tile_height":64,"frames":[1,2]}),
+    );
+    call(&client, "session.open", json!({"path":vignette}));
+    call(
+        &client,
+        "render.sequence",
+        json!({"out_dir":root.join("seq"),"frame_start":1,"frame_end":2}),
+    );
+    assert!(root.join("seq/frame_0002.png").is_file());
+}

@@ -373,6 +373,8 @@ struct SolveOptions {
     output: Output,
     thin_film: bool,
     shallow_water: bool,
+    surface_scale: u32,
+    allow_coarse: bool,
 }
 
 impl SolveOptions {
@@ -389,6 +391,8 @@ impl SolveOptions {
             output: Output::default(),
             thin_film: false,
             shallow_water: false,
+            surface_scale: 1,
+            allow_coarse: false,
         };
         let mut format: Option<OutputFormat> = None;
         let mut i = 0;
@@ -422,6 +426,17 @@ impl SolveOptions {
                 options.frame_start = take_flag_value(args, &mut i, "--frame-start")?
                     .parse()
                     .map_err(|_| CliError::parse("--frame-start expects a nonnegative integer"))?;
+            } else if token == "--allow-coarse" {
+                options.allow_coarse = true;
+                i += 1;
+            } else if token == "--surface-scale" || token.starts_with("--surface-scale=") {
+                options.surface_scale = parse_count(
+                    &take_flag_value(args, &mut i, "--surface-scale")?,
+                    "--surface-scale",
+                )?;
+                if options.surface_scale > 2 {
+                    return Err(CliError::parse("--surface-scale expects 1 or 2"));
+                }
             } else if token == "--thin-film" {
                 options.thin_film = true;
                 i += 1;
@@ -515,6 +530,18 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
         options.preset.as_deref(),
     )?;
     let resolution = plan.domain.resolution;
+    plan.domain.meshing.surface_scale = options.surface_scale;
+    let voxel_mm = 1000.0 * plan.domain.voxel_size();
+    let warning = plan.domain.resolution_warning();
+    if let Some(issue) = &warning {
+        if !options.allow_coarse {
+            return Err(
+                CliError::parse(format!("{}: {}", issue.code, issue.message))
+                    .with_hint(issue.fix_hint.clone()),
+            );
+        }
+        eprintln!("{}: {}. {}", issue.code, issue.message, issue.fix_hint);
+    }
     let preset = plan.preset.clone();
     if options.thin_film {
         plan.thin_film.get_or_insert_default();
@@ -565,6 +592,10 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
     let mut mesh_ms_sum = 0.0f64;
     let mut peak_particles = 0u32;
     let mut peak_whitewater = 0u32;
+    let mut speed_peak = 0f32;
+    let mut speed_clamps = 0u64;
+    let mut cfl_limited = 0u32;
+    let mut rejected = 0u64;
     let mut peak_triangles = 0usize;
     let mut stuck_particles = 0u32;
     let mut peak_bricks = 0u32;
@@ -576,6 +607,10 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
             step_ms_sum += liquid.step_ms;
             peak_particles = peak_particles.max(liquid.particle_count);
             peak_whitewater = peak_whitewater.max(liquid.whitewater_count);
+            speed_peak = speed_peak.max(liquid.max_speed);
+            speed_clamps += u64::from(liquid.primary_speed_clamps);
+            cfl_limited += u32::from(liquid.requested_substeps > liquid.substeps);
+            rejected += u64::from(liquid.whitewater_rejected);
             stuck_particles = liquid.stuck_particles;
         }
         if let Some(gas) = &telemetry.gas {
@@ -610,6 +645,10 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
         serde_json::json!({
             "particles_peak": peak_particles,
             "whitewater_peak": peak_whitewater,
+            "max_speed_m_s": speed_peak,
+            "primary_speed_clamps": speed_clamps,
+            "cfl_limited_frames": cfl_limited,
+            "rejected_births": rejected,
             "triangles_peak": peak_triangles,
             "stuck_particles": stuck_particles,
         })
@@ -639,6 +678,9 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
     Ok(serde_json::json!({
         "ok": true,
         "command": "fluid.solve",
+        "voxel_mm": voxel_mm,
+        "surface_mm": voxel_mm / options.surface_scale as f32,
+        "warnings": warning.iter().collect::<Vec<_>>(),
         "gpu_wait_ms": crate::gpu_cmd::wait_ms(&admission),
         "scene": options.scene.label(),
         "preset": preset,

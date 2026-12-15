@@ -707,3 +707,26 @@ fn work_after_the_last_frame_is_progress() {
         assert!(local.lane.is_some());
     });
 }
+
+#[test]
+fn rejected_render_names_the_changed_datablock_and_field() {
+    let err = super::reload_mismatch(
+        1,
+        2,
+        Ok(Some(ba_commands::blend_digest::RenderDifference {
+            kind: "node_trees",
+            name: "Vignette".into(),
+            change: "changed",
+            section: "bNode.custom1".into(),
+            block: 21,
+        })),
+    );
+    assert!(
+        err.message
+            .contains("node_trees 'Vignette' changed at bNode.custom1"),
+        "{err:?}"
+    );
+    let diff = &err.details.unwrap()["first_difference"];
+    assert_eq!(diff["name"], "Vignette");
+    assert_eq!(diff["section"], "bNode.custom1");
+}

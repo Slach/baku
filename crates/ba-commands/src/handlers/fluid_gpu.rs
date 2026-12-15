@@ -13,6 +13,7 @@
 //! first simulated frame, so a daemon that never runs a GPU fluid bake never
 //! initialises a graphics driver.
 
+mod material;
 mod playback;
 
 use crate::CommandContext;
@@ -32,8 +33,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Grid the solver builds when `gpu_fluid.resolution` is absent.
-const DEFAULT_RESOLUTION: [u32; 3] = [64, 64, 64];
+/// A 2 m custom liquid domain must pass its own 25 mm guard by default.
+const DEFAULT_RESOLUTION: [u32; 3] = [80; 3];
 /// Grid the canonical shorthand scenes build when `resolution` is absent.
 const SCENE_RESOLUTION: [u32; 3] = [128, 128, 128];
 /// Liquid particle budget the canonical shorthand scenes build with.
@@ -259,11 +260,14 @@ struct GpuFluidPlan {
     thin_film: Option<ba_fluid_gpu::thin_film::ThinFilmConfig>,
     shallow_water: Option<ba_fluid_gpu::shallow_water::ShallowWaterConfig>,
     allow_overlap: bool,
+    allow_coarse: bool,
     output_object: String,
     vdb_dir: Option<PathBuf>,
     bfluid_dir: Option<PathBuf>,
     output: Output,
     playback: Option<Playback>,
+    auto_material: bool,
+    receivers: Vec<ba_fluid_gpu::wetting::Receiver>,
     materials: BTreeMap<Layer, String>,
 }
 
@@ -292,26 +296,56 @@ pub fn run_gpu_fluid_bake(
     let blend_file = engine.file_path();
     let plan = gpu_fluid_plan(&blend_file, gpu_fluid, dirs)?;
     let GpuFluidPlan {
-        domain,
+        mut domain,
         mut liquid,
         mut gas,
-        colliders,
+        mut colliders,
         thin_film,
         shallow_water,
         allow_overlap,
+        allow_coarse,
         output_object,
         vdb_dir,
         bfluid_dir,
         output,
         playback,
+        auto_material,
+        receivers,
         materials,
     } = plan;
     let mode = domain.mode;
+    let voxel_mm = domain.voxel_size() * 1000.0;
+    let surface_mm = voxel_mm / domain.meshing.surface_scale as f32;
+    let warning = domain.resolution_warning();
+    if let Some(issue) = &warning
+        && !allow_coarse
+    {
+        return Err(validation(
+            format!("[{}] {}", issue.code, issue.message),
+            &issue.fix_hint,
+        ));
+    }
     let include_velocity = output.include_velocity;
-    let layered = thin_film.is_some() || shallow_water.is_some();
+    let layered = thin_film.is_some()
+        || shallow_water.is_some()
+        || !receivers.is_empty()
+        || colliders.iter().any(|c| !c.keyframes.is_empty())
+        || (mode != SolverMode::Gas && domain.liquid.whitewater.enabled);
     // Presets already use solver time (the wall/lake impact fires exactly once
     // at step 0). Only caller-authored windows are in scene coordinates.
-    let origin = first_frame.saturating_sub(output.preroll);
+    let origin = frame_start - i64::from(output.preroll);
+    let witness = domain.dry_witness;
+    if let Some(region) = &mut domain.dry_witness {
+        if region.through < first_frame || i64::from(region.through) > frame_end {
+            return Err(validation(
+                "dry_witness.through outside the shot",
+                "Use the final closed frame in the bake range.",
+            ));
+        }
+        region.through = (i64::from(region.through) - origin + 1)
+            .try_into()
+            .map_err(|_| validation("dry_witness frame overflow", "Reduce preroll."))?;
+    }
     if gpu_fluid.get("emitters").is_some_and(|v| !v.is_null()) {
         for emitter in &mut liquid {
             if !shift_window(&mut emitter.start_frame, &mut emitter.end_frame, origin) {
@@ -324,6 +358,21 @@ pub fn run_gpu_fluid_bake(
             if !shift_window(&mut emitter.start_frame, &mut emitter.end_frame, origin) {
                 emitter.enabled = false;
             }
+        }
+    }
+
+    // Each session samples key i at the END of its ith step. Preserve
+    // keys before the range for interpolation (including physical preroll).
+    for collider in &mut colliders {
+        for key in &mut collider.keyframes {
+            key.frame = (i64::from(key.frame) - frame_start + i64::from(output.preroll) + 1)
+                .try_into()
+                .map_err(|_| {
+                    validation(
+                        "Collider frame outside the source clock",
+                        "Use keys in the signed 32-bit frame range.",
+                    )
+                })?;
         }
     }
 
@@ -348,14 +397,26 @@ pub fn run_gpu_fluid_bake(
     for collider in colliders {
         session.add_obstacle(collider).map_err(fluid_error)?;
     }
+    if !receivers.is_empty() {
+        session.set_receivers(&receivers).map_err(fluid_error)?;
+    }
     if let Some(film_cfg) = thin_film {
         session.attach_thin_film(film_cfg).map_err(fluid_error)?;
     }
     if let Some(sw_cfg) = shallow_water {
         session.attach_shallow_water(sw_cfg).map_err(fluid_error)?;
     }
-    if !allow_overlap {
-        session.validate_scene_strict().map_err(fluid_error)?;
+    if !allow_overlap
+        && let Some(issue) = session
+            .validate_scene()
+            .map_err(fluid_error)?
+            .issues
+            .first()
+    {
+        return Err(validation(
+            format!("[{}] {}", issue.code, issue.message),
+            &issue.fix_hint,
+        ));
     }
     let liquid_emitters = session.liquid_emitters().len();
     let gas_emitters = session.gas_emitters().len();
@@ -363,6 +424,7 @@ pub fn run_gpu_fluid_bake(
 
     let mut sequence =
         Sequence::new(&session, first_frame, frame_end as u32, output).map_err(fluid_error)?;
+    sequence.auto_material = Some(auto_material);
     if vdb_dir.is_none() {
         sequence.layers.remove(&Layer::Vdb);
     }
@@ -397,6 +459,7 @@ pub fn run_gpu_fluid_bake(
     {
         let existing = Sequence::open(dir).map_err(fluid_error)?;
         if existing.recipe != sequence.recipe
+            || existing.auto_material != sequence.auto_material
             || existing.binding != sequence.binding
             || !existing.layers.keys().eq(sequence.layers.keys())
         {
@@ -453,6 +516,17 @@ pub fn run_gpu_fluid_bake(
     let mut mesh_ms = 0.0f64;
     let mut peak_particles = 0u32;
     let mut peak_whitewater = 0u32;
+    let mut speed_peak = 0f32;
+    let mut speed_clamps = 0u64;
+    let mut cfl_limited = 0u32;
+    let mut dry_steps = 0u64;
+    let mut dry_frames = 0u64;
+    let mut rejected = 0u64;
+    let mut initial_volume = None;
+    let mut last_volume = None;
+    let mut worst_drift = 0.0_f64;
+    let mut oldest_drop = 0.0_f32;
+    let mut spray_samples = 0usize;
     let mut peak_bricks = 0u32;
     let mut max_temp_k = 0.0f32;
     let mut surface_frames = 0u32;
@@ -466,11 +540,26 @@ pub fn run_gpu_fluid_bake(
         if super::jobs::is_cancelled() {
             return Err(fluid_error(FluidError::Cancelled));
         }
+        if !allow_overlap
+            && let Some(issue) = session.moving_source_overlap().map_err(fluid_error)?
+        {
+            return Err(validation(
+                format!("[{}] {}", issue.code, issue.message),
+                issue.fix_hint,
+            ));
+        }
         let telemetry = session.step_frame().map_err(fluid_error)?;
         if let Some(liquid) = &telemetry.liquid {
             step_ms += liquid.step_ms;
             peak_particles = peak_particles.max(liquid.particle_count);
             peak_whitewater = peak_whitewater.max(liquid.whitewater_count);
+            speed_peak = speed_peak.max(liquid.max_speed);
+            speed_clamps += u64::from(liquid.primary_speed_clamps);
+            cfl_limited += u32::from(liquid.requested_substeps > liquid.substeps);
+            if witness.is_some_and(|w| i64::from(step) + origin <= i64::from(w.through)) {
+                dry_steps += u64::from(liquid.substeps);
+            }
+            rejected += u64::from(liquid.whitewater_rejected);
         }
         if let Some(gas) = &telemetry.gas {
             step_ms += gas.step_ms;
@@ -494,15 +583,30 @@ pub fn run_gpu_fluid_bake(
             };
             let mesh = &surface.mesh;
             mesh_ms += mesh.extract_ms;
-            if mesh.is_empty() {
+            if mesh.positions.is_empty() {
                 continue;
             }
             *live_counts.entry(layer).or_default() += 1;
             if layer == Layer::Liquid {
+                if witness.is_some_and(|w| frame <= w.through) {
+                    dry_frames += 1;
+                }
+                let v = mesh.signed_volume();
+                let first = *initial_volume.get_or_insert(v);
+                if first > 0.0 {
+                    worst_drift = worst_drift.max((v / first - 1.0).abs());
+                }
+                last_volume = Some(v);
                 surface_frames += 1;
                 vertices = mesh.vertex_count();
                 triangles = mesh.triangle_count();
                 overflow |= mesh.vertex_overflow || mesh.triangle_overflow;
+            }
+            if layer == Layer::Spray {
+                spray_samples += mesh.vertex_count();
+                if let Some((_, age)) = surface.scalars.iter().find(|(name, _)| *name == "age") {
+                    oldest_drop = age.iter().copied().fold(oldest_drop, f32::max);
+                }
             }
             if playback == Playback::Last {
                 final_surfaces.insert(layer, surface);
@@ -514,7 +618,7 @@ pub fn run_gpu_fluid_bake(
     drop(session);
     drop(slot);
 
-    if mode == SolverMode::Liquid && layers == [Layer::Liquid] && surface_frames == 0 {
+    if mode == SolverMode::Liquid && layers.contains(&Layer::Liquid) && live_counts.is_empty() {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
             format!(
@@ -544,9 +648,13 @@ pub fn run_gpu_fluid_bake(
             &output_object,
             &materials,
         )?,
-        Playback::Last if !final_surfaces.is_empty() => {
-            playback::last(engine, &output_object, final_surfaces, &materials)?
-        }
+        Playback::Last if !final_surfaces.is_empty() => playback::last(
+            engine,
+            &sequence,
+            &output_object,
+            final_surfaces,
+            &materials,
+        )?,
         _ => vec![],
     };
     let publish_ms = round_ms(publish_start.elapsed().as_secs_f64() * 1000.0);
@@ -580,6 +688,17 @@ pub fn run_gpu_fluid_bake(
         "colliders": collider_count,
         "output_object": output_object,
         "playback": playback,
+        "auto_material": auto_material,
+        "look": sequence.look,
+        "voxel_mm": voxel_mm,
+        "surface_mm": surface_mm,
+        "dry_witness": witness.map(|w| json!({
+            "through": w.through,
+            "substeps_checked": dry_steps,
+            "meshes_checked": dry_frames,
+            "status": "dry",
+        })),
+        "warnings": warning.iter().collect::<Vec<_>>(),
         "collection": (playback == Playback::Keyed).then_some(&output_object),
         "publish_ms": publish_ms, "steps": steps,
         "sequence_dir": root, "manifest": root.map(|d| d.join(MANIFEST)),
@@ -590,6 +709,9 @@ pub fn run_gpu_fluid_bake(
             "vertices": vertices,
             "triangles": triangles,
             "overflow": overflow,
+            "first_volume_m3": initial_volume,
+            "last_volume_m3": last_volume,
+            "max_abs_change_percent": 100.0 * worst_drift,
             "avg_ms": mesh_ms / frames,
         },
         "vdb": vdb_dir.as_ref().filter(|_| sequence.layers.contains_key(&Layer::Vdb)).map(|dir| json!({
@@ -607,6 +729,12 @@ pub fn run_gpu_fluid_bake(
         "liquid": {
             "particles_peak": peak_particles,
             "whitewater_peak": peak_whitewater,
+            "max_speed_m_s": speed_peak,
+            "primary_speed_clamps": speed_clamps,
+            "cfl_limited_frames": cfl_limited,
+            "rejected_births": rejected,
+            "spray_samples": spray_samples,
+            "oldest_spray_s": oldest_drop,
         },
         "gas": {
             "active_bricks_peak": peak_bricks,
@@ -695,13 +823,17 @@ fn frame_window(frame_start: i64, frame_end: i64) -> Result<(u32, u32), CommandE
 /// 12`) would never match. Shifting the window down by the range's first frame makes it
 /// mean scene frames again; a window that had already closed before the range emits on
 /// no frame at all, which `false` reports so the caller can disable the emitter.
-fn shift_window(start_frame: &mut u32, end_frame: &mut Option<u32>, frame_start: u32) -> bool {
-    if end_frame.is_some_and(|end| end < frame_start) {
+fn shift_window(start_frame: &mut u32, end_frame: &mut Option<u32>, frame_start: i64) -> bool {
+    if end_frame.is_some_and(|end| i64::from(end) < frame_start) {
         return false;
     }
-    *start_frame = start_frame.saturating_sub(frame_start);
+    // Zero is the source sentinel for a fill at the start of preroll.
+    let step = |frame: u32| (i64::from(frame) - frame_start).clamp(0, i64::from(u32::MAX)) as u32;
+    if *start_frame != 0 {
+        *start_frame = step(*start_frame);
+    }
     if let Some(end) = end_frame {
-        *end = end.saturating_sub(frame_start);
+        *end = step(*end);
     }
     true
 }
@@ -735,10 +867,70 @@ fn gpu_fluid_plan(
     let Some(map) = params.as_object() else {
         return Err(validation(
             "'gpu_fluid' must be an object",
-            "Pass gpu_fluid: {\"mode\": \"liquid\", \"preset\": \"arterial_blood\", \"resolution\": [64, 64, 64]} or omit it.",
+            "Pass gpu_fluid: {\"mode\": \"liquid\", \"preset\": \"arterial_blood\", \"resolution\": [80, 80, 80]} or omit it.",
         ));
     };
 
+    // A misspelled control must not run a full bake on the default
+    // physics. The script wrapper has already stripped its clock fields.
+    const KEYS: &[&str] = &[
+        "scenario",
+        "scene",
+        "mode",
+        "preset",
+        "resolution",
+        "domain_min",
+        "domain_max",
+        "gravity",
+        "fps",
+        "max_particles",
+        "max_substeps",
+        "pressure_iters",
+        "flip_ratio",
+        "viscosity",
+        "surface_tension",
+        "dry_witness",
+        "memory_budget",
+        "boundaries",
+        "whitewater",
+        "meshing",
+        "emitters",
+        "gas_emitters",
+        "colliders",
+        "thin_film",
+        "shallow_water",
+        "output_object",
+        "vdb_dir",
+        "bfluid_dir",
+        "sequence_dir",
+        "include_velocity",
+        "allow_overlap",
+        "allow_coarse",
+        "format",
+        "layers",
+        "preroll",
+        "stride",
+        "playback",
+        "materials",
+        "auto_material",
+        "receivers",
+        "overwrite",
+    ];
+    if let Some(field) = map.keys().find(|key| !KEYS.contains(&key.as_str())) {
+        return Err(validation(
+            format!("Unknown gpu_fluid.{field}"),
+            format!(
+                "Use one of: {}. Set the frame range outside gpu_fluid.",
+                KEYS.join(", ")
+            ),
+        ));
+    }
+    if get(map, "scenario").is_some() && get(map, "scene").is_some() {
+        return Err(validation(
+            "Conflicting gpu_fluid.scenario and gpu_fluid.scene",
+            "Use scenario alone to select a preset scene.",
+        ));
+    }
     let scene = match get(map, "scenario").or_else(|| get(map, "scene")) {
         None => None,
         Some(Value::String(raw)) => Some(Scene::parse(raw).ok_or_else(|| {
@@ -791,7 +983,11 @@ fn gpu_fluid_plan(
     let mut shallow_water: Option<ba_fluid_gpu::shallow_water::ShallowWaterConfig> = None;
     match scene {
         None => {
-            domain.resolution = DEFAULT_RESOLUTION;
+            domain.resolution = if mode == SolverMode::Gas {
+                [64; 3]
+            } else {
+                DEFAULT_RESOLUTION
+            };
             domain.boundaries = match mode {
                 SolverMode::Liquid => BoundaryMask::all_closed(),
                 SolverMode::Gas => BoundaryMask::open_sides_and_top(),
@@ -889,6 +1085,41 @@ fn gpu_fluid_plan(
         domain.liquid.max_particles = count(value, "max_particles")?;
     }
 
+    if let Some(value) = get(map, "max_substeps") {
+        domain.max_substeps = count(value, "max_substeps")?;
+    }
+    if let Some(value) = get(map, "pressure_iters") {
+        domain.liquid.pressure_iters = count(value, "pressure_iters")?;
+    }
+    if let Some(value) = get(map, "flip_ratio") {
+        domain.liquid.flip_ratio = number(value, "flip_ratio")?;
+    }
+    if let Some(value) = get(map, "viscosity") {
+        domain.liquid.viscosity = number(value, "viscosity")?;
+    }
+    if let Some(value) = get(map, "surface_tension") {
+        domain.liquid.surface_tension = number(value, "surface_tension")?;
+    }
+    domain.dry_witness = option(map, "dry_witness")?;
+    if let Some(value) = option(map, "memory_budget")? {
+        domain.memory_budget = value;
+    }
+    if let Some(value) = option(map, "boundaries")? {
+        domain.boundaries = value;
+    }
+    if let Some(mut config) = configure_patch(map, "whitewater", Some(domain.liquid.whitewater))? {
+        if get(map, "whitewater").and_then(Value::as_bool) == Some(true) {
+            config.enabled = true;
+        }
+        domain.liquid.whitewater = config;
+    } else {
+        domain.liquid.whitewater.enabled = false;
+    }
+    if let Some(config) = configure_patch(map, "meshing", Some(domain.meshing))? {
+        domain.meshing = config;
+    } else {
+        domain.meshing.enabled = false;
+    }
     if let Some(value) = get(map, "emitters") {
         liquid = liquid_emitters(value)?;
     }
@@ -967,7 +1198,7 @@ fn configure_patch<T: Default + serde::Serialize + DeserializeOwned>(
             serde_json::from_value(fields).map(Some).map_err(|e| {
                 validation(
                     format!("Invalid {key}: {e}"),
-                    "Pass true, false, or supported 2D solver fields.",
+                    "Pass true, false, or supported solver fields.",
                 )
             })
         }
@@ -1118,12 +1349,15 @@ fn finish_plan(
         thin_film,
         shallow_water,
         allow_overlap,
+        allow_coarse: option(map, "allow_coarse")?.unwrap_or(false),
         output_object,
         vdb_dir,
         bfluid_dir,
         output,
         playback,
         materials: option(map, "materials")?.unwrap_or_default(),
+        auto_material: option(map, "auto_material")?.unwrap_or(true),
+        receivers: option(map, "receivers")?.unwrap_or_default(),
     })
 }
 
@@ -1482,7 +1716,7 @@ fn resolution(value: &Value) -> Result<[u32; 3], CommandError> {
                 "'resolution' must hold exactly 3 integers, got {}",
                 items.len()
             ),
-            "Pass resolution: [nx, ny, nz], e.g. [64, 64, 64].",
+            "Pass resolution: [nx, ny, nz], e.g. [80, 80, 80].",
         ));
     }
     let mut out = [0u32; 3];
@@ -1493,7 +1727,7 @@ fn resolution(value: &Value) -> Result<[u32; 3], CommandError> {
                 format!(
                     "resolution[{axis}]={dimension} must be in {MIN_GRID_RES}..={MAX_GRID_RES}"
                 ),
-                "Each axis is a multiple of 8 between 8 and 512, e.g. [64, 64, 64].",
+                "Choose each grid dimension between 8 and 512, e.g. [80, 80, 80].",
             ));
         }
         out[axis] = dimension;
@@ -1641,10 +1875,11 @@ mod tests {
     }
 
     #[test]
-    fn omitted_gpu_fluid_is_a_64_cube_arterial_blood_bake() {
+    fn omitted_gpu_fluid_defaults_to_a_resolved_arterial_blood_bake() {
         let plan = plan(Value::Null).unwrap();
         assert_eq!(plan.domain.mode, SolverMode::Liquid);
         assert_eq!(plan.domain.resolution, DEFAULT_RESOLUTION);
+        assert!(plan.domain.resolution_warning().is_none());
         assert_eq!(plan.domain.liquid.preset, LiquidPreset::ArterialBlood);
         assert_eq!(plan.domain.boundaries, BoundaryMask::all_closed());
         assert_eq!(plan.domain.fps, 24.0);
@@ -1908,6 +2143,11 @@ mod tests {
         assert!(shift_window(&mut start, &mut end, 12));
         assert_eq!((start, end), (0, Some(0)));
 
+        let mut start = 10;
+        let mut end = Some(11);
+        assert!(shift_window(&mut start, &mut end, -9));
+        assert_eq!((start, end), (19, Some(20)));
+
         // A window that had already closed before the range emits on nothing.
         let mut start = 2u32;
         let mut end = Some(5u32);
@@ -1933,6 +2173,10 @@ mod tests {
         for invalid in [
             json!({"layers":["rivulets"]}),
             json!({"thin_film":{"viscosyty":0.07}}),
+            json!({"meshing":{"surface_scal":2}}),
+            json!({"whitewater":{"life_time":1.0}}),
+            json!({"presure_iters":30}),
+            json!({"scene":"lake_splash","scenario":"fireball"}),
             json!({"playback":"movie"}),
         ] {
             assert_eq!(validation_error(invalid).code, ErrorCode::ValidationError);

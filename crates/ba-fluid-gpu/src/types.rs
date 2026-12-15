@@ -17,7 +17,7 @@ pub struct GpuParticle {
     pub c0_wet: [f32; 4],
     /// `xyz` = APIC matrix `C` row 1, `w` = particle age (seconds).
     pub c1_age: [f32; 4],
-    /// `xyz` = APIC matrix `C` row 2, `w` = flags bitcast (`u32`: bit0=active, bit1=stuck).
+    /// `xyz` = APIC matrix `C` row 2, `w` = flags bitcast (`u32`: bit0=active, bit1=stuck, bit2=spawn, 3..18=emission phase).
     pub c2_flags: [f32; 4],
 }
 
@@ -29,11 +29,11 @@ pub struct GpuWhitewater {
     pub pos_life: [f32; 4],
     /// `xyz` = velocity (m/s), `w` = kind (0.0=spray, 1.0=foam, 2.0=bubble).
     pub vel_kind: [f32; 4],
-    /// `x` = radius (m), `y` = initial lifetime (s), `z` = foam density, `w` = pad.
+    /// `x` = radius (m), `y` = initial lifetime (s), `z` = birth time (s), `w` = stable pool slot.
     pub meta: [f32; 4],
 }
 
-/// Uniform parameters for Liquid P2G, Grid Update, Pressure, G2P, and Whitewater (192 bytes).
+/// Uniform parameters for Liquid P2G, Grid Update, Pressure, G2P, and Whitewater (224 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct GpuSimParams {
@@ -59,8 +59,11 @@ pub struct GpuSimParams {
     pub force_field: [f32; 4],
     /// `boundary_mask, substep_index, frame_index, max_particles`.
     pub bounds_flags: [u32; 4],
-    /// `time_s, sor_omega, adhesion_yield_stress, fixed_point_scale`.
+    /// `time_s, sor_omega, adhesion_yield_stress, secondary_lifetime_s`.
     pub extra: [f32; 4],
+    /// Downstream dry witness; min.w enables checking this substep.
+    pub witness_min: [f32; 4],
+    pub witness_max: [f32; 4],
 }
 
 /// Uniform parameters for EmberGen-class Gas/Smoke/Fire compute passes (160 bytes).
@@ -103,7 +106,7 @@ pub struct GpuGasEmitter {
     pub fields: [f32; 4],
 }
 
-/// Analytic collider primitive for GPU narrow-band SDF & moving-wall velocity voxelization (80 bytes).
+/// Analytic collider primitive for GPU narrow-band SDF & moving-wall velocity voxelization (128 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct GpuColliderPrim {
@@ -117,9 +120,15 @@ pub struct GpuColliderPrim {
     pub vel_lin: [f32; 4],
     /// `xyz` = angular velocity (rad/s), `w` = friction override (<0 uses domain default).
     pub vel_ang_adh: [f32; 4],
+    /// Substep endpoint rotation (unit quaternion, xyzw).
+    pub rotation: [f32; 4],
+    /// World-space pivot at rest.
+    pub pivot: [f32; 4],
+    /// Translation of the pivot at the substep end, metres.
+    pub translation: [f32; 4],
 }
 
-/// Uniform parameters for GPU Anisotropic PCA SDF + Narrow-Band Smoothing + Marching Cubes (64 bytes).
+/// Uniform parameters for GPU Anisotropic PCA SDF + Narrow-Band Smoothing + Marching Cubes (80 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct GpuSurfaceParams {
@@ -131,6 +140,8 @@ pub struct GpuSurfaceParams {
     pub kernel: [f32; 4],
     /// `max_vertices, max_triangles, use_anisotropic (0/1), pass_index`.
     pub caps: [u32; 4],
+    /// Surface page table dimensions, page count and capacity.
+    pub band: [u32; 4],
 }
 
 /// Extracted fluid surface mesh vertex with smooth normal and motion-blur velocity (48 bytes).
@@ -169,7 +180,9 @@ pub struct GpuSparseParams {
     pub domain_min_inv_dx: [f32; 4],
 }
 
-/// GPU atomic counters for Marching Cubes & whitewater overflow-safe readback (32 bytes).
+/// GPU atomic counters (32 bytes). MC and liquid own separate buffers.
+/// Liquid reuses the first three lanes for rejected births and primary /
+/// secondary substep hits inside the optional dry witness.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct GpuCounters {
@@ -217,7 +230,7 @@ pub struct GpuColliderParams {
     pub grid_dims: [u32; 4],
     /// `min_x, min_y, min_z, dx`.
     pub domain_min_dx: [f32; 4],
-    /// `preserve_base_sdf (0/1), pad, pad, pad`.
+    /// `preserve_base_sdf, primitive_offset, sweep_distance_bits, chart_count`.
     pub flags: [u32; 4],
 }
 
@@ -226,17 +239,17 @@ const _: () = assert!(std::mem::size_of::<GpuSortParams>() == 48);
 const _: () = assert!(std::mem::size_of::<GpuColliderParams>() == 48);
 
 /// Fixed-point momentum scaling constants shared between Rust and `liquid_p2g.wgsl` / `liquid_grid_update.wgsl`.
-pub const FIXED_POINT_MASS_SCALE: f32 = 65_536.0;
+pub const FIXED_POINT_MASS_SCALE: f32 = 262_144.0;
 pub const FIXED_POINT_VEL_SCALE: f32 = 4_096.0;
 
 // Compile-time WGSL 16-byte alignment & exact size assertions.
 const _: () = assert!(std::mem::size_of::<GpuParticle>() == 80);
 const _: () = assert!(std::mem::size_of::<GpuWhitewater>() == 48);
-const _: () = assert!(std::mem::size_of::<GpuSimParams>() == 192);
+const _: () = assert!(std::mem::size_of::<GpuSimParams>() == 224);
 const _: () = assert!(std::mem::size_of::<GpuGasParams>() == 160);
 const _: () = assert!(std::mem::size_of::<GpuGasEmitter>() == 64);
-const _: () = assert!(std::mem::size_of::<GpuColliderPrim>() == 80);
-const _: () = assert!(std::mem::size_of::<GpuSurfaceParams>() == 64);
+const _: () = assert!(std::mem::size_of::<GpuColliderPrim>() == 128);
+const _: () = assert!(std::mem::size_of::<GpuSurfaceParams>() == 80);
 const _: () = assert!(std::mem::size_of::<GpuMeshVertex>() == 48);
 const _: () = assert!(std::mem::size_of::<GpuDispatchArgs>() == 16);
 const _: () = assert!(std::mem::size_of::<GpuSparseParams>() == 64);

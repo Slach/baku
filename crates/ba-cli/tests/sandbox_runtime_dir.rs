@@ -1,7 +1,7 @@
 //! In a sandbox the default runtime folder (~/.baku) may be read-only, or a deep BAKU_RUNTIME_DIR may
 //! make a session's socket path too long for the platform. Both errors give the one hint that gets
 //! out (BAKU_RUNTIME_DIR, ba_protocol::platform::RUNTIME_DIR_HINT) with their usual code; with a
-//! short writable BAKU_RUNTIME_DIR the session starts.
+//! short writable BAKU_RUNTIME_DIR the session starts unless the sandbox also denies socket bind.
 
 #![cfg(unix)]
 
@@ -18,7 +18,12 @@ struct Scratch {
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let dir = ba_test_support::test_root().join(format!("ba-sbx-{tag}-{}", std::process::id()));
+        let mut root = std::env::temp_dir();
+        // Leave room for the scratch name and socket on hosts with a deep TMPDIR.
+        if root.as_os_str().len() > 50 {
+            root = ba_test_support::test_root();
+        }
+        let dir = root.join(format!("ba-sbx-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self { dir, runtime: None }
@@ -113,4 +118,73 @@ fn a_short_writable_runtime_dir_works() {
     s.runtime = Some(runtime.clone());
     let reply = ping(&runtime, &s.dir.join("config.json"));
     assert_eq!(reply["pong"], true, "{reply}");
+}
+
+/// Exercise the real boot log reader and CLI JSON mapping without requiring a particular
+/// GPU, OS error number, or sandbox policy on the host.
+fn failed_boot(stage: &str, log: &str) -> Value {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Scratch::new(stage);
+    let daemon = s.dir.join("ba-daemon");
+    std::fs::write(
+        &daemon,
+        "#!/bin/sh\nprintf '%s\\n' \"$BOOT_LOG\" >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ba"))
+        .args(["--session", "w-sbx", "daemon", "start"])
+        .env_clear()
+        .env("HOME", &s.dir)
+        .env("BAKU_RUNTIME_DIR", s.dir.join("rt"))
+        .env("BAKU_DAEMON_BIN", daemon)
+        .env("BAKU_GPU", "1")
+        .env("BOOT_LOG", log)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let reply: Value =
+        serde_json::from_slice(&output.stderr).unwrap_or_else(|_| panic!("{output:?}"));
+    let error = &reply["error"];
+    assert_eq!(error["code"], "CONNECTION_ERROR", "{reply}");
+    assert_eq!(error["details"]["stage"], stage, "{reply}");
+    assert!(error["details"]["pid"].is_number(), "{reply}");
+    assert!(error["details"]["log_file"].is_string(), "{reply}");
+    error.clone()
+}
+
+#[test]
+fn denied_socket_bind_takes_precedence_over_an_earlier_metal_warning() {
+    let error = failed_boot(
+        "socket",
+        "[ba-daemon] boot: blender\nNo Metal devices found\n[ba-daemon] boot: socket\ndaemon error: cannot bind /tmp/baku/sockets/w-sbx.sock: Operation not permitted (os error 1)",
+    );
+    let hint = error["fix_hint"].as_str().unwrap();
+    assert!(
+        hint.contains("Unix socket") && hint.contains("BAKU_RUNTIME_DIR=/tmp/baku"),
+        "{error}"
+    );
+    assert!(hint.contains("sandbox") && !hint.contains("GPU"), "{error}");
+    assert_eq!(error["details"]["cause"], "socket_bind_denied");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("Operation not permitted")
+    );
+}
+
+#[test]
+fn unavailable_metal_device_suggests_cpu_instead_of_moving_the_socket() {
+    let error = failed_boot(
+        "devices",
+        "[ba-daemon] boot: devices\ndaemon error: No Metal devices found",
+    );
+    let hint = error["fix_hint"].as_str().unwrap();
+    assert!(
+        hint.contains("Metal") && hint.contains("BAKU_GPU=0"),
+        "{error}"
+    );
+    assert!(!hint.contains("BAKU_RUNTIME_DIR"), "{error}");
+    assert_eq!(error["details"]["cause"], "gpu_unavailable");
 }

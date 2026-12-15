@@ -370,7 +370,9 @@ fn sequence(obj: &mut Map<String, Value>, params: &Value) {
     {
         obj.remove("gpu_wait_ms");
     }
-    if obj.len() < before {
+    // A GPU worker can already have compacted this result. Build the detail
+    // call from the submitter's params so it keeps the user's strict_warnings.
+    if obj.len() < before || obj.contains_key("more") {
         more(
             obj,
             "the per-frame rows (frame, path, luminance) and the per-chunk timings",

@@ -130,6 +130,15 @@ fn runtime_dir_error(op: &str, path: &Path, error: impl std::fmt::Display) -> St
     )
 }
 
+fn socket_bind_error(path: &Path, error: std::io::Error) -> String {
+    let message = format!("cannot bind {}: {error}", path.display());
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        format!("{message}. {}", boot::SOCKET_BIND_DENIED_HINT)
+    } else {
+        message
+    }
+}
+
 /// Bind the session's socket. The caller holds the session's life lock, which makes it the owner
 /// of the path: whatever a gone daemon left there is removed. On Unix the socket and its folder
 /// are made owner-only (0700 / 0600); on Windows the per-user runtime folder's ACL is the outer
@@ -151,8 +160,7 @@ fn bind_socket(path: &Path) -> Result<(transport::Listener, (u64, u64)), String>
         }
         _ => {}
     }
-    let listener =
-        transport::bind(path).map_err(|e| format!("cannot bind {}: {}", path.display(), e))?;
+    let listener = transport::bind(path).map_err(|e| socket_bind_error(path, e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -617,6 +625,25 @@ pub fn renamed_env_notice(names: impl IntoIterator<Item = String>) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_bind_denial_explains_sandbox_even_with_a_short_path() {
+        let path = Path::new("/tmp/baku/sockets/default.sock");
+        for code in [libc::EPERM, libc::EACCES] {
+            let error = std::io::Error::from_raw_os_error(code);
+            let original = format!("cannot bind {}: {error}", path.display());
+            let message = socket_bind_error(path, error);
+            assert!(message.contains(&original), "{message}");
+            assert!(
+                message.contains("Unix socket") && message.contains("sandbox"),
+                "{message}"
+            );
+            assert!(message.contains("BAKU_RUNTIME_DIR=/tmp/baku"), "{message}");
+        }
+        let conflict = socket_bind_error(path, std::io::ErrorKind::AddrInUse.into());
+        assert!(!conflict.contains("sandbox"), "{conflict}");
+    }
 
     #[test]
     fn shader_cache_env_points_every_cache_at_the_root_and_bounds_the_driver() {

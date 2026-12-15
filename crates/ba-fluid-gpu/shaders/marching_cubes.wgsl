@@ -1,24 +1,17 @@
-// ============================================================================
-// marching_cubes.wgsl (V2 — Canonical Edge Orientation & Exact Grid Edge ID
-// Packing for Guaranteed 0-Open-Loop Watertight Indexed Meshes!)
-//
-// Standalone WGSL 1.0 compute shader (portable: Vulkan / Metal / DX12)
-//   Pass 1: classify_active_cells -> compacts active MC cells + cube masks
-//   Pass 2: extract_triangles     -> canonical edge order + exact grid edge ID
-//                                    packed in out_vertices[vi].pos.w + smooth
-//                                    SDF-gradient normals + trilinear velocity
-// ============================================================================
+// V3 indexed Marching Cubes. Standalone WGSL (Vulkan, Metal, DX12).
+// Classify + generate each crossing edge once; emit only indices in
+// the indirect pass over the compact active-cell list.
 
 struct GpuSurfaceParams {
   grid_dims: vec4<u32>,      // nx, ny, nz, active_cell_capacity
   domain_min_dx: vec4<f32>,  // min_x, min_y, min_z, dx
   kernel: vec4<f32>,        // iso_level, normal_eps_scale, vel_scale, reserved
   caps: vec4<u32>,          // max_vertices, max_triangles, max_cells, flags
+  band: vec4<u32>,
 };
 
 struct GpuMeshVertex {
-  pos: vec4<f32>,       // xyz world position, w = bitcast<f32>(0x20000000 | canonical_edge_id)
-  normal: vec4<f32>,    // xyz unit outward SDF-gradient normal, w = 0.0
+  pos: vec4<f32>,       // xyz world, w = near obstacle
   velocity: vec4<f32>,  // xyz world velocity (motion blur), w = 0.0
 };
 
@@ -31,24 +24,21 @@ struct GpuMeshVertex {
 @group(0) @binding(6) var<storage, read_write> out_indices: array<u32>;
 @group(0) @binding(7) var<storage, read_write> counters: array<atomic<u32>>;
 
-// Tag bit 29 marks a valid canonical grid edge ID in pos.w (bits 30..31 = 0 -> never NaN/Inf).
-const EDGE_ID_TAG: u32 = 0x20000000u;
+@group(0) @binding(8) var<storage, read_write> edge_slots: array<u32>;
+
+fn header() -> u32 {
+  return select(0u, 1u + params.band.z + params.band.w, params.band.z != 0u);
+}
 
 fn cell_index(x: u32, y: u32, z: u32) -> u32 {
-  let nx = params.grid_dims.x;
-  let ny = params.grid_dims.y;
-  return x + y * nx + z * nx * ny;
+  if (params.band.z == 0u) { return x + params.grid_dims.x * (y + params.grid_dims.y * z); }
+  let page = edge_slots[1u + x / 8u + params.band.x * (y / 8u + params.band.y * (z / 8u))];
+  return 512u * page + (x & 7u) + 8u * (y & 7u) + 64u * (z & 7u);
 }
 
 fn node_world(x: u32, y: u32, z: u32) -> vec3<f32> {
   let d = params.domain_min_dx;
   return d.xyz + (vec3<f32>(f32(x), f32(y), f32(z)) + vec3<f32>(0.5)) * d.w;
-}
-
-fn world_to_grid(p: vec3<f32>) -> vec3<f32> {
-  let d = params.domain_min_dx;
-  let dx = max(d.w, 1e-9);
-  return (p - d.xyz) / dx - vec3<f32>(0.5, 0.5, 0.5);
 }
 
 fn corner_offset(c: u32) -> vec3<u32> {
@@ -88,60 +78,28 @@ fn field_at(ix: u32, iy: u32, iz: u32) -> f32 {
   return sdf_field[min(cell_index(ix, iy, iz), n - 1u)];
 }
 
-fn vel_node(ix: u32, iy: u32, iz: u32) -> vec3<f32> {
-  let n = arrayLength(&surf_vel);
-  if (n == 0u) { return vec3<f32>(0.0, 0.0, 0.0); }
-  return surf_vel[min(cell_index(ix, iy, iz), n - 1u)].xyz;
-}
-
-fn sample_sdf(p: vec3<f32>) -> f32 {
-  let nx = params.grid_dims.x;
-  let ny = params.grid_dims.y;
-  let nz = params.grid_dims.z;
-  if (nx < 2u || ny < 2u || nz < 2u) { return field_at(0u, 0u, 0u); }
-
-  let imax = vec3<u32>(nx - 1u, ny - 1u, nz - 1u);
-  let g = world_to_grid(p);
-  let gc = clamp(g, vec3<f32>(0.0), vec3<f32>(f32(imax.x), f32(imax.y), f32(imax.z)));
-
-  let i0 = min(vec3<u32>(gc), imax);
-  let i1 = min(i0 + vec3<u32>(1u, 1u, 1u), imax);
-  let f = gc - vec3<f32>(f32(i0.x), f32(i0.y), f32(i0.z));
-
-  let c00 = mix(field_at(i0.x, i0.y, i0.z), field_at(i1.x, i0.y, i0.z), f.x);
-  let c10 = mix(field_at(i0.x, i1.y, i0.z), field_at(i1.x, i1.y, i0.z), f.x);
-  let c01 = mix(field_at(i0.x, i0.y, i1.z), field_at(i1.x, i0.y, i1.z), f.x);
-  let c11 = mix(field_at(i0.x, i1.y, i1.z), field_at(i1.x, i1.y, i1.z), f.x);
-  return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
-}
-
-fn sample_vel(p: vec3<f32>) -> vec3<f32> {
-  let nx = params.grid_dims.x;
-  let ny = params.grid_dims.y;
-  let nz = params.grid_dims.z;
-  if (nx < 2u || ny < 2u || nz < 2u) { return vel_node(0u, 0u, 0u); }
-
-  let imax = vec3<u32>(nx - 1u, ny - 1u, nz - 1u);
-  let g = world_to_grid(p);
-  let gc = clamp(g, vec3<f32>(0.0), vec3<f32>(f32(imax.x), f32(imax.y), f32(imax.z)));
-
-  let i0 = min(vec3<u32>(gc), imax);
-  let i1 = min(i0 + vec3<u32>(1u, 1u, 1u), imax);
-  let f = gc - vec3<f32>(f32(i0.x), f32(i0.y), f32(i0.z));
-
-  let v00 = mix(vel_node(i0.x, i0.y, i0.z), vel_node(i1.x, i0.y, i0.z), f.x);
-  let v10 = mix(vel_node(i0.x, i1.y, i0.z), vel_node(i1.x, i1.y, i0.z), f.x);
-  let v01 = mix(vel_node(i0.x, i0.y, i1.z), vel_node(i1.x, i0.y, i1.z), f.x);
-  let v11 = mix(vel_node(i0.x, i1.y, i1.z), vel_node(i1.x, i1.y, i1.z), f.x);
-  return mix(mix(v00, v10, f.y), mix(v01, v11, f.y), f.z);
-}
-
-fn sdf_gradient(p: vec3<f32>) -> vec3<f32> {
-  let h = max(params.domain_min_dx.w * max(params.kernel.y, 0.25), 1e-6);
-  let gx = sample_sdf(p + vec3<f32>(h, 0.0, 0.0)) - sample_sdf(p - vec3<f32>(h, 0.0, 0.0));
-  let gy = sample_sdf(p + vec3<f32>(0.0, h, 0.0)) - sample_sdf(p - vec3<f32>(0.0, h, 0.0));
-  let gz = sample_sdf(p + vec3<f32>(0.0, 0.0, h)) - sample_sdf(p - vec3<f32>(0.0, 0.0, h));
-  return vec3<f32>(gx, gy, gz) / (2.0 * h);
+// Unique owner is the cube at the lower lattice endpoint. Every crossing
+// edge has such a cube: the outermost ring is strictly positive. The splat
+// scratch becomes a dense 3-index edge table after filtering, with no
+// hash, compare-exchange loop, CPU welding, or extra allocation.
+fn emit_vertex(a: vec3<u32>, axis: u32) {
+  let b = a + vec3<u32>(vec3<u32>(0u, 1u, 2u) == vec3<u32>(axis));
+  let lo = cell_index(a.x, a.y, a.z);
+  let hi = cell_index(b.x, b.y, b.z);
+  let fa = sdf_field[lo];
+  let fb = sdf_field[hi];
+  let t = clamp(fa / (fa - fb), 1e-4, 0.9999);
+  let pos = mix(node_world(a.x, a.y, a.z), node_world(b.x, b.y, b.z), t);
+  let va = surf_vel[lo];
+  let vb = surf_vel[hi];
+  let blend = select(select(t, 0.0, abs(vb.w) < 1e-4), 1.0, abs(va.w) < 1e-4);
+  let near = select(0.0, 1.0, min(va.w, vb.w) < 0.0);
+  let vi = atomicAdd(&counters[0], 1u);
+  edge_slots[header() + lo * 3u + axis] = vi;
+  if (vi >= params.caps.x) { atomicOr(&counters[5], 2u); return; }
+  // Normals are rebuilt once after constrained filtering, never six
+  // trilinear gradient probes per duplicate triangle corner.
+  out_vertices[vi] = GpuMeshVertex(vec4<f32>(pos, near), vec4<f32>(mix(va.xyz, vb.xyz, blend), 0.0));
 }
 
 @compute @workgroup_size(128)
@@ -151,16 +109,29 @@ fn classify_active_cells(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
   let nz = params.grid_dims.z;
   if (nx < 2u || ny < 2u || nz < 2u) { return; }
 
-  let nxm = nx - 1u;
-  let nym = ny - 1u;
-  let nzm = nz - 1u;
-  let total = nxm * nym * nzm;
-  let linear = gid.x + gid.y * (nwg.x * 128u);
-  if (linear >= total) { return; }
-
-  let x = linear % nxm;
-  let y = (linear / nxm) % nym;
-  let z = linear / (nxm * nym);
+  let linear = gid.x + gid.y * nwg.x * 128u;
+  var p: vec3<u32>;
+  if (params.band.z == 0u) {
+    let mx = nx - 1u;
+    let my = ny - 1u;
+    if (linear >= mx * my * (nz - 1u)) { return; }
+    p = vec3<u32>(linear % mx, (linear / mx) % my, linear / (mx * my));
+  } else {
+    let live = edge_slots[0];
+    if (live > params.band.w) {
+      if (linear == 0u) { atomicOr(&counters[5], 8u); }
+      return;
+    }
+    let slot = linear / 512u;
+    if (slot == 0u || slot > live) { return; }
+    let id = edge_slots[params.band.z + slot];
+    let q = vec3<u32>(id % params.band.x, (id / params.band.x) % params.band.y, id / (params.band.x * params.band.y));
+    p = q * 8u + vec3<u32>(linear & 7u, (linear >> 3u) & 7u, (linear >> 6u) & 7u);
+    if (any(p + vec3<u32>(1u) >= params.grid_dims.xyz)) { return; }
+  }
+  let x = p.x;
+  let y = p.y;
+  let z = p.z;
 
   var mask = 0u;
   for (var i = 0u; i < 8u; i = i + 1u) {
@@ -171,17 +142,23 @@ fn classify_active_cells(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
   }
   if (mask == 0u || mask == 255u) { return; }
 
+  let delta = select(mask, ~mask, (mask & 1u) != 0u);
+  if ((delta & 2u) != 0u) { emit_vertex(p, 0u); }
+  if ((delta & 8u) != 0u) { emit_vertex(p, 1u); }
+  if ((delta & 16u) != 0u) { emit_vertex(p, 2u); }
+
   let s = atomicAdd(&counters[2], 1u);
   if (s < arrayLength(&active_cells)) {
-    active_cells[s] = vec2<u32>(cell_index(x, y, z), mask);
+    active_cells[s] = vec2<u32>(x + nx * (y + ny * z), mask);
   } else {
     atomicOr(&counters[5], 1u);
   }
 }
 
 @compute @workgroup_size(128)
-fn extract_triangles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let idx = gid.x + gid.y * (nwg.x * 128u);
+fn extract_triangles(@builtin(global_invocation_id) gid: vec3<u32>) {
+  // Use the indirect builder's row pitch; DX12 can report zero workgroups.
+  let idx = gid.x + gid.y * (65535u * 128u);
   let active_n = min(atomicLoad(&counters[2]), arrayLength(&active_cells));
   if (idx >= active_n) { return; }
 
@@ -212,102 +189,14 @@ fn extract_triangles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
   let tri_count = entries / 3u;
   if (tri_count == 0u) { return; }
 
-  let v_need = tri_count * 3u;
-  let max_v = min(params.caps.x, arrayLength(&out_vertices));
-  let max_t = min(params.caps.y, arrayLength(&out_indices) / 3u);
-
-  let t_base = atomicAdd(&counters[1], tri_count);
-  let v_base = t_base * 3u;
-
-  if (t_base >= max_t || v_base >= max_v) {
-    if (t_base >= max_t) { atomicOr(&counters[5], 4u); }
-    if (v_base >= max_v) { atomicOr(&counters[5], 2u); }
-    return;
-  }
-  if (t_base + tri_count > max_t) { atomicOr(&counters[5], 4u); }
-  if (v_base + v_need > max_v) { atomicOr(&counters[5], 2u); }
-
-  let emit_tris = min(tri_count, min(max_t - t_base, (max_v - v_base) / 3u));
-  if (emit_tris == 0u) { return; }
-  atomicMax(&counters[0], min(v_base + emit_tris * 3u, max_v));
-
-  let dx = max(params.domain_min_dx.w, 1e-9);
-
-  for (var tri = 0u; tri < emit_tris; tri = tri + 1u) {
-    var p_tri: array<vec4<f32>, 3>;
-    var v_tri: array<vec4<f32>, 3>;
-    var e_ids: array<u32, 3>;
-
-    for (var j = 0u; j < 3u; j = j + 1u) {
-      let raw = tri_table[row + tri * 3u + j];
-      let e = u32(max(raw, 0));
-      let ce = edge_canonical(e);
-
-      let oa = corner_offset(ce.x);
-      let ob = corner_offset(ce.y);
-      let axis = ce.z;
-
-      let ax = x + oa.x;
-      let ay = y + oa.y;
-      let az = z + oa.z;
-      let bx = x + ob.x;
-      let by = y + ob.y;
-      let bz = z + ob.z;
-
-      let fa = field_at(ax, ay, az);
-      let fb = field_at(bx, by, bz);
-
-      let pa = node_world(ax, ay, az);
-      let pb = node_world(bx, by, bz);
-
-      let denom = fa - fb;
-      var t = 0.5;
-      if (abs(denom) > 1e-12) { t = fa / denom; }
-      // Keep strictly away from 0.0/1.0 so vertices never collapse onto grid corners
-      t = clamp(t, 1e-4, 0.9999);
-
-      let p = mix(pa, pb, t);
-      // Exact canonical grid edge ID: unique across all 4 cubes sharing this edge!
-      let eid = (cell_index(ax, ay, az) * 3u + axis) | EDGE_ID_TAG;
-      e_ids[j] = eid;
-      p_tri[j] = vec4<f32>(p, bitcast<f32>(eid));
-      v_tri[j] = vec4<f32>(sample_vel(p), 0.0);
-    }
-
-    let p0 = p_tri[0].xyz;
-    let p1 = p_tri[1].xyz;
-    let p2 = p_tri[2].xyz;
-
-    var face_n = vec3<f32>(0.0, 0.0, 1.0);
-    let fn_raw = cross(p1 - p0, p2 - p0);
-    let fn_len = length(fn_raw);
-    if (fn_len > 1e-20) { face_n = fn_raw / fn_len; }
-
-    let centroid = (p0 + p1 + p2) * (1.0 / 3.0);
-    let cgrad = sdf_gradient(centroid);
-    let cgl = length(cgrad);
-    if (cgl > 1e-8) {
-      if (dot(face_n, cgrad) < 0.0) { face_n = -face_n; }
-    } else {
-      let epsn = max(dx * 0.5, 1e-6);
-      let so = sample_sdf(centroid + face_n * epsn) - sample_sdf(centroid - face_n * epsn);
-      if (so < 0.0) { face_n = -face_n; }
-    }
-
-    for (var j = 0u; j < 3u; j = j + 1u) {
-      let p = p_tri[j].xyz;
-      var normal = face_n;
-      let grad = sdf_gradient(p);
-      let gl = length(grad);
-      if (gl > 1e-8) { normal = grad / gl; }
-
-      let vi = v_base + tri * 3u + j;
-      out_vertices[vi] = GpuMeshVertex(
-        vec4<f32>(p, bitcast<f32>(e_ids[j])),
-        vec4<f32>(normal, 0.0),
-        vec4<f32>(v_tri[j].xyz, 0.0)
-      );
-      out_indices[(t_base + tri) * 3u + (2u - j)] = vi;
+  let base = atomicAdd(&counters[1], tri_count);
+  if (base + tri_count > params.caps.y) { atomicOr(&counters[5], 4u); }
+  for (var t = 0u; t < tri_count && base + t < params.caps.y; t++) {
+    for (var j = 0u; j < 3u; j++) {
+      let e = edge_canonical(u32(tri_table[row + 3u * t + j]));
+      let p = vec3<u32>(x, y, z) + corner_offset(e.x);
+      // The classic table points into the negative field. Reverse once.
+      out_indices[3u * (base + t) + 2u - j] = edge_slots[header() + cell_index(p.x, p.y, p.z) * 3u + e.z];
     }
   }
 }

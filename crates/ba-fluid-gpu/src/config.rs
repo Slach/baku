@@ -16,9 +16,9 @@ pub const BRICK_VOXELS: u32 = BRICK_DIM * BRICK_DIM * BRICK_DIM;
 ///
 /// Sum of the buffers `GpuLiquidSolver` allocates per cell (MAC staggered):
 /// fixed-point face momentum/mass (32 B), velocity (16 B), pre-force FLIP snapshot
-/// (16 B), frozen viscosity RHS (16 B), pressure (4 B), divergence (4 B),
-/// volumetric expansion (4 B), obstacle SDF (16 B) and obstacle surface velocity (16 B).
-pub const LIQUID_GRID_BYTES_PER_CELL: u64 = 128;
+/// (16 B), frozen viscosity RHS (16 B), pressure (4 B), cut-cell stencil
+/// (16 B), obstacle SDF (16 B) and obstacle surface velocity (16 B).
+pub const LIQUID_GRID_BYTES_PER_CELL: u64 = 132;
 
 /// Bytes of dense grid state a gas solver keeps resident for **one cell**.
 ///
@@ -68,6 +68,7 @@ pub enum GasPreset {
 
 /// Domain boundary behavior per face (`x_min`, `x_max`, `y_min`, `y_max`, `z_min`, `z_max`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoundaryMask {
     pub x_min_closed: bool,
     pub x_max_closed: bool,
@@ -281,7 +282,7 @@ pub struct LiquidConfig {
     pub yield_stress: f32,
     /// Surface tension coefficient (N/m: water 0.072, blood 0.058).
     pub surface_tension: f32,
-    /// APIC/FLIP blend factor (0.0 = pure APIC, 0.95 = FLIP-dominant; default 0.08 keeps crisp splashes with zero jitter).
+    /// APIC/FLIP blend factor (0.0 = pure APIC, 0.95 = FLIP-dominant; 1.0 = FLIP velocity increments).
     pub flip_ratio: f32,
     /// Number of Red-Black SOR pressure projection iterations per substep (0 disables grid pressure solve).
     pub pressure_iters: u32,
@@ -329,14 +330,15 @@ impl LiquidConfig {
                 preset,
                 rest_density: 1060.0,
                 bulk_modulus: 4500.0,
-                viscosity: 0.025,
-                shear_thinning_index: 0.78,
-                yield_stress: 0.4,
+                // High-shear bulk. Strong adhesion / yield belong to the wall film.
+                viscosity: 0.0045,
+                shear_thinning_index: 1.0,
+                yield_stress: 0.0,
                 surface_tension: 0.058,
-                flip_ratio: 0.08,
+                flip_ratio: 0.45,
                 pressure_iters: 24,
                 sor_omega: 1.72,
-                viscosity_iters: 4,
+                viscosity_iters: 1,
                 max_particles: 500_000,
                 enable_morton_sort: true,
                 adhesion: AdhesionConfig::arterial_blood(),
@@ -440,7 +442,7 @@ impl LiquidConfig {
 
 /// Secondary spray, foam & bubble particle configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WhitewaterConfig {
     pub enabled: bool,
     pub max_particles: u32,
@@ -672,18 +674,20 @@ impl GasConfig {
 
 /// GPU surface meshing (Anisotropic PCA SDF + Narrow-Band Smoothing + Marching Cubes) config.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MeshingConfig {
+    /// 1: base pitch; 2: sparse 8³ pages at half the pressure-grid pitch.
+    pub surface_scale: u32,
     pub enabled: bool,
     /// Enable Yu & Turk anisotropic PCA kernel for razor-thin liquid sheets (zero blobby metaballs).
     pub anisotropic: bool,
     /// Maximum eigenvalue aspect ratio `kr` for anisotropic kernels (default 4.0).
     pub anisotropic_kr: f32,
-    /// Particle splat radius in voxels (default 1.35).
+    /// Particle splat radius in voxels (default 1.5).
     pub particle_radius_voxels: f32,
-    /// Isosurface density/SDF threshold (default 0.35).
+    /// Nominal isodensity (0.48); bounded volume matching follows filtering.
     pub iso_level: f32,
-    /// Narrow-band SDF smoothing passes on GPU (default 2).
+    /// Narrow-band SDF smoothing passes on GPU (default 1).
     pub sdf_smoothing_iters: u32,
     /// Post-extraction Taubin volume-preserving mesh smoothing iterations (default 1).
     pub taubin_iters: u32,
@@ -698,12 +702,13 @@ pub struct MeshingConfig {
 impl Default for MeshingConfig {
     fn default() -> Self {
         Self {
+            surface_scale: 1,
             enabled: true,
             anisotropic: true,
             anisotropic_kr: 4.0,
-            particle_radius_voxels: 1.6,
+            particle_radius_voxels: 1.5,
             iso_level: 0.48,
-            sdf_smoothing_iters: 2,
+            sdf_smoothing_iters: 1,
             taubin_iters: 1,
             max_vertices: 2_000_000,
             max_triangles: 2_000_000,
@@ -714,6 +719,11 @@ impl Default for MeshingConfig {
 
 impl MeshingConfig {
     pub fn validate(&self) -> FluidResult<()> {
+        if !(1..=2).contains(&self.surface_scale) {
+            return Err(FluidError::InvalidConfig(
+                "meshing.surface_scale must be 1 or 2".into(),
+            ));
+        }
         check_finite_range("meshing.anisotropic_kr", self.anisotropic_kr, 1.0, 16.0)?;
         check_finite_range(
             "meshing.particle_radius_voxels",
@@ -748,7 +758,7 @@ impl MeshingConfig {
 
 /// VRAM budget and sparse brick pool guardrails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MemoryBudgetConfig {
     /// Hard VRAM budget in bytes (default 2 GiB).
     pub max_vram_bytes: u64,
@@ -762,6 +772,22 @@ impl Default for MemoryBudgetConfig {
             max_vram_bytes: 2 * 1024 * 1024 * 1024,
             max_sparse_bricks: 0,
         }
+    }
+}
+
+/// A downstream region that must remain dry through the indicated
+/// source frame (inclusive). Optional, independent of solid distance.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DryWitness {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub through: u32,
+}
+
+impl DryWitness {
+    pub fn contains(&self, p: [f32; 3]) -> bool {
+        (0..3).all(|i| p[i] >= self.min[i] && p[i] <= self.max[i])
     }
 }
 
@@ -806,6 +832,8 @@ pub struct DomainConfig {
     pub meshing: MeshingConfig,
     /// VRAM & buffer guardrails.
     pub memory_budget: MemoryBudgetConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_witness: Option<DryWitness>,
 }
 
 impl Default for DomainConfig {
@@ -820,9 +848,9 @@ impl Default for DomainConfig {
             vortex_strength: 0.0,
             fps: 24.0,
             time_scale: 1.0,
-            cfl: 0.5,
+            cfl: 0.8,
             min_substeps: 1,
-            max_substeps: 12,
+            max_substeps: 32,
             max_speed: 60.0,
             seed: 0xBA5E_F100_D00D,
             boundaries: BoundaryMask::all_closed(),
@@ -830,6 +858,7 @@ impl Default for DomainConfig {
             gas: GasConfig::default(),
             meshing: MeshingConfig::default(),
             memory_budget: MemoryBudgetConfig::default(),
+            dry_witness: None,
         }
     }
 }
@@ -841,6 +870,33 @@ impl DomainConfig {
         let sy = (self.domain_max[1] - self.domain_min[1]) / self.resolution[1].max(1) as f32;
         let sz = (self.domain_max[2] - self.domain_min[2]) / self.resolution[2].max(1) as f32;
         sx.max(sy).max(sz)
+    }
+
+    /// The pressure pitch, not an upsampled surface, determines which
+    /// flow features can be resolved. Do not suggest a grid beyond the cap.
+    pub fn resolution_warning(&self) -> Option<crate::session::SceneValidationIssue> {
+        let dx = self.voxel_size();
+        if self.mode == SolverMode::Gas || dx <= 0.025 * (1.0 + 1e-6) {
+            return None;
+        }
+        let need: [u32; 3] = std::array::from_fn(|a| {
+            (((self.domain_max[a] - self.domain_min[a]) / 0.025).ceil() as u32).max(MIN_GRID_RES)
+        });
+        let resolution = if need.iter().all(|n| *n <= MAX_GRID_RES) {
+            format!(" to at least {need:?}")
+        } else {
+            format!(" (the current bounds need {need:?}; crop axes exceeding {MAX_GRID_RES})")
+        };
+        Some(crate::session::SceneValidationIssue {
+            code: "COARSE_LIQUID_VOXEL".into(),
+            message: format!(
+                "voxel_mm = {:.3} exceeds 25 mm; thin liquid sheets and splash detail will be under-resolved",
+                dx * 1000.0
+            ),
+            fix_hint: format!(
+                "Tighten domain bounds or increase resolution{resolution} for voxel_mm <= 25. Use allow_coarse:true (CLI: --allow-coarse) only for a diagnostic preview."
+            ),
+        })
     }
 
     /// Total cell count `nx * ny * nz` checked for overflow.
@@ -865,16 +921,22 @@ impl DomainConfig {
         self.time_scale / self.fps
     }
 
+    /// Desired 8³ surface pool shared by preflight and allocation. Reserve
+    /// one page per sixteen primary slots, bounded by the virtual grid.
+    pub(crate) fn surface_pages(&self) -> u64 {
+        let total = self
+            .resolution
+            .into_iter()
+            .map(|n| u64::from(n.div_ceil(4)))
+            .fold(1u64, u64::saturating_mul);
+        total.min(u64::from(self.liquid.max_particles.div_ceil(16).max(2048)))
+    }
+
     /// Estimate total GPU VRAM required by this configuration.
     ///
-    /// Every resident solver contributes its **actual** per-cell field set: a
-    /// `Coupled` domain keeps the liquid and the gas solver alive at the same
-    /// time, so its grid cost is the sum of both. The previous table (48/64/96 B
-    /// per cell) underestimated the liquid grid (92 B) and the gas grid (108 B)
-    /// by roughly two, which let `validate` accept domains that then failed
-    /// inside `GpuLiquidSolver::new`/`GpuGasSolver::new` with
-    /// [`FluidError::MemoryBudgetExceeded`] — or worse, overcommitted a card
-    /// shared with the renderer.
+    /// Includes the MAC outer lattice, sort padding, full surface page
+    /// pool, indexed MC outputs and their staging buffers. The device
+    /// checks individual allocation and binding limits at initialization.
     pub fn estimate_vram_bytes(&self) -> u64 {
         let cells = self.total_cells().unwrap_or(u64::MAX);
         let grid_bytes_per_cell: u64 = match self.mode {
@@ -882,7 +944,15 @@ impl DomainConfig {
             SolverMode::Gas => GAS_GRID_BYTES_PER_CELL,
             SolverMode::Coupled => LIQUID_GRID_BYTES_PER_CELL + GAS_GRID_BYTES_PER_CELL,
         };
-        let grid_bytes = cells.saturating_mul(grid_bytes_per_cell);
+        let mut grid_bytes = cells.saturating_mul(grid_bytes_per_cell);
+        if self.mode != SolverMode::Gas {
+            let faces = self
+                .resolution
+                .into_iter()
+                .map(|n| u64::from(n) + 1)
+                .fold(1u64, u64::saturating_mul);
+            grid_bytes = grid_bytes.saturating_add(faces.saturating_sub(cells).saturating_mul(80));
+        }
         let particle_bytes = if matches!(self.mode, SolverMode::Liquid | SolverMode::Coupled) {
             let p = (self.liquid.max_particles as u64).saturating_mul(80 * 2 + 16); // ping-pong + sort keys
             let ww = if self.liquid.whitewater.enabled {
@@ -897,10 +967,16 @@ impl DomainConfig {
         let mesh_bytes = if self.meshing.enabled
             && matches!(self.mode, SolverMode::Liquid | SolverMode::Coupled)
         {
-            let v = (self.meshing.max_vertices as u64).saturating_mul(48);
-            let t = (self.meshing.max_triangles as u64).saturating_mul(12);
-            let sdf = cells.saturating_mul(12); // sdf + smooth + active list
-            v.saturating_add(t).saturating_add(sdf)
+            let v = u64::from(self.meshing.max_vertices) * 32;
+            let t = u64::from(self.meshing.max_triangles) * 12;
+            let samples = if self.meshing.surface_scale == 2 {
+                (self.surface_pages() + 1) * 512
+            } else {
+                cells
+            };
+            // 16 B fixed weights/edge slots, 2x4 B scalar ping-pong,
+            // 16 B weighted velocity and 8 B active cells.
+            samples.saturating_mul(48).saturating_add(2 * (v + t))
         } else {
             0
         };
@@ -975,6 +1051,20 @@ impl DomainConfig {
         if self.memory_budget.max_vram_bytes < 16 * 1024 * 1024 {
             return Err(FluidError::InvalidConfig(
                 "memory_budget.max_vram_bytes must be >= 16 MiB".into(),
+            ));
+        }
+        if let Some(box_) = self.dry_witness
+            && (self.mode == SolverMode::Gas
+                || (0..3).any(|a| {
+                    !box_.min[a].is_finite()
+                        || !box_.max[a].is_finite()
+                        || box_.min[a] >= box_.max[a]
+                        || box_.min[a] >= self.domain_max[a]
+                        || box_.max[a] <= self.domain_min[a]
+                }))
+        {
+            return Err(FluidError::InvalidConfig(
+                "dry_witness needs a finite box intersecting the liquid domain".into(),
             ));
         }
         self.liquid.validate()?;

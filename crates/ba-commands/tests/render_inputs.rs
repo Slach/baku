@@ -643,3 +643,283 @@ fn newly_discovered_inputs_fail_closed() {
 fn packed_udim_tiles_are_not_external_inputs() {
     shared_engine(a_packed_udim_is_not_an_external_input);
 }
+
+// Install the isolated dispatch path, including script.run's load hooks and
+// the second verification after the exact .blend is staged. No GPU required.
+struct Lane;
+
+impl ba_commands::render_executor::RenderExecutor for Lane {
+    fn reserve(&mut self, _: &BaConfig) -> Result<bool, CommandError> {
+        Ok(true)
+    }
+    fn configure(&mut self, _: &str) -> Result<(), CommandError> {
+        Ok(())
+    }
+    fn execute(
+        &mut self,
+        task: ba_commands::render_executor::Task,
+    ) -> Result<ba_commands::render_executor::Outcome, CommandError> {
+        Ok(ba_commands::render_executor::Outcome::Rendered(
+            json!({"operation":task.op}),
+        ))
+    }
+    fn tick(&mut self) {}
+    fn identity(&self) -> Option<Value> {
+        None
+    }
+}
+
+struct Installed;
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        ba_commands::render_executor::install(None);
+    }
+}
+
+fn with_frames(test: impl FnOnce(&mut Session<'_>, &[PathBuf; 3]) + Send + 'static) {
+    shared_engine(move |eng| {
+        ba_commands::render_executor::install(Some(Box::new(Lane)));
+        let _installed = Installed;
+        let mut s = Session::new(eng, "teartest-input-sequence");
+        let frames = [1, 2, 3].map(|n| {
+            let path = s.state.scratch_dir.join(format!("f_{n:04}.png"));
+            png(&path, 4, [n, 0, 0]);
+            path
+        });
+        test(&mut s, &frames);
+    });
+}
+
+#[test]
+fn script_sequence_dispatches_frame_and_range_without_reopening() {
+    with_frames(|s, frames| {
+        let path = js(&frames[0]);
+        let names = s.script(&format!(
+            "const a = D.images.load({path}); const b = D.images.load({path});
+             b.source = 'SEQUENCE'; return [a.name, b.name];"
+        ));
+        assert_eq!(names, json!(["f_0001.png", "f_0001.png.001"]));
+        let params =
+            json!({"out_dir":s.state.scratch_dir.join("out"),"frame_start":1,"frame_end":3});
+        assert_eq!(
+            s.ok("render.frame", json!({"frame":2}))["operation"],
+            "Frame"
+        );
+        assert_eq!(s.ok("render.sequence", params)["operation"], "Sequence");
+        for frame in frames {
+            stamped(&s.state.inputs, "sequence frame", frame);
+        }
+        rewrite(&frames[2]);
+        let err = s.call("render.frame", json!({"frame":3})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidState);
+        assert!(
+            err.message.contains("f_0001.png.001") && err.message.contains("f_0003.png"),
+            "{err:?}"
+        );
+    });
+}
+
+#[test]
+fn numbered_file_is_not_a_sequence_until_the_same_image_switches_source() {
+    with_frames(|s, frames| {
+        s.script(&format!("D.images.load({}); return 1;", js(&frames[0])));
+        assert_eq!(s.state.inputs.paths().collect::<Vec<_>>(), [&frames[0]]);
+        rewrite(&frames[1]);
+        s.state.inputs.verify().expect("a still reads no siblings");
+        s.script("const i = D.images.get('f_0001.png'); i.name = 'Renamed'; i.source = 'SEQUENCE'; return 1;");
+        let e = expect_invalid(
+            &s.state.inputs,
+            "a change between load and source assignment",
+        );
+        assert!(
+            e.message.contains("Renamed") && e.message.contains("f_0002.png"),
+            "{e:?}"
+        );
+        png(&frames[1], 8, [1, 2, 3]);
+        s.script("D.images.get('Renamed').reload(); return 1;");
+        s.state.inputs.verify().expect("explicit sequence reload");
+    });
+}
+
+#[test]
+fn sequence_siblings_cannot_authorize_a_filepath_edit_or_another_image() {
+    with_frames(|s, frames| {
+        s.script(&format!(
+            "const i = D.images.load({}); i.source = 'SEQUENCE'; return 1;",
+            js(&frames[0])
+        ));
+        s.state.inputs.verify().expect("original sequence");
+        let other = s.state.scratch_dir.join("unrelated.png");
+        png(&other, 4, [4, 5, 6]);
+        s.script(&format!(
+            "D.images.get('f_0001.png').filepath = {}; D.images.load({}); return 1;",
+            js(&frames[1]),
+            js(&other)
+        ));
+        expect_invalid(&s.state.inputs, "retargeted to a sibling");
+        s.script(&format!(
+            "D.images.remove(D.images.get('f_0001.png'));
+             const j = D.images.new('f_0001.png', 4, 4);
+             j.source = 'SEQUENCE'; j.filepath = {}; return 1;",
+            js(&frames[0])
+        ));
+        expect_invalid(&s.state.inputs, "a new ID reusing the old image name");
+    });
+}
+
+#[test]
+fn sequence_guard_checks_hash_identity_and_missing_members() {
+    with_frames(|s, frames| {
+        s.script(&format!(
+            "const i = D.images.load({}); i.source = 'SEQUENCE'; return 1;",
+            js(&frames[0])
+        ));
+        let inputs = &mut s.state.inputs;
+        inputs.verify().expect("unchanged sequence");
+        let frame = &frames[1];
+        let original = std::fs::read(frame).unwrap();
+        let mtime = std::fs::metadata(frame).unwrap().modified().unwrap();
+        let write = |path: &Path, data: &[u8]| {
+            std::fs::write(path, data).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        };
+        let mut changed = original.clone();
+        changed[0] ^= 1;
+        write(frame, &changed);
+        expect_invalid(inputs, "same length and mtime, different bytes");
+        write(frame, &original);
+        let saved = frame.with_extension("saved");
+        std::fs::rename(frame, &saved).unwrap();
+        write(frame, &original);
+        expect_invalid(inputs, "a different file with the same bytes and mtime");
+        std::fs::remove_file(frame).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&saved, frame).unwrap();
+            expect_invalid(inputs, "a symlink to the original file");
+            std::fs::remove_file(frame).unwrap();
+        }
+        inputs.refresh(s.eng).unwrap();
+        expect_invalid(inputs, "a missing frame even after rediscovery");
+    });
+}
+
+#[test]
+fn sequence_membership_is_exact_and_a_later_load_cannot_extend_it() {
+    with_frames(|s, frames| {
+        let dir = frames[0].parent().unwrap();
+        let unrelated = [
+            "f_2.png",
+            "f_00002.png",
+            "f_0002.png.bak",
+            "g_0002.png",
+            "f_0002.jpg",
+        ];
+        for name in unrelated {
+            rewrite(&dir.join(name));
+        }
+        let rendered = s.script(&format!(
+            "const i = D.images.load({}); i.source = 'SEQUENCE';
+             return await ba.render.frame({{frame: 2}});",
+            js(&frames[0])
+        ));
+        assert_eq!(rendered["operation"], "Frame");
+        assert_eq!(
+            s.state.inputs.paths().collect::<Vec<_>>(),
+            frames.iter().collect::<Vec<_>>()
+        );
+        let added = dir.join("f_0004.png");
+        png(&added, 4, [4, 0, 0]);
+        let err = s.call("render.frame", json!({"frame":4})).unwrap_err();
+        assert!(err.message.contains("f_0004.png"), "{err:?}");
+        let other = dir.join("other.png");
+        png(&other, 4, [5, 0, 0]);
+        s.script(&format!("D.images.load({}); return 1;", js(&other)));
+        let err = expect_invalid(
+            &s.state.inputs,
+            "an unrelated import after a new frame appeared",
+        );
+        assert!(err.message.contains("f_0004.png"), "{err:?}");
+    });
+}
+
+#[test]
+fn sequence_load_does_not_trust_a_script_write_before_the_first_scan() {
+    with_frames(|s, frames| {
+        s.ok(
+            "script.run",
+            json!({
+                "root": s.state.scratch_dir,
+                "params": {"path":frames[0]},
+                "code": "const i = D.images.load(params.path);
+                     i.source = 'SEQUENCE';
+                     fs.write('f_0002.png', 'written before the first render'); return 1;"
+            }),
+        );
+        let err = expect_invalid(&s.state.inputs, "write in the same program");
+        assert!(
+            err.message.contains("f_0002.png") && err.message.contains("changed"),
+            "{err:?}"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_is_never_a_verified_sibling_even_at_load() {
+    with_frames(|s, frames| {
+        let target = frames[1].with_extension("original");
+        std::fs::rename(&frames[1], &target).unwrap();
+        std::os::unix::fs::symlink(&target, &frames[1]).unwrap();
+        s.script(&format!(
+            "const i = D.images.load({}); i.source = 'SEQUENCE'; return 1;",
+            js(&frames[0])
+        ));
+        let err = expect_invalid(&s.state.inputs, "a symlink already present at load");
+        assert!(err.message.contains("f_0002.png"), "{err:?}");
+    });
+}
+
+#[test]
+fn only_the_image_returned_by_load_can_promote_siblings() {
+    with_frames(|s, frames| {
+        let other = s.state.scratch_dir.join("loaded.png");
+        png(&other, 4, [4, 5, 6]);
+        s.script(&format!(
+            "const made = D.images.new('Made', 4, 4);
+             made.source = 'FILE'; made.filepath = {};
+             D.images.load({}); made.source = 'SEQUENCE'; return 1;",
+            js(&frames[0]),
+            js(&other)
+        ));
+        let e = expect_invalid(&s.state.inputs, "another image in the same load-time scan");
+        assert!(e.message.contains("Made"), "{e:?}");
+    });
+}
+
+#[test]
+fn rollback_preserves_verified_sequence_without_approving_new_frames() {
+    with_frames(|s, frames| {
+        s.script(&format!(
+            "const i=D.images.load({}); i.source='SEQUENCE'; return i.session_uid;",
+            js(&frames[0])
+        ));
+        let probe = json!({"rollback":true,"code":"D.meshes.new('Temporary'); return 42;"});
+        assert_eq!(s.ok("script.run", probe.clone())["result"], 42);
+        assert_eq!(
+            s.ok("render.frame", json!({"frame":2}))["operation"],
+            "Frame"
+        );
+        rewrite(&frames[2]);
+        assert_eq!(s.ok("script.run", probe)["result"], 42);
+        let rejected = s.call("render.frame", json!({"frame":3})).unwrap_err();
+        assert_eq!(rejected.code, ErrorCode::InvalidState);
+        assert!(rejected.message.contains("f_0003.png"), "{rejected:?}");
+    });
+}

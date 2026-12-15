@@ -1391,19 +1391,7 @@ pub(crate) fn push_health_issues(_engine: &BlenderEngine, issues: &mut Vec<Value
             );
         }
     }
-    for item in health_items(health, "zero_scale") {
-        let name = s(item, "object");
-        let axes: Vec<&str> = ["X", "Y", "Z"]
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| {
-                item.get("scale")
-                    .and_then(|v| v.get(*i))
-                    .and_then(Value::as_f64)
-                    .is_some_and(|x| x.abs() <= 1e-8)
-            })
-            .map(|(_, a)| *a)
-            .collect();
+    for (name, axes) in super::health::static_zero_scales(health) {
         push_issue(
             issues,
             "info",
@@ -1545,6 +1533,13 @@ pub fn handle_validate(
         }
     }
 
+    // script.run calls push_health_issues inside its RNA table. Standalone validation
+    // only needs one when the shim found zero-scale candidates.
+    let _handles = health_items(&health, "zero_scale")
+        .next()
+        .map(|_| super::asset::Handles::acquire())
+        .transpose()
+        .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
     push_health_issues(ctx.engine, &mut issues, &health);
     issues.extend(target_issues);
 

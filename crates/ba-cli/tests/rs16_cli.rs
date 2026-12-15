@@ -1905,3 +1905,19 @@ fn a_half_exited_stub_ends_once_its_test_is_gone() {
     }
     assert_eq!(holder(runtime.path(), &session), None);
 }
+
+#[test]
+fn search_turns_compositor_and_reload_errors_into_concrete_next_steps() {
+    let runtime = TempDir::new("compositor-help");
+    for (query, cue) in [
+        ("compositor", "compositing_node_group"),
+        ("render base differs", "first_difference"),
+    ] {
+        let text = ba(runtime.path(), &["search", query]);
+        assert!(text.status.success(), "{text:?}");
+        assert!(stdout_text(&text).contains(cue), "{text:?}");
+        let json = stdout_json(&ba(runtime.path(), &["search", query, "--json"]));
+        assert!(json["guide"].as_str().unwrap().contains(cue));
+        assert!(json["count"].as_u64().unwrap() > 0);
+    }
+}

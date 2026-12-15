@@ -48,7 +48,7 @@ function ink(name, color) {
     return name;
 }
 return ba.fluid.solve({
-    scenario:"wall_splat_rivulets", frames:24, resolution:[48,48,48], max_particles:40000,
+    scenario:"wall_splat_rivulets", allow_coarse:true, frames:24, resolution:[48,48,48], max_particles:40000,
     output_object:"Splash", sequence_dir:"wall",
     materials:{liquid:ink("Spray",[1,0,0,1]), thin_film:ink("Wet",[0,0,1,1])}
 }).gpu_fluid;
@@ -170,7 +170,7 @@ fn layered_bakes_seek_and_render_without_external_callbacks() {
     }
 
     let mut params = json!({"kind":"FLUID","solver":"GPU","frame_start":12,"frame_end":17,
-        "gpu_fluid":{"scenario":"swamp_plunge","resolution":[48,48,48],"max_particles":40000,
+        "gpu_fluid":{"scenario":"swamp_plunge","allow_coarse":true,"resolution":[48,48,48],"max_particles":40000,
             "sequence_dir":root.join("swamp"),"output_object":"Swamp","stride":2,"preroll":2}});
     let bake = call(&client, "bake.physics", params.clone());
     assert_eq!(bake["gpu_fluid"]["layers"]["shallow_water"]["frames"], 3);
@@ -246,5 +246,97 @@ fn layered_bakes_seek_and_render_without_external_callbacks() {
     assert_eq!(
         script("return D.collections.get('Swamp').objects.length;"),
         6
+    );
+}
+
+#[test]
+#[ignore = "real GPU solver and Blender material/point playback"]
+fn physical_liquid_and_secondary_playback() {
+    let root = common::root("fluid-optics");
+    let mut manager = SessionManager::new(Some(root.join("rt")), Default::default());
+    manager.set_daemon_launcher(
+        DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+            .env("BAKU_CONFIG", root.join("config.json").as_os_str())
+            .env("BAKU_GPU", "0"),
+    );
+    manager.set_init_gpu(false);
+    let fixture = Fixture {
+        root: root.clone(),
+        manager,
+    };
+    let client = fixture.manager.ensure_running(SESSION).unwrap();
+    call(&client, "session.reset", json!({}));
+    let script = |code: &str| {
+        call(
+            &client,
+            "script.run",
+            json!({"root":root,"code":code,"timeout_ms":90000}),
+        )["result"]
+            .clone()
+    };
+    let proof = script(
+        r#"
+const bake=ba.fluid.solve({
+    preset:"arterial_blood", resolution:[40,48,40], fps:60,
+    domain_min:[-0.5,-0.6,0],domain_max:[0.5,0.6,1],
+    emitters:[{shape:{Sphere:{center:[0,0.25,0.54],radius:0.16}},initial_velocity:[0,-6,0],continuous:false}],
+    colliders:[{id:"wall",shape:{Box:{center:[0,-0.12,0.5],half_extents:[0.5,0.05,0.5]}},sticky:true}],
+    receivers:[{collider:"wall",face:"+y",resolution:[48,48]}],
+    frames:8, output_object:"Rush",sequence_dir:"rush",max_particles:12000
+}).gpu_fluid;
+function check(base) {
+    let drops=0, aged=0, shaded=0, wet=0;
+    const objs=D.collections.get(base).objects;
+    for(const ob of objs) {
+        const m=ob.active_material;
+        if(m && m.use_nodes) {
+            let volume=false, glass=false;
+            for(const n of m.node_tree.nodes) {
+                if(n.bl_idname==="ShaderNodeVolumeAbsorption") volume=n.outputs[0].is_linked;
+                if(n.bl_idname==="ShaderNodeBsdfPrincipled") glass=n.inputs.get("Transmission Weight").default_value>=0.95 && Math.abs(n.inputs.get("IOR").default_value-1.37)<0.001;
+            }
+            if(glass && volume && m.node_tree.nodes.get("Material Output").inputs.get("Volume").is_linked) shaded++;
+        }
+        if(ob.name.includes(".wetting.") && ob.data.attributes.get("wet_mask")) wet++;
+        if(ob.name.includes(".spray.")) {
+            const gn=ob.modifiers.get("BA Fluid Droplets");
+            if(!gn || !Array.from(gn.node_group.nodes).some(n=>n.bl_idname==="GeometryNodeInstanceOnPoints" && n.outputs[0].is_linked)) throw Error("uninstanced spray");
+            const a=ob.data.attributes;
+            if(!a.get("radius") || !a.get("velocity") || !a.get("age")) throw Error("missing point fields");
+            drops+=a.get("radius").data.length;
+            for(const k of a.get("age").data) if(k.value>1.01/60) aged++;
+        }
+    }
+    return [objs.length,shaded,drops,aged,wet];
+}
+const live=check("Rush");
+if(live[2]!==bake.liquid.spray_samples) throw Error("live spray count mismatch");
+ba.fluid.import_sequence({sequence_dir:"rush",output_object:"Replay"});
+const imported=check("Replay");
+for(const frame of [8,3,1,8]) {
+    C.scene.frame_set(frame);
+    const result=ba.fluid.load_sequence_frame({sequence_dir:"rush",layer:"spray",object:"Drops",frame});
+    let visible=0;
+    for(const ob of D.collections.get("Replay").objects)
+        if(ob.name.includes(".spray.") && !ob.hide_render) visible+=ob.data.vertices.length;
+    if(visible!==result.vertices || !D.objects.get("Drops").modifiers.get("BA Fluid Droplets")) throw Error("bad spray seek");
+}
+ba.fluid.import_sequence({sequence_dir:"rush",output_object:"Clay",auto_material:false});
+if(D.objects.get("Clay.liquid.0001").active_material) throw Error("auto_material opt out ignored");
+return [live,imported];
+"#,
+    );
+    eprintln!("Blender: objects, shaded, drops, aged, wet: {proof}");
+    assert_eq!(proof[0], proof[1]);
+    assert_eq!(proof[0][0], proof[0][1]);
+    assert!(proof[0][2].as_u64().unwrap() > 0);
+    assert!(proof[0][3].as_u64().unwrap() > 0);
+    assert!(proof[0][4].as_u64().unwrap() > 0);
+    let invalid=client.call("script.run",json!({"root":root,"code":r#"
+        return ba.fluid.solve({resolution:[16,16,16],emitters:[{shape:{Sphere:{center:[0,0,1],radius:0.2}}}]});
+    "#})).unwrap_err();
+    assert!(
+        invalid.to_string().contains("COARSE_LIQUID_VOXEL"),
+        "{invalid}"
     );
 }

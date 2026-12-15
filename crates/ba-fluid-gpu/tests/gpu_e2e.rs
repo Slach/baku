@@ -17,7 +17,7 @@ use ba_fluid_gpu::vdb_writer::write_vdb_bytes;
 use wgpu::util::DeviceExt as _;
 
 #[test]
-fn all_eleven_standalone_wgsl_shaders_compile_on_real_gpu() {
+fn all_standalone_wgsl_shaders_compile_on_real_gpu() {
     let ctx = GpuContext::acquire().expect("wgpu adapter must be available");
     eprintln!(
         "[gpu_e2e] adapter={} backend={} type={}",
@@ -508,6 +508,7 @@ fn v2_watertight_zero_open_loops_and_volume_conservation_across_impact() {
         boundaries: BoundaryMask::all_closed(),
         liquid,
         meshing: MeshingConfig {
+            surface_scale: 1,
             enabled: true,
             anisotropic: true,
             anisotropic_kr: 3.0,
@@ -549,6 +550,8 @@ fn v2_watertight_zero_open_loops_and_volume_conservation_across_impact() {
             },
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
+            keyframes: Vec::new(),
+            pivot: None,
             sticky: true,
             friction_override: None,
             adhesion_override: None,
@@ -649,6 +652,8 @@ fn v2_sticky_flag_independence_and_thin_film_rivulet_conservation() {
             },
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
+            keyframes: Vec::new(),
+            pivot: None,
             sticky: collider_sticky,
             friction_override: None,
             adhesion_override: None,
@@ -752,6 +757,7 @@ fn v2_shallow_water_waves_and_spatial_pca_galilean_invariance() {
         domain_min: [-1.0; 3],
         domain_max: [1.0; 3],
         meshing: MeshingConfig {
+            surface_scale: 1,
             anisotropic: true,
             anisotropic_kr: 4.0,
             particle_radius_voxels: 1.6,

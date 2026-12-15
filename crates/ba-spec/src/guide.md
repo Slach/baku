@@ -18,6 +18,9 @@ Model
   Optional log appends a JSON object with the output paths under root after all steps succeed.
   New files need a filesystem with hard links. By default a throw undoes scene edits,
   fs.write, fs.write_bytes and image.save. Posted copies, renders and log entries persist across restores.
+  To measure temporary text or geometry, use script.run {rollback:true,code:...} and return JSON.
+  The scene and tracked files are restored even on success. Keep atomic:true, omit post; save,
+  render and other persistent commands are refused. Read ba describe script.run --full for limits.
   Check post.error: the edit and completed files stand; retry only missing work.
   Inspect post.preview.reference.guide. Offsets move the render toward the reference; match
   pose first. ev_approx is display-based, positive to brighten. A large detail8 on the render
@@ -64,9 +67,11 @@ The loop
   3. Keep Psychoscript ES modules as source. Use snapshot.save before risky edits, snapshot.diff
      and snapshot.restore {name} or {steps:-1}. Keep hero assets separate from per-shot .blends
      (session.save {path}) so retakes only need changed shots or frame ranges.
-  4. Review Hero, Macro Close-Up, Side Silhouette and Ground Contact in one render.contact_sheet
-     {path,cols:2,preset:"workbench"}. With four cameras and no camera-bound markers, it tiles
-     all four at the current frame (label_position:"above" by default). Fix defects before rendering.
+  4. Inspect multiple custom 3D viewpoints without creating cameras or modifying the scene:
+     await ba.render.contact_sheet({path,cols:2,preset:"workbench",views:[{label:"Hero",location,target,lens:50},{label:"Top",location:[0,0,6],target}]})
+     Each view can set frame (default current); label_position:"above". Omit views to tile existing shots or cameras.
+     One angle: await ba.render.frame({path,view:{location:[0,-5,2],target:[0,0,0]}}).
+     World XYZ, 50 mm lens, up:[0,0,1] (+Y at the poles), clip_start:0.1, clip_end:1000 by default.
      For disk grids use {path,images:["target.png","round3.png"]} instead of PIL; inspect cells.json.
   5. Submit render.sequence {out_dir,frame_start,frame_end,background:true}, then job.wait {job_id}.
      After success use ba edit conform for PNG shots, holds and WAV trim/fade/pad. Save changes,
@@ -118,8 +123,13 @@ Blender 5.3 itself
   Drive per-frame values through an Attribute node (attribute_type 'VIEW_LAYER') reading a
   keyed FLOAT scene custom property (an INT one rounds the curve): create it non-integer, then
   key it: C.scene['pulse'] = 0.5; C.scene['pulse'] = 1; C.scene.keyframe_insert('["pulse"]').
-  compositor Image Coordinates and Image Info give constant defaults unless their Image input
-  is linked.
+  Compositor: use a CompositorNodeTree on C.scene.compositing_node_group (Blender 5.3).
+    const t=D.node_groups.new("Comp","CompositorNodeTree");
+    t.interface.new_socket("Image",{in_out:"OUTPUT",socket_type:"NodeSocketColor"});
+    const layers=t.nodes.new("CompositorNodeRLayers"), out=t.nodes.new("NodeGroupOutput");
+    t.links.new(layers.outputs.get("Image"),out.inputs.get("Image")); C.scene.compositing_node_group=t;
+    C.scene.render.use_compositing=true; // layers.scene defaults to C.scene.
+    Link Image Coordinates / Image Info's Image input or it returns constants. Check with scene.validate.
   drivers: expression ≤ 255 bytes, simple only; drivers.new is AVERAGE until
   driver.type = 'SCRIPTED'.
   ID props: JS 0.0 === 0 makes an IDP_INT; start a float control non-integer.
@@ -172,9 +182,18 @@ Errors, jobs, config
   An error is {code, message, fix_hint, retryable, params?, details?}; details.fix is the
   corrected call or the accepted values: apply it. Retry only if retryable. A script error is
   three lines: file:line:col, message, hint.
+  render base differs after load: the GPU worker reloaded a different scene. No pixels were accepted.
+    Inspect error.details.first_difference (kind, name, section, block) and run scene.validate.
+    Compare the named datablock before/after reopening a copy in a fresh session. Keep the original
+    open; if unexpected, report the .blend, build and differing field. Retrying unchanged is not a fix.
   background: true on any command but job.* returns a job_id (refused inside script.run);
   job.wait {job_id} blocks until done. Check success before assembly; never poll files/processes.
   A job holds its session: work in another named one.
+  Check degraded_warnings for the affected frame or stepped chunk and fix_hint. For EEVEE
+  "Shadow buffer full", raise C.scene.eevee.shadow_pool_size (e.g. '1024') if VRAM permits or reduce shadow casters.
+  render.frame and render.sequence accept strict_warnings:true: fail on degradation and keep written files.
+  Unix socket bind denied? Use BAKU_RUNTIME_DIR=/tmp/baku in a writable sandbox that permits sockets.
+  No GPU/Metal device? BAKU_GPU=0 allows CPU Cycles, not EEVEE or Workbench.
   Without a GPU Cycles runs on the CPU and EEVEE/Workbench are refused (session.info says why);
   renders queue for a GPU slot, first come first served, with no deadline (session.ping and
   job.status show gpu_queue). Only cancelling ends a wait or a command: job.cancel, the client
@@ -238,9 +257,27 @@ physics
   "swamp_plunge" | "blood_spray" | "fireball" | "smoke_plume") or 1 clean connected emitter strictly OUTSIDE
   all solid colliders — NEVER stack overlapping spheres or spawn inside a wall (fails closed with fix_hint).
   const take = ba.fluid.solve({scenario:"wall_splat_rivulets",frames:24,sequence_dir:"splat"});
-  Now render the range with render.sequence. Multi-frame layered or sequence_dir solves create a
+  For a flood, author the set BEFORE solving: a visible object is not a collider. Include the
+  floor, side returns, lintel, both leaves and a moving cart. Use metres and voxel_mm <= 25:
+  tighten domain bounds or increase resolution. meshing:{surface_scale:2} refines the surface.
+  Example collider (use the same keys on the visible leaf, matching world-space dimensions):
+    {id:"L",shape:{Box:{center:[-.5,0,1],half_extents:[.5,.08,1]}},
+     keyframes:[{frame:12,translation:[0,0,0]},{frame:35,translation:[-1.1,0,0]}]}
+  At the top level use receivers:[{collider:"L",face:"+y",resolution:[80,160]}] to retain
+  local wetting and runs after contact. Pose keys use source frames, metres from rest and
+  optional unit rotation:[x,y,z,w] about pivot; preroll and stride preserve the source clock.
+  Set dry_witness:{min:[-2,-3,0],max:[2,0,3],through:12} for a downstream -Y box:
+  any primary or droplet substep hit or sampled bulk vertex there fails the bake.
+  Coarse grids require explicit allow_coarse:true (--allow-coarse) for a diagnostic preview.
+  Inspect every opening frame (include the closed hold), impact and recession. Use
+  scene.overlaps {objects:[...],against:[...],frame:12,exact:true} vs the visible solids;
+  check a downstream dry witness too. Then render the range with render.sequence.
+  Multi-frame layered or sequence_dir solves create a
   keyed collection (output_object, default FluidGPU); save the .blend for self-contained playback.
-  take.gpu_fluid.layers lists the sampled tracks. liquid: .bfluid mesh + velocity and whitewater;
+  take.gpu_fluid.layers lists the sampled tracks. liquid: .bfluid mesh + velocity;
+  spray: .bfluid live droplets instanced by Geometry Nodes. Cycles Beer–Lambert transmission
+  and volume absorption bind by default; override materials:{liquid:"Glass",spray:"Drops"}
+  or auto_material:false. wetting: receiver-local runoff;
   thin_film: closed rivulets with thickness (m) and wet_mask; shallow_water: waves with height (m)
   and foam crest mask. Both .ba_mseq grids rebuild smooth meshes. Gas: vdb_dir for .vdb volumes.
   ba fluid solve --scene lake_splash --out-dir /abs/lake → ba.fluid.import_sequence({sequence_dir:"/abs/lake"}).

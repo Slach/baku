@@ -258,6 +258,7 @@ pub fn search(globals: &Globals, args: &[String]) -> i32 {
     let query = words.join(" ");
     let registry = SpecRegistry::load_all();
     let found = ba_spec::search::search(&registry, &query);
+    let guide = ba_spec::guide::search_help(&query);
     let nearest = if found.is_empty() {
         ba_spec::search::nearest(&registry, &query)
     } else {
@@ -276,17 +277,24 @@ pub fn search(globals: &Globals, args: &[String]) -> i32 {
             "count": found.len(),
             "matches": found.iter().map(row).collect::<Vec<_>>(),
         });
-        if found.is_empty() {
+        if let Some(help) = &guide {
+            value["guide"] = json!(help);
+        }
+        if found.is_empty() && guide.is_none() {
             value["nearest"] = json!(nearest);
         }
         output::print_json(&value, globals.pretty);
-    } else if found.is_empty() {
+    } else if found.is_empty() && guide.is_none() {
         output::print_text(&format!(
             "no match for '{query}'; nearest: {}\n",
             nearest.join(", ")
         ));
     } else {
         let mut text = String::new();
+        if let Some(help) = &guide {
+            text.push_str(help);
+            text.push('\n');
+        }
         for spec in &found {
             text.push_str(&format!(
                 "{}\t{}\t{}\n",
@@ -297,7 +305,7 @@ pub fn search(globals: &Globals, args: &[String]) -> i32 {
         }
         output::print_text(&text);
     }
-    if found.is_empty() {
+    if found.is_empty() && guide.is_none() {
         ba_mcp::result::EXIT_NOT_FOUND
     } else {
         0

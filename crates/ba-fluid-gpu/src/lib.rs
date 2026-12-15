@@ -12,7 +12,7 @@
 //!   pipelines, buffer pools and per-frame scheduling. It has no Blender or
 //!   Python dependency: the same code runs inside Blender, on a CLI render-farm
 //!   node, or in a unit test.
-//! * The **shader layer** ([`shaders`]) is eleven self-contained WGSL 1.0
+//! * The **shader layer** ([`shaders`]) contains self-contained WGSL 1.0
 //!   compute sources. Each one compiles on its own for Vulkan (Linux), Metal
 //!   (macOS) and DX12 (Windows): no `#include`, no vendor extensions, no
 //!   64-bit integers, no float atomics, and only `vec4`-packed structs so no
@@ -47,6 +47,7 @@ pub mod liquid_solver;
 pub mod materials;
 pub mod mc_tables;
 pub mod mesher;
+mod overlap;
 pub mod sequence;
 pub mod session;
 pub mod shallow_water;
@@ -54,6 +55,7 @@ pub mod sparse_grid;
 pub mod thin_film;
 pub mod types;
 pub mod vdb_writer;
+pub mod wetting;
 
 // ---------------------------------------------------------------------------
 // Crate-root re-exports
@@ -88,7 +90,7 @@ pub mod shaders {
     pub type ShaderEntryPoints = (&'static str, &'static [&'static str]);
 
     /// Number of standalone WGSL shaders shipped with the crate.
-    pub const SHADER_COUNT: usize = 13;
+    pub const SHADER_COUNT: usize = 17;
 
     /// Liquid MLS-MPM particle-to-grid: `clear_grid`, `p2g_scatter`.
     pub const LIQUID_P2G: &str = include_str!("../shaders/liquid_p2g.wgsl");
@@ -98,7 +100,7 @@ pub mod shaders {
     /// Shared liquid/gas pressure projection: `compute_divergence`, `pressure_sor_red`,
     /// `pressure_sor_black`, `subtract_pressure_gradient`.
     pub const PRESSURE_SOLVE: &str = include_str!("../shaders/pressure_solve.wgsl");
-    /// Liquid FLIP/APIC particle advection with obstacle push-out and whitewater emission:
+    /// Liquid centred APIC/FLIP gather and spray emission requests:
     /// `g2p_advect`.
     pub const LIQUID_G2P: &str = include_str!("../shaders/liquid_g2p.wgsl");
     /// Secondary spray/foam/bubble particle integration: `step_whitewater`.
@@ -108,7 +110,7 @@ pub mod shaders {
     /// `gas_advect_maccormack`.
     pub const GAS_ADVECT: &str = include_str!("../shaders/gas_advect.wgsl");
     /// Analytic obstacle SDF union and moving-collider velocity voxelisation:
-    /// `voxelize_colliders`.
+    /// `voxelize_colliders`, `advect_particles`, `advance_wetting`.
     pub const COLLIDER_SDF: &str = include_str!("../shaders/collider_sdf.wgsl");
     /// Sparse `8^3` brick activity tracking, compaction and indirect dispatch:
     /// `clear_bricks`, `mark_liquid_bricks`, `mark_gas_bricks`, `compact_bricks`,
@@ -124,12 +126,21 @@ pub mod shaders {
     /// motion-blur velocities: `classify_active_cells`, `extract_triangles`.
     pub const MARCHING_CUBES: &str = include_str!("../shaders/marching_cubes.wgsl");
     /// 2D GPU conservative lubrication / thin-film rivulet solver for vertical walls:
-    /// `film_clear_deposit`, `film_deposit_particles`, `film_apply_deposit_and_pressure`,
+    /// `film_clear_deposit`, `film_deposit_particles`, `film_apply_deposit`, `film_pressure`,
     /// `film_step_conservative`.
     pub const THIN_FILM: &str = include_str!("../shaders/thin_film.wgsl");
     /// 2D GPU conservative shallow-water wave/wake solver for lakes & swamps:
     /// `sw_step_flux`, `sw_apply_impact`.
     pub const SHALLOW_WATER: &str = include_str!("../shaders/shallow_water.wgsl");
+
+    /// Indirect sizing for indexed meshing and Taubin passes.
+    pub const MC_DISPATCH: &str = include_str!("../shaders/mc_dispatch.wgsl");
+    /// Indexed surface smoothing on the compact MC vertex and triangle lists.
+    pub const MC_FILTER: &str = include_str!("../shaders/mc_filter.wgsl");
+    /// Brick-major gas readback.
+    pub const GAS_BRICK_GATHER: &str = include_str!("../shaders/gas_brick_gather.wgsl");
+    /// Reduction of peak temperature without a full-grid readback.
+    pub const GAS_FRAME_STATISTICS: &str = include_str!("../shaders/gas_frame_statistics.wgsl");
 
     /// Every standalone shader as `(name, WGSL source)`, in pipeline order.
     pub static ALL_SHADERS: [ShaderSource; SHADER_COUNT] = [
@@ -144,6 +155,10 @@ pub mod shaders {
         ("morton_sort", MORTON_SORT),
         ("surface_sdf", SURFACE_SDF),
         ("marching_cubes", MARCHING_CUBES),
+        ("mc_dispatch", MC_DISPATCH),
+        ("mc_filter", MC_FILTER),
+        ("gas_brick_gather", GAS_BRICK_GATHER),
+        ("gas_frame_statistics", GAS_FRAME_STATISTICS),
         ("thin_film", THIN_FILM),
         ("shallow_water", SHALLOW_WATER),
     ];
@@ -163,10 +178,13 @@ pub mod shaders {
                 "pressure_sor_red",
                 "pressure_sor_black",
                 "subtract_pressure_gradient",
+                "assemble_tiles",
+                "size_tiles",
+                "solve_tiles",
             ],
         ),
         ("liquid_g2p", &["g2p_advect"]),
-        ("whitewater", &["step_whitewater"]),
+        ("whitewater", &["step_whitewater", "spawn_whitewater"]),
         (
             "gas_advect",
             &[
@@ -176,7 +194,10 @@ pub mod shaders {
                 "gas_advect_maccormack",
             ],
         ),
-        ("collider_sdf", &["voxelize_colliders"]),
+        (
+            "collider_sdf",
+            &["voxelize_colliders", "advect_particles", "advance_wetting"],
+        ),
         (
             "sparse_bricks",
             &[
@@ -198,24 +219,42 @@ pub mod shaders {
         (
             "surface_sdf",
             &[
+                "mark_surface_band",
+                "compact_surface_band",
                 "clear_surface",
                 "accumulate_moments",
                 "finalize_moments",
                 "splat_particles_sdf",
                 "finalize_sdf",
                 "smooth_sdf_narrow_band",
+                "volume_histogram",
+                "match_volume",
+                "apply_volume_and_solids",
             ],
         ),
         (
             "marching_cubes",
             &["classify_active_cells", "extract_triangles"],
         ),
+        ("mc_dispatch", &["build_mc_dispatch"]),
+        (
+            "mc_filter",
+            &[
+                "clear_rings",
+                "gather_rings",
+                "shrink_rings",
+                "expand_rings",
+            ],
+        ),
+        ("gas_brick_gather", &["gather_bricks"]),
+        ("gas_frame_statistics", &["reduce_max_temperature"]),
         (
             "thin_film",
             &[
                 "film_clear_deposit",
                 "film_deposit_particles",
-                "film_apply_deposit_and_pressure",
+                "film_apply_deposit",
+                "film_pressure",
                 "film_step_conservative",
             ],
         ),
@@ -341,7 +380,12 @@ pub fn list_presets_json() -> serde_json::Value {
         "gas_presets": gas_presets,
         "adhesion_presets": adhesion_presets,
         "scenarios": bench_scene::scenario_presets_json(),
+        "surface_scale": [1,2],
+        "playable_layers": ["liquid","spray","thin_film","shallow_water","wetting"],
+        "auto_material":true,
         "usage_rules": [
+            "Use <=25 mm voxels, meshing.surface_scale:2 for sparse half-pitch sheets. Name solid Box faces in receivers for wet trails.",
+            "Collider keyframes: source frame, translation in metres from rest and optional rotation [x,y,z,w]. Inspect the hold, opening, impact and retreat; use dry_witness and scene.overlaps exact:true.",
             "Prefer a high-level scenario preset (wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray, fireball, smoke_plume) with 1 clean emitter instead of stacking many overlapping spheres.",
             "Every emitter must start strictly OUTSIDE solid colliders; overlapping colliders or stacking overlapping emitters fails closed with a fix_hint."
         ],
@@ -381,7 +425,7 @@ mod tests {
 
     #[test]
     fn shader_table_is_complete() {
-        assert_eq!(shaders::SHADER_COUNT, 13);
+        assert_eq!(shaders::SHADER_COUNT, 17);
         assert_eq!(shaders::all_shaders().len(), shaders::SHADER_COUNT);
         assert_eq!(shaders::SHADER_ENTRY_POINTS.len(), shaders::SHADER_COUNT);
         for &(name, source) in shaders::all_shaders() {
