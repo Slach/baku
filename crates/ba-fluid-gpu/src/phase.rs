@@ -9,6 +9,9 @@ use serde_json::Value;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PhaseConfig {
+    /// Incoming gas volume fraction, already included in effective density.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entrained_air: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,6 +45,15 @@ impl PhaseConfig {
         let mut patch =
             serde_json::to_value(self).map_err(|e| FluidError::InvalidConfig(e.to_string()))?;
         let fields = patch.as_object_mut().unwrap();
+        fields.remove("entrained_air");
+        if self
+            .entrained_air
+            .is_some_and(|f| !(0.0..=1.0).contains(&f))
+        {
+            return Err(FluidError::InvalidConfig(
+                "entrained_air must be a fraction".into(),
+            ));
+        }
         // serde_json encodes non-finite Rust floats as null; leave them
         // in the patch so the typed resolver rejects them.
         if let Some([r, g, b]) = self.color {

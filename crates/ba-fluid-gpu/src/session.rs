@@ -661,6 +661,23 @@ impl FluidSession {
                     if emitter.phase.is_some() {
                         solver.palette.bind(ei, &mut batch);
                     }
+                    if domain.liquid.uses_foam()
+                        && emitter.continuous
+                        && let Some(gas) = emitter.phase.as_ref().and_then(|p| p.entrained_air)
+                    {
+                        // Release a representative packet on first G2P only.
+                        // Unresolved gas remains part of the effective phase:
+                        // do not reduce density or subtract liquid a second time.
+                        let packet = 8. * (4. / 3.) * std::f32::consts::PI * 0.00013_f32.powi(3);
+                        let mut fraction = 0.5;
+                        for p in &mut batch {
+                            fraction += (gas * p.vel_vol[3] / packet).min(1.);
+                            if fraction >= 1. {
+                                fraction -= 1.;
+                                p.c2_flags[3] = f32::from_bits(p.c2_flags[3].to_bits() | (1 << 22));
+                            }
+                        }
+                    }
                     let new_total = solver.append_particles(&batch)?;
                     remaining = max_particles.saturating_sub(new_total as usize);
                 }
