@@ -1811,6 +1811,22 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
             if JOB_OPTION_KEYS.contains(&key.as_str()) {
                 continue;
             }
+            // Per-request extension restrictions are advanced parameters:
+            // documented by full describe, accepted by the open wire schema.
+            if matches!(spec.name.as_str(), "script.run" | "session.open")
+                && matches!(key.as_str(), "disable_extension" | "no_default_extensions")
+            {
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                assert!(value["description"].is_string());
+                if key == "disable_extension" {
+                    assert_eq!(value["type"], "array");
+                    assert_eq!(value["items"]["type"], "string");
+                } else {
+                    assert_eq!(value["type"], "boolean");
+                }
+                continue;
+            }
             if matches!(
                 (spec.name.as_str(), key.as_str()),
                 ("script.run", "rollback")
