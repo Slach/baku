@@ -757,7 +757,7 @@ fn lint_bug_injection() {
             assert!((clip["outline_mm"].as_f64().unwrap()-3200.).abs()<0.001,"{clip}");
             assert_eq!(get("uv_flipped")["objects"],json!(["Mirror"]));
             assert_eq!(get("uv_anisotropy")["objects"],json!(["Stretch"]));
-            assert_eq!(get("uv_anisotropy")["ratio"].as_f64(),Some(stretch as f64));
+            assert!((get("uv_anisotropy")["ratio"].as_f64().unwrap()-stretch as f64).abs()<1e-6);
         });
     }).property_id("P-LINT-1").seed(0x0510_1215).runs(100).check();
 }
@@ -830,13 +830,26 @@ fn lint_texture_and_pose() {
             bulk.mesh_upload({object:"Quad",positions:new Float32Array([0,0,0,1,0,0,1,1,0,0,1,0]),
                 face_vertices:new Int32Array([0,1,2,3]),face_sizes:new Int32Array([4]),
                 uvs:new Float32Array([0,0,1,0,1,1,0,1])});
-            quad.keyframe_insert("scale",{frame:1});
-            quad.scale=[2,1,1]; quad.keyframe_insert("scale",{frame:2});
+            // The authored mesh and object transform stay constant. Only the
+            // evaluated armature can produce this warning at frame two.
+            const arm=D.armatures.new("RigData"), rig=D.objects.new("Rig",arm);
+            C.scene.collection.objects.link(rig);
+            C.view_layer.objects.active=rig; rig.select_set(true);
+            await bpy.ops.object.mode_set({mode:"EDIT"},{object:rig});
+            const bone=arm.edit_bones.new("Stretch");
+            bone.head=[0,0,0]; bone.tail=[0,0,1];
+            await bpy.ops.object.mode_set({mode:"OBJECT"},{object:rig});
+            bulk.vertex_groups({object:"Quad",groups:[{name:"Stretch",weights:new Float32Array([1,1,1,1])}]});
+            quad.modifiers.new("Armature","ARMATURE").object=rig;
+            const pb=rig.pose.bones.get("Stretch");
+            pb.keyframe_insert("scale",{frame:1});
+            pb.scale=[2,1,1]; pb.keyframe_insert("scale",{frame:2});
         "#);
         let result = s.ok("scene.lint", json!({"frames":[1,2]}));
         assert_eq!(result["findings"][0]["kind"], "uv_missing", "{result}");
         assert_eq!(result["findings"][1]["kind"], "uv_anisotropy");
         assert_eq!(result["findings"][1]["first_frame"], 2);
+        assert!((result["findings"][1]["ratio"].as_f64().unwrap() - 2.).abs() < 1e-6);
         let quad = json!({"objects":["Quad"],"frames":2,"fail_on":"warning"});
         assert_eq!(s.ok("scene.lint", quad)["ok"], false);
         assert_eq!(

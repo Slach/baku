@@ -401,7 +401,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "scene".into(),
             summary: "Rank animated mesh crossings, buried objects and UV distortion, optionally against a baseline.".into(),
             description: "Evaluated meshes. Closed solids for parity and sampled max/p95 inward distance. Exact surface crossings exclude touching and coplanar faces. Baseline comparison includes static edits. Density is linear UV scale relative to the mesh median. See ba lint --help.".into(),
-            side_effects: "Optional baseline and crop files; restores the frame.".into(),
+            side_effects: "Optional baseline and crop files. Restores the playhead; seeking can update unbaked simulation caches.".into(),
             cost_hint: "Mesh analysis per sampled frame; optional renders for visible findings.".into(),
             params_schema: json!({
                 "type":"object","additionalProperties":false,"properties":{

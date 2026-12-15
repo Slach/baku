@@ -71,12 +71,15 @@ pub(super) fn analyze(tris: impl Iterator<Item = (Tri, [DVec2; 3])>, mut emit: i
         if m.flipped {
             report("uv_flipped", 1., false);
         }
-        if m.ratio > 1.5 {
-            report("uv_anisotropy", m.ratio, m.ratio > 2.5);
+        // Changing the triangulation's first corner can introduce a few ulps
+        // when building the tangent basis. Equality must stay below a strict cutoff.
+        let above = |value: f64, limit: f64| value - limit > 32. * f64::EPSILON;
+        if above(m.ratio, 1.5) {
+            report("uv_anisotropy", m.ratio, above(m.ratio, 2.5));
         }
         let deviation = (m.density / median).max(median / m.density);
-        if deviation > SQRT_2 {
-            report("uv_density", deviation, deviation > 2.);
+        if above(deviation, SQRT_2) {
+            report("uv_density", deviation, above(deviation, 2.));
         }
     }
 }
@@ -95,6 +98,30 @@ mod tests {
         assert!((shear.ratio - 2.61803398875).abs() < 1e-10);
         let flipped = metric(tri, [uv[0], uv[2], uv[1]]).unwrap();
         assert!(flipped.flipped);
+    }
+
+    #[test]
+    fn strict_anisotropy_cutoffs_are_independent_of_loop_order() {
+        let tri = [DVec3::ZERO, DVec3::X, DVec3::Y];
+        for (s, expected) in [
+            (1.5, None),
+            (1.5001, Some(false)),
+            (2.5, Some(false)),
+            (2.5001, Some(true)),
+        ] {
+            let uv = [DVec2::ZERO, DVec2::X * s, DVec2::Y];
+            for i in 0..3 {
+                let mut t = tri;
+                let mut u = uv;
+                t.rotate_left(i);
+                u.rotate_left(i);
+                let mut severity = None;
+                analyze(std::iter::once((t, u)), |issue| {
+                    severity = Some(issue.error)
+                });
+                assert_eq!(severity, expected);
+            }
+        }
     }
 
     #[test]
