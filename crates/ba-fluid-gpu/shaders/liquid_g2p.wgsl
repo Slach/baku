@@ -661,6 +661,13 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
       }
     }
   }
+  // Inlet nuclei are already submerged at birth. Consume the tag;
+  // ordinary bubble drag, buoyancy, classification and drift take over.
+  if (AERATION && (flags_in & (1u<<22u)) != 0u) {
+    wants_spawn=true;
+    spawn_kind=KIND_BUBBLE;
+    spawn_edge=false;
+  }
   flags |= (phase & FLAG_PHASE_MASK) << FLAG_PHASE_SHIFT;
   flags &= ~((FLAG_KIND_MASK << FLAG_KIND_SHIFT) | FLAG_EDGE_BIT);
   if (wants_spawn) {

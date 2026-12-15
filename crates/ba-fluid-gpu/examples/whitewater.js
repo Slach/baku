@@ -72,7 +72,7 @@ function latte() {
     });
   }
   const milk = {
-    preset: "milk", rest_density: 930, viscosity: 0.025, shear_thinning_index: 1, yield_stress: 0,
+    preset: "milk", entrained_air: 0.0972, rest_density: 930, viscosity: 0.025, shear_thinning_index: 1, yield_stress: 0,
     color: [0.97, 0.94, 0.88], absorption: [0.7, 1.4, 2.8], roughness: 0.14,
     transmission_weight: 0.045, subsurface: 0.36, ior: 1.345,
   };
