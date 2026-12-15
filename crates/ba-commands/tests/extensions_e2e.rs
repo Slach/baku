@@ -662,3 +662,50 @@ fn regression_mustfix_fs_write_store_protection_direct_symlink_and_hardlink() {
         assert_eq!(ok["result"], json!("hello"));
     });
 }
+
+#[test]
+fn disabled_default_never_falls_through_to_files_or_cached_imports() {
+    shared_engine(|eng| {
+        const ID: &str = "baku.blood-motion";
+        let tmp = TempDir::new("default");
+        fs::write(
+            tmp.path().join(format!("{ID}.js")),
+            "export const enabled=true;",
+        )
+        .unwrap();
+        let mut s = Session::new(eng, tmp.path().into());
+        let selector = ba_ext::Registry::default().selector(ID, None).unwrap();
+        let code = format!("return (await import('{selector}')).meta.id");
+        assert_eq!(
+            s.call("script.run", json!({"code":code})).unwrap()["result"],
+            ID
+        );
+        for src in [
+            &code,
+            "import 'baku.blood-motion';",
+            "return await import('baku.blood-motion')",
+            "return await ba.extensions.use('baku.blood-motion')",
+        ] {
+            let error = s
+                .call(
+                    "script.run",
+                    json!({"code":src,"module_paths":[tmp.path()],"disable_extension":[ID]}),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.details.as_ref().unwrap()["ext_code"],
+                "EXT_DISABLED",
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            s.call("script.run", json!({"code":code})).unwrap()["result"],
+            ID
+        );
+        assert!(
+            !ba_commands::handlers::script::js_sources()
+                .iter()
+                .any(|(n, _)| *n == "blood_motion")
+        );
+    })
+}

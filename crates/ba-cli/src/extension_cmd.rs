@@ -10,13 +10,12 @@ use crate::error::CliError;
 use crate::output;
 use std::path::PathBuf;
 
-const USAGE: &str =
-    "Usage: ba extension <install|list|describe|verify|remove> ... (see `ba extension --help`)";
+const USAGE: &str = "Usage: ba extension <install|list|describe|verify|remove|enable|disable> ... (see `ba extension --help`)";
 
 pub fn run(globals: &Globals, args: &[String]) -> i32 {
     let Some((sub, rest)) = args.split_first() else {
         let error = CliError::parse(
-            "ba extension needs a subcommand: install, list, describe, verify, or remove",
+            "ba extension needs a subcommand: install, list, describe, verify, remove, enable or disable",
         )
         .with_hint(USAGE);
         output::print_error(&error, globals.pretty);
@@ -24,6 +23,7 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
     };
 
     let result = match sub.as_str() {
+        "enable" | "disable" => toggle(rest, sub == "enable"),
         "install" => run_install(rest),
         "list" => run_list(rest),
         "describe" => run_describe(rest),
@@ -114,6 +114,32 @@ pub fn run_install(args: &[String]) -> Result<serde_json::Value, CliError> {
     serde_json::to_value(receipt).map_err(|e| CliError::internal(e.to_string()))
 }
 
+fn toggle(args: &[String], enabled: bool) -> Result<serde_json::Value, CliError> {
+    let mut project = None;
+    let mut target = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if (a == "--project" || a.starts_with("--project=")) && project.is_none() {
+            project = Some(PathBuf::from(take_flag_value(args, &mut i, "--project")?));
+        } else if a == "--json" {
+            i += 1;
+        } else if target.is_none() {
+            target = Some(a);
+            i += 1;
+        } else {
+            return Err(CliError::parse(USAGE));
+        }
+    }
+    let target = target.ok_or_else(|| CliError::parse("expected ID or --all-defaults"))?;
+    ba_ext::set_enabled(
+        project.as_deref(),
+        (target != "--all-defaults").then_some(target),
+        enabled,
+    )
+    .map_err(ext_to_cli)
+}
+
 pub fn run_list(args: &[String]) -> Result<serde_json::Value, CliError> {
     let mut query: Option<String> = None;
     let mut limit: usize = ba_ext::MAX_SEARCH_LIMIT;
@@ -145,14 +171,12 @@ pub fn run_list(args: &[String]) -> Result<serde_json::Value, CliError> {
             .with_hint("Pass search terms with --query <q>."));
         }
     }
-    let query = query.ok_or_else(|| {
-        ext_to_cli(ba_ext::ExtError::new(
-            ba_ext::ExtErrorCode::QueryRequired,
-            "ba extension list requires --query <q>; full catalog dumps are not allowed",
-        ))
-    })?;
-    let project_dir = resolve_project(project)?;
-    let reply = ba_ext::search_project(&project_dir, &query, limit).map_err(ext_to_cli)?;
+    let registry = ba_ext::Registry::new(Some(resolve_project(project)?), &serde_json::Value::Null)
+        .map_err(ext_to_cli)?;
+    let Some(query) = query else {
+        return registry.list().map_err(ext_to_cli);
+    };
+    let reply = registry.search(&query, limit).map_err(ext_to_cli)?;
     serde_json::to_value(reply).map_err(|e| CliError::internal(e.to_string()))
 }
 
@@ -194,8 +218,8 @@ fn run_describe(args: &[String]) -> Result<serde_json::Value, CliError> {
         CliError::parse("ba extension describe requires <id|ext:selector>")
             .with_hint("Usage: ba extension describe <id|ext:selector> [--operation OP] [--full] [--project DIR]")
     })?;
-    let project_dir = resolve_project(project)?;
-    ba_ext::describe_extension(&project_dir, &target, operation.as_deref(), full)
+    ba_ext::Registry::new(Some(resolve_project(project)?), &serde_json::Value::Null)
+        .and_then(|registry| registry.describe(&target, operation.as_deref(), full))
         .map_err(ext_to_cli)
 }
 
@@ -217,7 +241,12 @@ fn run_verify(args: &[String]) -> Result<serde_json::Value, CliError> {
     }
     let project_dir = resolve_project(project)?;
     let receipt = ba_ext::verify_project(&project_dir).map_err(ext_to_cli)?;
-    serde_json::to_value(receipt).map_err(|e| CliError::internal(e.to_string()))
+    let mut result =
+        serde_json::to_value(receipt).map_err(|e| CliError::internal(e.to_string()))?;
+    result["defaults_verified"] = ba_ext::Registry::verify_defaults()
+        .map_err(ext_to_cli)?
+        .into();
+    Ok(result)
 }
 
 pub fn run_remove(args: &[String]) -> Result<serde_json::Value, CliError> {
@@ -267,7 +296,8 @@ fn ext_to_cli(err: ba_ext::ExtError) -> CliError {
         ba_ext::ExtErrorCode::ExtNotInstalled | ba_ext::ExtErrorCode::PackMissing => {
             ba_mcp::result::EXIT_NOT_FOUND
         }
-        ba_ext::ExtErrorCode::IndexChanged
+        ba_ext::ExtErrorCode::ExtDisabled
+        | ba_ext::ExtErrorCode::IndexChanged
         | ba_ext::ExtErrorCode::AbiMismatch
         | ba_ext::ExtErrorCode::HashMismatch
         | ba_ext::ExtErrorCode::CapabilityMissing

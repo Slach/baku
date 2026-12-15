@@ -724,7 +724,7 @@ impl AppTest for ScriptTest {
                 // Repeated imports into a live scene, projected by Blender's
                 // own view_frame. Deliberately non-centred upright gate.
                 let code = r#"
-import {importCamera} from "blood_motion";
+const {importCamera}=await ba.extensions.use("baku.blood-motion");
 import {world_to_camera_view} from "bpy_extras.object_utils";
 const cam=importCamera({version:1,type:"bm.camera/1",width:96,height:64,
   focal_px:params.focal,principal_px:[params.x,params.y],

@@ -258,6 +258,8 @@ impl BlenderClient {
     ) -> (Result<Value, ClientError>, bool) {
         self.next_id += 1;
         let id = format!("mcp-{}", self.next_id);
+        let mut params = params;
+        ba_ext::Policy::forward(cmd, &mut params);
         let request = Request {
             id: Some(id),
             cmd: cmd.to_string(),
@@ -392,7 +394,16 @@ fn error_code_name(code: ErrorCode) -> &'static str {
 }
 
 fn error_body_to_client(error: ErrorBody) -> ClientError {
-    let mut out = ClientError::new(error_code_name(error.code), error.message);
+    let code = if error
+        .details
+        .as_ref()
+        .is_some_and(|v| v["ext_code"] == "EXT_DISABLED")
+    {
+        "EXT_DISABLED"
+    } else {
+        error_code_name(error.code)
+    };
+    let mut out = ClientError::new(code, error.message);
     out.fix_hint = error.fix_hint;
     out.details = error.details;
     out

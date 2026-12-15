@@ -365,7 +365,11 @@ fn project_isolation() {
             fs::write(&pkg, ba_ext::archive::write_tar_bytes(&files).unwrap()).unwrap();
             let receipt = run_install(&[pkg.display().to_string(), project(i)]).unwrap();
             prop_assert_eq!(receipt["generation"], 1);
-            prop_assert!(run_list(&[project(i)]).is_err());
+            prop_assert!(run_list(&[project(i), "--query=".into()]).is_err());
+            prop_assert_eq!(
+                run_list(&[project(i)]).unwrap()["items"][0]["origin"].clone(),
+                "project"
+            );
             prop_assert_eq!(query(i)["items"][0]["id"], "mbt.a");
         }
         let other = query(1);
@@ -377,5 +381,56 @@ fn project_isolation() {
     .runs(4)
     .property_id("M-EXT-2")
     .seed(0x0510_0189)
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn default_overlay_state_machine() {
+    let id = "baku.blood-motion";
+    let bundled = ba_ext::Registry::default().selector(id, None).unwrap();
+    property(r#gen::vec(r#gen::u8_range(0..=5), 8..=20), |_, actions| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = ba_ext::Registry {
+            project: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let (mut pinned, mut defaults_on, mut excluded) = (false, true, false);
+        for action in actions {
+            match action {
+                0 if !pinned => {
+                    install_from_map(dir.path(), &build_pkg_variant(id, "2.0.0", 0), None).unwrap();
+                    pinned = true;
+                }
+                1 if pinned => {
+                    remove(dir.path(), id).unwrap();
+                    pinned = false;
+                }
+                2 | 3 => {
+                    defaults_on = action == 2;
+                    host.policy.defaults_enabled = defaults_on;
+                }
+                4 | 5 => {
+                    excluded = action == 4;
+                    if excluded {
+                        host.policy.disable(id).unwrap();
+                    } else {
+                        host.policy.disabled.clear();
+                    }
+                }
+                _ => {}
+            }
+            let enabled = !excluded && (pinned || defaults_on);
+            let items = host.search("id:baku.blood-motion", 3).unwrap().items;
+            prop_assert_eq!(items.len(), usize::from(enabled));
+            prop_assert_eq!(host.resolve(&bundled).is_ok(), enabled && !pinned);
+            if enabled {
+                let op = host.resolve(&items[0].module).unwrap();
+                prop_assert_eq!(op.version, if pinned { "2.0.0" } else { "1.0.0" });
+            }
+        }
+    })
+    .property_id("M-EXT-3")
+    .seed(0xdefa017)
+    .runs(12)
     .check();
 }

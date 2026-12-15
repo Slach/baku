@@ -477,3 +477,33 @@ fn p_ext_6_concurrent_lockfile_updates_never_lose_data_or_corrupt_index() {
     assert_eq!(v.generation, 8);
     assert_eq!(v.extensions_verified, 8);
 }
+
+#[tear_pbt::test(profile = "pr")]
+fn p_ext_7_default_exclusions_match_on_named_pinned_and_search_paths() {
+    let id = "baku.blood-motion";
+    let selector = ba_ext::Registry::default().selector(id, None).unwrap();
+    property(r#gen::u8_range(0..=7), |_, mask| {
+        let mut host = ba_ext::Registry::default();
+        host.policy.defaults_enabled = mask & 1 == 0;
+        if mask & 2 != 0 {
+            host.policy.disable(id).unwrap();
+        }
+        if mask & 4 != 0 {
+            host.policy.disable("unrelated.pack").unwrap();
+        }
+        let enabled = mask & 3 == 0;
+        prop_assert_eq!(host.selector(id, None).is_ok(), enabled);
+        prop_assert_eq!(host.resolve(&selector).is_ok(), enabled);
+        prop_assert_eq!(
+            host.search("id:baku.blood-motion", 1).unwrap().items.len(),
+            usize::from(enabled)
+        );
+        prop_assert_eq!(
+            host.list().unwrap()["items"][0]["enabled"].clone(),
+            json!(enabled)
+        );
+    })
+    .property_id("P-EXT-7")
+    .seed(0xdefa017)
+    .check();
+}

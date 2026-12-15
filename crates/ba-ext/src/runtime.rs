@@ -11,8 +11,7 @@ use crate::error::{ExtError, ExtErrorCode, ExtResult};
 use crate::index::{ExtensionIndex, validate_selector_syntax};
 use crate::jcs::parse_json_strict;
 use crate::lock::{
-    LoadedPackage, load_lockfile, load_verified_package, lockfile_digest, read_verified_blob,
-    verify_asset_blob,
+    LoadedPackage, load_lockfile, load_verified_package, lockfile_digest, verify_asset_blob,
 };
 use crate::manifest::{parse_effect, parse_entry_spec, validate_json_schema};
 use crate::path_hygiene::{resolve_package_relative, validate_rel_path};
@@ -167,7 +166,7 @@ impl ResolvedOperation {
     }
 
     /// Read a verified UTF-8 JS source file inside this operation's closed import graph.
-    pub fn read_closure_source(&self, project_dir: &Path, rel_path: &str) -> ExtResult<String> {
+    pub fn read_closure_source(&self, rel_path: &str) -> ExtResult<String> {
         crate::manifest::validate_esm_rel_path(rel_path)?;
         if !self.closure.contains(rel_path) {
             return Err(ExtError::new(
@@ -178,18 +177,12 @@ impl ResolvedOperation {
                 ),
             ));
         }
-        let entry = self.package.integrity.get(rel_path).ok_or_else(|| {
+        let bytes = self.package.files.get(rel_path).cloned().ok_or_else(|| {
             ExtError::new(
-                ExtErrorCode::UndeclaredImport,
-                format!("file '{rel_path}' is not in integrity.json"),
+                ExtErrorCode::HashMismatch,
+                format!("missing verified file '{rel_path}'"),
             )
         })?;
-        let bytes = read_verified_blob(
-            project_dir,
-            &entry.blake3,
-            Some(entry.bytes),
-            &format!("{} file '{rel_path}'", self.id),
-        )?;
         String::from_utf8(bytes).map_err(|_| {
             ExtError::new(
                 ExtErrorCode::InvalidManifest,
@@ -224,6 +217,10 @@ impl ResolvedOperation {
     /// - Any requested `effects` must be declared by the operation and granted in the project lock.
     /// - Any requested `assets` must be declared in `manifest.assets` and present in CAS.
     pub fn check_plan(&self, project_dir: &Path, plan: &Value) -> ExtResult<()> {
+        self.check_plan_in(Some(project_dir), plan)
+    }
+
+    pub fn check_plan_in(&self, project_dir: Option<&Path>, plan: &Value) -> ExtResult<()> {
         let Some(obj) = plan.as_object() else {
             return Ok(());
         };
@@ -258,7 +255,10 @@ impl ResolvedOperation {
         }
         if let Some(Value::Array(req_assets)) = obj.get("assets") {
             for name in req_assets.iter().filter_map(Value::as_str) {
-                let _ = self.resolve_asset(project_dir, name)?;
+                let dir = project_dir.ok_or_else(|| {
+                    ExtError::new(ExtErrorCode::PackMissing, "no project asset store bound")
+                })?;
+                self.resolve_asset(dir, name)?;
             }
         }
         Ok(())
@@ -310,7 +310,16 @@ pub fn resolve_selector(project_dir: &Path, selector: &str) -> ExtResult<Resolve
             ),
         )
     })?;
-    let indexed = &index.ops[op_idx];
+    let indexed = index
+        .ops
+        .get(op_idx)
+        .filter(|op| op.selector == selector)
+        .ok_or_else(|| {
+            ExtError::new(
+                ExtErrorCode::IndexChanged,
+                "inconsistent selector entry; re-run verification",
+            )
+        })?;
     let locked = lock.extensions.get(&indexed.id).ok_or_else(|| {
         ExtError::new(
             ExtErrorCode::IndexChanged,
@@ -329,6 +338,15 @@ pub fn resolve_selector(project_dir: &Path, selector: &str) -> ExtResult<Resolve
 
     // Re-verify full BLAKE3 package root, ABI, and integrity table.
     let package = load_verified_package(project_dir, locked)?;
+    resolve_operation(lock.generation, indexed, package)
+}
+
+pub(crate) fn resolve_operation(
+    generation: u64,
+    indexed: &crate::index::IndexedOperation,
+    package: LoadedPackage,
+) -> ExtResult<ResolvedOperation> {
+    let locked = &package.locked;
     let op_spec = package
         .manifest
         .operations
@@ -348,7 +366,7 @@ pub fn resolve_selector(project_dir: &Path, selector: &str) -> ExtResult<Resolve
             return Err(ExtError::new(
                 ExtErrorCode::CapabilityMissing,
                 format!(
-                    "operation {}#{} requires effect '{base}', which is not granted in baku.extensions.lock",
+                    "operation {}#{} requires effect '{base}', which is not granted in the extension lock",
                     locked.id, indexed.op
                 ),
             )
@@ -395,8 +413,8 @@ pub fn resolve_selector(project_dir: &Path, selector: &str) -> ExtResult<Resolve
     let schema = parse_json_strict(schema_str)?;
 
     Ok(ResolvedOperation {
-        selector: selector.to_string(),
-        generation: lock.generation,
+        selector: indexed.selector.clone(),
+        generation,
         id: locked.id.clone(),
         version: locked.version.clone(),
         pkg: locked.pkg.clone(),

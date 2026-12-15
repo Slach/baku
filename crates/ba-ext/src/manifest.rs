@@ -132,6 +132,7 @@ pub type IntegrityTable = BTreeMap<String, IntegrityEntry>;
 /// Files excluded from `integrity.json` per spec.
 pub fn is_integrity_excluded(rel_path: &str) -> bool {
     rel_path == "extension.json"
+        || rel_path == "baku.ext.json"
         || rel_path == "integrity.json"
         || rel_path == "root"
         || rel_path == "signature"

@@ -494,6 +494,7 @@ fn code_of(code: &str) -> &'static str {
         "IO_ERROR" => "IO_ERROR",
         "INTERNAL_ERROR" => "INTERNAL_ERROR",
         "SCRIPT_ERROR" => "SCRIPT_ERROR",
+        "EXT_DISABLED" => "EXT_DISABLED",
         "DRIVER_UNSAFE" => "DRIVER_UNSAFE",
         "BLENDER_ERROR" => "BLENDER_ERROR",
         "JOB_CANCELLED" => "JOB_CANCELLED",

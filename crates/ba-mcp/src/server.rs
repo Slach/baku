@@ -1059,18 +1059,8 @@ impl McpServer {
     }
 
     fn describe_extensions_search(&self, query: &str) -> Value {
-        let reply = match &self.extensions_project {
-            Some(project_dir) => {
-                ba_ext::search_project(project_dir, query, ba_ext::MAX_SEARCH_LIMIT)
-            }
-            None => ba_ext::validate_query(query).map(|()| ba_ext::SearchReply {
-                notice: ba_ext::UNTRUSTED_DATA_NOTICE.to_string(),
-                items: Vec::new(),
-                unique: false,
-                more: false,
-                deep: ba_ext::DEEP_HELP_HINT.to_string(),
-            }),
-        };
+        let reply = ba_ext::Registry::new(self.extensions_project.clone(), &Value::Null)
+            .and_then(|r| r.search(query, ba_ext::MAX_SEARCH_LIMIT));
         match reply {
             Ok(found) => {
                 let value = serde_json::to_value(&found).unwrap_or_else(|_| json!({}));
@@ -1081,17 +1071,8 @@ impl McpServer {
     }
 
     fn describe_extension_selector(&self, selector: &str, full: bool) -> Value {
-        let outcome = match &self.extensions_project {
-            Some(project_dir) => ba_ext::describe_selector(project_dir, selector, full),
-            None => ba_ext::validate_selector_syntax(selector).and_then(|_| {
-                Err(ba_ext::ExtError::new(
-                    ba_ext::ExtErrorCode::IndexChanged,
-                    format!(
-                        "selector '{selector}' cannot be resolved: no extensions project bound"
-                    ),
-                ))
-            }),
-        };
+        let outcome = ba_ext::Registry::new(self.extensions_project.clone(), &Value::Null)
+            .and_then(|r| r.describe(selector, None, full));
         match outcome {
             Ok(value) => tool_text(&value),
             Err(err) => tool_error_result(&ext_error_to_client(&err), Some(DESCRIBE_TOOL)),

@@ -464,7 +464,7 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         crate::set_dirty_override(Some(false));
         return Ok(result);
     };
-    match crate::handlers::script::run_text_scripts(ctx) {
+    match crate::handlers::script::run_text_scripts(ctx, params) {
         Ok(ran) => {
             // From the live scene after the blocks, not from what the open returned: a block may
             // have added objects (or saved the file under another path).

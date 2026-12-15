@@ -32,7 +32,7 @@ fn solved_camera_and_cycles_passes() {
     };
     let check = run(
         r#"
-import {intrinsics,importCamera} from "blood_motion";
+const {intrinsics,importCamera}=await ba.extensions.use("baku.blood-motion");
 const doc={version:1,width:64,height:48,focal_px:80,principal_px:[31.5,23.5],
     frames:[{valid:false,camera_to_world:null}]};
 const n=D.cameras.length;
@@ -46,7 +46,7 @@ return [refused,D.cameras.length===n,gate.lens_mm,gate.shift_x,gate.shift_y];
     assert_eq!(check, json!([true, true, 36, 0, 0]));
     let cam = run(
         r#"
-import {importCamera} from "blood_motion";
+const {importCamera}=await ba.extensions.use("baku.blood-motion");
 import {world_to_camera_view} from "bpy_extras.object_utils";
 const ob=importCamera({version:1,schema:"bm.camera/1",from:7,to:9,width:64,height:48,
     calibration:{focal_px:80,principal_px:[30.5,25.5]},
@@ -81,7 +81,7 @@ const a=C.view_layer.aovs.add(); a.name="Heat"; return a.name;"#,
     ] {
         let path = dir.path().join(format!("{role}.exr"));
         let v = run(
-            r#"import {renderPass} from "blood_motion"; return await renderPass(params.role,{frame:8,samples:1,path:params.path});"#,
+            r#"const {renderPass}=await ba.extensions.use("baku.blood-motion"); return await renderPass(params.role,{frame:8,samples:1,path:params.path});"#,
             json!({"role":role,"path":path}),
         );
         assert_eq!(v["render_window"], json!([16, 12, 40, 30]));
@@ -126,7 +126,7 @@ const a=C.view_layer.aovs.add(); a.name="Heat"; return a.name;"#,
     }
     let png = dir.path().join("layer.png");
     let restored = run(
-        r#"import {renderNormalLayer} from "blood_motion";
+        r#"const {renderNormalLayer}=await ba.extensions.use("baku.blood-motion");
 C.scene.view_settings.exposure=1.25;
 await renderNormalLayer({frame:8,path:params.path,samples:1});
 return C.scene.view_settings.exposure;"#,
@@ -136,7 +136,7 @@ return C.scene.view_settings.exposure;"#,
     let [r, g, b] = image::open(png).unwrap().into_rgb8().get_pixel(14, 14).0;
     assert!(r.abs_diff(188) <= 1 && g.abs_diff(188) <= 1 && b == 255);
     let take = run(
-        r#"import {renderTake} from "blood_motion";
+        r#"const {renderTake}=await ba.extensions.use("baku.blood-motion");
 return await renderTake({passes:["plate","normal"],range:[7,9],rate:[30000,1001],render:{samples:1}});"#,
         json!({}),
     );
@@ -154,7 +154,7 @@ return await renderTake({passes:["plate","normal"],range:[7,9],rate:[30000,1001]
     );
     assert!(warp.get("size").is_none());
     let live = run(
-        r#"import {prepareLive} from "blood_motion";
+        r#"const {prepareLive}=await ba.extensions.use("baku.blood-motion");
 prepareLive(["beauty","shadow_mult","indirect_add"]);
 return await ba.render.frame({file_format:"OPEN_EXR",path:params.path,frame:8,samples:1,attach:"none"});"#,
         json!({"path":dir.path().join("live.exr")}),

@@ -277,6 +277,15 @@ pub fn read_verified_blob(
         }
         Err(e) => return Err(ExtError::io(format!("reading CAS blob for {label}"), e)),
     };
+    verify_blob(bytes, expected_b3, expected_bytes, label)
+}
+
+pub(crate) fn verify_blob(
+    bytes: Vec<u8>,
+    expected_b3: &str,
+    expected_bytes: Option<u64>,
+    label: &str,
+) -> ExtResult<Vec<u8>> {
     if let Some(exp_len) = expected_bytes
         && bytes.len() as u64 != exp_len
     {
@@ -494,9 +503,19 @@ pub fn load_verified_package(
     project_dir: &Path,
     locked: &LockedExtension,
 ) -> ExtResult<LoadedPackage> {
+    load_package(locked, |digest, len, label| {
+        read_verified_blob(project_dir, digest, len, label)
+    })
+}
+
+/// The storage backend only supplies bytes. Both stores verify the canonical
+/// root, ABI, file hashes and import graph before handing code to the host.
+pub(crate) fn load_package(
+    locked: &LockedExtension,
+    read: impl Fn(&str, Option<u64>, &str) -> ExtResult<Vec<u8>>,
+) -> ExtResult<LoadedPackage> {
     // 1. Read & verify manifest blob.
-    let manifest_bytes = read_verified_blob(
-        project_dir,
+    let manifest_bytes = read(
         &locked.manifest_b3,
         None,
         &format!("{} extension.json", locked.id),
@@ -525,8 +544,7 @@ pub fn load_verified_package(
     }
 
     // 2. Read & verify integrity blob.
-    let integrity_bytes = read_verified_blob(
-        project_dir,
+    let integrity_bytes = read(
         &locked.integrity_b3,
         None,
         &format!("{} integrity.json", locked.id),
@@ -561,8 +579,7 @@ pub fn load_verified_package(
     let mut files = BTreeMap::new();
     for (rel, entry) in &integrity {
         validate_rel_path(rel)?;
-        let blob = read_verified_blob(
-            project_dir,
+        let blob = read(
             &entry.blake3,
             Some(entry.bytes),
             &format!("{} file '{rel}'", locked.id),
@@ -615,12 +632,21 @@ pub fn install_from_map(
         )
     })?;
 
-    let manifest_raw = files.get("extension.json").ok_or_else(|| {
-        ExtError::new(
+    if files.contains_key("extension.json") && files.contains_key("baku.ext.json") {
+        return Err(ExtError::new(
             ExtErrorCode::InvalidManifest,
-            "missing extension.json at package root",
-        )
-    })?;
+            "ambiguous package: supply only one manifest",
+        ));
+    }
+    let manifest_raw = files
+        .get("extension.json")
+        .or_else(|| files.get("baku.ext.json"))
+        .ok_or_else(|| {
+            ExtError::new(
+                ExtErrorCode::InvalidManifest,
+                "missing extension.json or baku.ext.json at package root",
+            )
+        })?;
     let manifest_str = std::str::from_utf8(manifest_raw).map_err(|_| {
         ExtError::new(
             ExtErrorCode::InvalidManifest,

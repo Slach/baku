@@ -149,8 +149,17 @@ fn cli_extension_install_list_describe_verify_remove_and_mcp_stdio() {
     assert_eq!(inst2["id"], "acme.light");
     assert_eq!(inst2["generation"], 2);
 
-    // 3. `ba extension list` without --query fails with QUERY_REQUIRED (exit 2).
-    let (code, no_q) = run_ba(&["extension", "list", "--project", proj_s]);
+    // 3. An explicitly empty query still fails with QUERY_REQUIRED (exit 2).
+    let (code, inventory) = run_ba(&["ext", "list", "--project", proj_s]);
+    assert_eq!(code, 0);
+    assert!(
+        inventory["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["origin"] == "default" && i["enabled"] == true)
+    );
+    let (code, no_q) = run_ba(&["extension", "list", "--project", proj_s, "--query", ""]);
     assert_eq!(code, 2, "{no_q}");
     assert_eq!(no_q["error"]["code"], "QUERY_REQUIRED");
 
@@ -557,4 +566,88 @@ fn cli_mcp_extensions_does_not_leak_to_other_clients_on_same_daemon() {
         "expected EXT_NOT_INSTALLED for unbound Client B, got: {}",
         b_lines[2]
     );
+}
+
+#[test]
+fn default_policy_is_scoped_to_each_client_on_one_daemon() {
+    const ID: &str = "baku.blood-motion";
+    let tmp = TempDir::new("policy");
+    let invoke = |args: &[&str], env: Option<(&str, &str)>, ok: bool| {
+        let mut cmd = Command::new(ba_bin());
+        cmd.env("BAKU_RUNTIME_DIR", tmp.path().join("runtime"))
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .env("APPDATA", tmp.path())
+            .env("BAKU_CONFIG", tmp.path().join("settings.json"))
+            .env_remove("BAKU_EXTENSIONS")
+            .env_remove("BAKU_EXTENSIONS_PROJECT")
+            .env_remove("BAKU_DISABLE_EXTENSIONS")
+            .env_remove("BAKU_NO_DEFAULT_EXTENSIONS")
+            .env("BAKU_GPU", "0")
+            .args(["--session", "defext"])
+            .args(args);
+        if let Some((key, val)) = env {
+            cmd.env(key, val);
+        }
+        let result = cmd.output().unwrap();
+        let body: Value = serde_json::from_slice(if result.status.success() {
+            &result.stdout
+        } else {
+            &result.stderr
+        })
+        .unwrap_or_else(|_| panic!("{result:?}"));
+        assert_eq!(result.status.success(), ok, "{args:?} {body}");
+        if !ok {
+            assert_eq!(body["error"]["code"], "EXT_DISABLED", "{body}");
+            let msg = body["error"]["message"].as_str().unwrap();
+            assert!(msg.contains(ID) && msg.contains("ba ext enable"), "{msg}");
+        }
+        body
+    };
+    let script = [
+        "script.run",
+        "--code",
+        r#"return typeof (await ba.extensions.use("baku.blood-motion")).renderTake;"#,
+    ];
+    invoke(&script, Some(("BAKU_NO_DEFAULT_EXTENSIONS", "1")), false);
+    assert_eq!(invoke(&script, None, true)["result"], "function");
+    invoke(
+        &script,
+        Some(("BAKU_DISABLE_EXTENSIONS", "abc,baku.blood-motion")),
+        false,
+    );
+    invoke(
+        &[
+            &script[..],
+            &[
+                "--disable-extension",
+                "test.other",
+                "--disable-extension",
+                ID,
+            ],
+        ]
+        .concat(),
+        None,
+        false,
+    );
+    invoke(
+        &[&script[..], &["--no-default-extensions"]].concat(),
+        None,
+        false,
+    );
+    invoke(&["ext", "disable", ID], None, true);
+    invoke(&script, None, false);
+    assert_eq!(
+        invoke(&["ext", "list"], None, true)["items"][0]["enabled"],
+        false
+    );
+    invoke(&["ext", "enable", ID], None, true);
+    invoke(&script, None, true);
+    invoke(&["ext", "disable", "--all-defaults"], None, true);
+    invoke(&script, None, false);
+    invoke(&["ext", "enable", "--all-defaults"], None, true);
+    let project = tmp.path().to_str().unwrap();
+    invoke(&["ext", "disable", ID, "--project", project], None, true);
+    invoke(&script, Some(("BAKU_EXTENSIONS", project)), false);
+    invoke(&script, None, true);
+    invoke(&["session.shutdown"], None, true);
 }

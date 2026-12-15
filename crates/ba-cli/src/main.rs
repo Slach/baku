@@ -63,6 +63,7 @@ fn dispatch(argv: &[String]) -> i32 {
         }
     };
     let globals = parsed.globals;
+    globals.extensions.clone().set_process();
     // An operation key belongs to one creation command, never to a local view or admin call.
     if globals.request_key.is_some() && !matches!(&parsed.invocation, Invocation::Run { .. }) {
         let error = CliError::validation(
@@ -161,6 +162,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         }
     }
 
+    ba_ext::Policy::forward(command, &mut params);
     // One keyed creation, or a command on a session still pending its reset, goes through the
     // shared logical path; every other call keeps the CLI's direct daemon flow.
     match session::logical_dispatch(globals, command, &params) {

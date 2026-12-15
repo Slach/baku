@@ -328,6 +328,8 @@ length projection, swept segment checks and repeatable output on one device.
 
 ### Blood Motion interchange
 - **P-BM-1**: Blender border edges reproject to the same gate after top-left EXR placement.
-- **P-BM-2**: fractional cuts, source events and signed sample seeks survive PCM24 export.
+- **P-BM-2**: fractional cuts, source events and signed placements survive aligned PCM24 export and the verified adapter’s nearest-even clock.
 - **M-BM** (`script`): import off-axis cameras amid live scene changes; project a known world point through Blender's evaluated gate.
 - **M-EDIT-5**: after retimes, repeats, swaps and history changes, every exported event and the printed stem match the independent cut and gain model.
+- **P-EXT-7**: named lookup, selector resolution, inventory and search agree for every default/ID exclusion combination.
+- **M-EXT-3**: project installs/removals shadow and reveal the embedded package across policy changes; stale default selectors never bypass a project pin.

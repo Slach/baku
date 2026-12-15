@@ -35,6 +35,7 @@ pub struct Globals {
     pub request_key: Option<String>,
     pub pretty: bool,
     pub no_start: bool,
+    pub extensions: ba_ext::Policy,
 }
 
 impl Globals {
@@ -195,8 +196,15 @@ pub struct Parsed {
     pub invocation: Invocation,
 }
 
-const VALUE_GLOBALS: &[&str] = &["session", "socket", "token", "runtime-dir", "request-key"];
-const BOOL_GLOBALS: &[&str] = &["pretty", "no-start"];
+const VALUE_GLOBALS: &[&str] = &[
+    "session",
+    "socket",
+    "token",
+    "runtime-dir",
+    "request-key",
+    "disable-extension",
+];
+const BOOL_GLOBALS: &[&str] = &["pretty", "no-start", "no-default-extensions"];
 
 fn is_global_name(name: &str) -> bool {
     VALUE_GLOBALS.contains(&name) || BOOL_GLOBALS.contains(&name)
@@ -259,12 +267,22 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                 i += 1;
                 continue;
             }
+            "--no-default-extensions" => {
+                globals.extensions.defaults_enabled = false;
+                i += 1;
+                continue;
+            }
             "--no-start" => {
                 globals.no_start = true;
                 i += 1;
                 continue;
             }
-            "--session" | "--socket" | "--token" | "--runtime-dir" | "--request-key" => {
+            "--session"
+            | "--socket"
+            | "--token"
+            | "--runtime-dir"
+            | "--request-key"
+            | "--disable-extension" => {
                 let value = argv.get(i + 1).ok_or_else(|| {
                     CliError::parse(format!("{arg} expects a value"))
                         .with_hint("Example: ba --session hero session.ping")
@@ -336,7 +354,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "search" => Invocation::Search(rest),
         "daemon" => Invocation::Daemon(rest),
         "session.list" => Invocation::SessionList(rest),
-        "extension" => Invocation::Extension(rest),
+        "extension" | "ext" => Invocation::Extension(rest),
         "fluid" => Invocation::Fluid(rest),
         #[cfg(feature = "farm")]
         "worker" => Invocation::Worker(rest),
@@ -415,10 +433,12 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "Channel: --channel, BAKU_CHANNEL, install.json, then stable. Paths override BAKU_PREFIX and BAKU_INSTALL.\n",
             "The previous version stays available to running sessions. Restart clients to reload the bundled skill.\n"
         ),
-        "extension" => concat!(
-            "Usage: ba extension <install|list|describe|verify|remove> [OPTIONS]\n\n",
+        "extension" | "ext" => concat!(
+            "Usage: ba ext <install|list|describe|verify|remove|enable|disable> [OPTIONS]\n\n",
             "Manage verified, BLAKE3-locked Baku extensions for a project:\n",
             "  install <dir|archive> [--project DIR] [--grant e1,e2]  verify & lock a package\n",
+            "  list [--project DIR]                                   origin, enabled and shadow status\n",
+            "  enable|disable ID|--all-defaults [--project DIR]        persist user or project policy\n",
             "  list --query <q> [--limit 1..3] [--project DIR]        1-turn ranked search (max 3)\n",
             "  describe <id|ext:sel> [--operation OP] [--full]        inspect one operation schema\n",
             "  verify [--project DIR]                                 re-verify lock, blobs & index\n",
@@ -711,6 +731,14 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
                 .map(|p| p.to_string_lossy().into_owned());
             check_conflict("runtime-dir", existing.as_deref(), &clean)?;
             globals.runtime_dir = Some(ba_protocol::platform::expand_home(&clean));
+        }
+        "disable-extension" => globals
+            .extensions
+            .disable(&value)
+            .map_err(|e| CliError::parse(e.message))?,
+        "no-default-extensions" => {
+            globals.extensions.defaults_enabled =
+                !parse_bool(&value).ok_or_else(|| CliError::parse("expected true or false"))?
         }
         "pretty" => {
             globals.pretty = parse_bool(&value).ok_or_else(|| {

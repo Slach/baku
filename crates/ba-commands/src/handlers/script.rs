@@ -256,7 +256,10 @@ pub fn scripts_available() -> bool {
 /// generation changes) or the request is cancelled. The first failure stops it, with that block's
 /// name in the error and the blocks that did run in `details.scripts_ran`.
 #[cfg(feature = "script")]
-pub fn run_text_scripts(ctx: &mut CommandContext<'_>) -> Result<Vec<String>, CommandError> {
+pub fn run_text_scripts(
+    ctx: &mut CommandContext<'_>,
+    request: &Value,
+) -> Result<Vec<String>, CommandError> {
     use std::time::{Duration, Instant};
 
     // The clock starts before the blocks are fetched and prepared: that work is the file's too.
@@ -330,6 +333,8 @@ pub fn run_text_scripts(ctx: &mut CommandContext<'_>) -> Result<Vec<String>, Com
         // The result is discarded, so no block can write a scratch file for a payload nobody sees.
         let params = json!({
             "code": block.source,
+            "no_default_extensions": request["no_default_extensions"],
+            "disable_extension": request["disable_extension"],
             "atomic": true,
             "module_paths": [],
             "timeout_ms": frozen_ms.min(remaining),
@@ -396,7 +401,10 @@ fn with_autorun_details(error: CommandError, name: &str, ran: &[String]) -> Comm
 
 /// Without the VM there is nothing to run a file's scripts with.
 #[cfg(not(feature = "script"))]
-pub fn run_text_scripts(_ctx: &mut CommandContext<'_>) -> Result<Vec<String>, CommandError> {
+pub fn run_text_scripts(
+    _ctx: &mut CommandContext<'_>,
+    _request: &Value,
+) -> Result<Vec<String>, CommandError> {
     Err(CommandError::new(
         ErrorCode::InvalidState,
         "session.open run_scripts needs script.run's confined VM, and this ba-daemon was built without it (--no-default-features)",
@@ -1786,7 +1794,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// The builtins are module sources like a program's own modules: each run evaluates them
     /// once, so their caches (`__T`, `__WC`) start empty and nothing here clears them. Clearing
     /// them after the modules' top levels ran would orphan every wrapper a module made there.
-    pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } ba.extensions = Object.freeze({ list: (o) => __ext.list(o), describe: (s, o) => __ext.describe(s, o), load: async (s) => { if (typeof s !== "string" || !s.startsWith("ext:")) throw new TypeError("ba.extensions.load: expected ext:<32hex>"); return await import(s); }, use: async (p) => { if (!p || typeof p !== "object" || typeof p.module !== "string" || !p.module.startsWith("ext:")) throw new TypeError("ba.extensions.use: expected {module:'ext:<32hex>',input}"); const m = await import(p.module); return await m.submit(p.input); } }); ba.fluid = Object.freeze({ solve: (cfg) => __fluid.solve(cfg), load_sequence_frame: (cfg) => __fluid.solve({...cfg, action:'load_sequence_frame'}), import_sequence: (cfg) => __fluid.solve({...cfg, action:'import_sequence'}), presets: () => __fluid.presets(), shaderPreset: (name) => __fluid.shaderPreset(name) }); __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
+    pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } ba.extensions = Object.freeze({ list: (o) => __ext.list(o), describe: (s, o) => __ext.describe(s, o), load: async (s) => { if (typeof s !== "string" || !s.startsWith("ext:")) throw new TypeError("ba.extensions.load: expected ext:<32hex>"); return await import(s); }, use: async (p) => { if (typeof p === "string") { const api = await import(__ext.selector(p)); return (await api.submit({})).output; } if (!p || typeof p !== "object" || typeof p.module !== "string" || !p.module.startsWith("ext:")) throw new TypeError("ba.extensions.use: expected {module:'ext:<32hex>',input}"); const m = await import(p.module); return await m.submit(p.input); } }); ba.fluid = Object.freeze({ solve: (cfg) => __fluid.solve(cfg), load_sequence_frame: (cfg) => __fluid.solve({...cfg, action:'load_sequence_frame'}), import_sequence: (cfg) => __fluid.solve({...cfg, action:'import_sequence'}), presets: () => __fluid.presets(), shaderPreset: (name) => __fluid.shaderPreset(name) }); __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
 
     /// fs, made by "bpy" (the first module a run evaluates, before any import binds fs): reading a
     /// member fs does not have throws a TypeError naming its methods, at the read, and for an append
@@ -1804,7 +1812,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             vec![
                 ("bpy", [BPY, FS].concat()),
                 ("mathutils", MATHUTILS.to_string()),
-                ("blood_motion", include_str!("blood_motion.js").to_owned()),
                 (
                     "bpy_extras.object_utils",
                     BPY_EXTRAS_OBJECT_UTILS.to_string(),
@@ -2686,6 +2693,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         } else {
             None
         };
+        let extensions =
+            ba_ext::Registry::new(ext_project.clone(), params).map_err(|e| ext_cmd_err(&e))?;
         let source = format!("{STUB}\n{code}");
         // The stub's bytes are the runner's, not the program's: the entry bound admits both, and
         // a module file still gets the caller's cap alone.
@@ -2697,7 +2706,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 entry: max_source + stub_bytes,
                 module: max_source,
             },
-            ext_project.as_deref(),
+            &extensions,
             unbound_lockfile.as_deref(),
         );
         let mut shape = Shape {
@@ -2817,7 +2826,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     limits,
                     &commands,
                     (Arc::clone(&fs), Arc::clone(&written)),
-                    (ext_project.clone(), unbound_lockfile.clone()),
+                    (extensions, unbound_lockfile),
                     Arc::clone(&budget),
                     Arc::clone(&policy),
                 )
@@ -3588,7 +3597,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         limits: Limits,
         commands: &[String],
         fs: (Arc<crate::handlers::script_fs::Roots>, Written),
-        ext_binding: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
+        ext_binding: (ba_ext::Registry, Option<std::path::PathBuf>),
         budget: Arc<Budget>,
         policy: Arc<Policy>,
     ) -> Result<Option<Outcome>, CommandError> {
@@ -3698,11 +3707,21 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     /// Host functions backing `ba.extensions.{list,describe,load,use}` and verified `ext:` facades.
     fn ext_host_object(
-        project_dir: Option<std::path::PathBuf>,
+        registry: ba_ext::Registry,
         unbound_lockfile: Option<std::path::PathBuf>,
     ) -> HostValue {
-        let proj_list = project_dir.clone();
-        let unbound_list = unbound_lockfile.clone();
+        let named = registry.clone();
+        let selector_fn = HostFunction::new(move |args, _| {
+            let id = args
+                .first()
+                .and_then(HostValue::to_json)
+                .unwrap_or(Value::Null);
+            let selector = named
+                .selector(id.as_str().unwrap_or_default(), None)
+                .map_err(|e| ext_err_val("ba.extensions.use", &e))?;
+            Ok(HostValue::from_json(&json!(selector)))
+        });
+        let list = registry.clone();
         let list_fn = HostFunction::new(move |args, _| {
             let opts = args
                 .first()
@@ -3718,30 +3737,21 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
                 .unwrap_or(ba_ext::MAX_SEARCH_LIMIT);
-            let reply = match &proj_list {
-                Some(dir) => ba_ext::search_project(dir, query, limit),
-                None => {
-                    if let Some(ref unbound) = unbound_list {
-                        Err(unbound_lockfile_error(unbound))
-                    } else if limit == 0 || limit > ba_ext::MAX_SEARCH_LIMIT {
-                        Err(ba_ext::ExtError::new(
-                            ba_ext::ExtErrorCode::ValidationError,
-                            format!(
-                                "search limit must be between 1 and {}",
-                                ba_ext::MAX_SEARCH_LIMIT
-                            ),
-                        ))
-                    } else {
-                        ba_ext::validate_query(query).map(|()| ba_ext::SearchReply {
-                            notice: ba_ext::UNTRUSTED_DATA_NOTICE.to_string(),
-                            items: Vec::new(),
-                            unique: false,
-                            more: false,
-                            deep: ba_ext::DEEP_HELP_HINT.to_string(),
-                        })
-                    }
-                }
-            };
+            if args.is_empty() || matches!(args.first(), Some(HostValue::Undefined)) {
+                return list
+                    .list()
+                    .map(|v| HostValue::from_json(&v))
+                    .map_err(|e| ext_err_val("ba.extensions.list", &e));
+            }
+            let reply = list.search(query, limit);
+            if reply.as_ref().is_ok_and(|reply| reply.items.is_empty())
+                && let Some(dir) = &unbound_lockfile
+            {
+                return Err(ext_err_val(
+                    "ba.extensions.list",
+                    &unbound_lockfile_error(dir),
+                ));
+            }
             match reply {
                 Ok(found) => Ok(HostValue::from_json(
                     &serde_json::to_value(&found).unwrap_or_else(|_| json!({})),
@@ -3750,8 +3760,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             }
         });
 
-        let proj_desc = project_dir.clone();
-        let unbound_desc = unbound_lockfile.clone();
+        let desc = registry.clone();
         let describe_fn = HostFunction::new(move |args, _| {
             let selector = match args.first() {
                 Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
@@ -3762,24 +3771,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .and_then(HostValue::to_json)
                 .and_then(|o| o.get("full").and_then(Value::as_bool))
                 .unwrap_or(true);
-            let Some(dir) = &proj_desc else {
-                let err = match &unbound_desc {
-                    Some(unbound) => unbound_lockfile_error(unbound),
-                    None => ba_ext::ExtError::new(
-                        ba_ext::ExtErrorCode::IndexChanged,
-                        format!("cannot describe '{selector}': no extensions project bound"),
-                    ),
-                };
-                return Err(ext_err_val("ba.extensions.describe", &err));
-            };
-            match ba_ext::describe_selector(dir, &selector, full) {
+            match desc.describe(&selector, None, full) {
                 Ok(val) => Ok(HostValue::from_json(&val)),
                 Err(e) => Err(ext_err_val("ba.extensions.describe", &e)),
             }
         });
 
-        let proj_val = project_dir.clone();
-        let unbound_val = unbound_lockfile.clone();
+        let val_registry = registry.clone();
         let validate_fn = HostFunction::new(move |args, _| {
             let selector = match args.first() {
                 Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
@@ -3789,17 +3787,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .get(1)
                 .and_then(HostValue::to_json)
                 .unwrap_or(Value::Null);
-            let Some(dir) = &proj_val else {
-                let err = match &unbound_val {
-                    Some(unbound) => unbound_lockfile_error(unbound),
-                    None => ba_ext::ExtError::new(
-                        ba_ext::ExtErrorCode::ExtNotInstalled,
-                        format!("cannot invoke '{selector}': no extensions project bound"),
-                    ),
-                };
-                return Err(ext_err_val("ba.extensions.use", &err));
-            };
-            let resolved = ba_ext::resolve_selector(dir, &selector)
+            let resolved = val_registry
+                .resolve(&selector)
                 .map_err(|e| ext_err_val("ba.extensions.use", &e))?;
             resolved
                 .validate_input(&input)
@@ -3807,8 +3796,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             Ok(HostValue::from_json(&input))
         });
 
-        let proj_plan = project_dir.clone();
-        let unbound_plan = unbound_lockfile.clone();
+        let plan_registry = registry.clone();
         let check_plan_fn = HostFunction::new(move |args, _| {
             let selector = match args.first() {
                 Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
@@ -3818,26 +3806,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .get(1)
                 .and_then(HostValue::to_json)
                 .unwrap_or(Value::Null);
-            let Some(dir) = &proj_plan else {
-                let err = match &unbound_plan {
-                    Some(unbound) => unbound_lockfile_error(unbound),
-                    None => ba_ext::ExtError::new(
-                        ba_ext::ExtErrorCode::ExtNotInstalled,
-                        format!("cannot check plan for '{selector}': no extensions project bound"),
-                    ),
-                };
-                return Err(ext_err_val("ba.extensions.use", &err));
-            };
-            let resolved = ba_ext::resolve_selector(dir, &selector)
+            let resolved = plan_registry
+                .resolve(&selector)
                 .map_err(|e| ext_err_val("ba.extensions.use", &e))?;
             resolved
-                .check_plan(dir, &plan)
+                .check_plan_in(plan_registry.project.as_deref(), &plan)
                 .map_err(|e| ext_err_val("ba.extensions.use", &e))?;
             Ok(HostValue::Undefined)
         });
 
-        let proj_asset = project_dir;
-        let unbound_asset = unbound_lockfile;
+        let asset_registry = registry.clone();
         let asset_fn = HostFunction::new(move |args, _| {
             let selector = match args.first() {
                 Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
@@ -3847,18 +3825,18 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
                 _ => String::new(),
             };
-            let Some(dir) = &proj_asset else {
-                let err = match &unbound_asset {
-                    Some(unbound) => unbound_lockfile_error(unbound),
-                    None => ba_ext::ExtError::new(
-                        ba_ext::ExtErrorCode::PackMissing,
-                        format!("cannot resolve asset '{name}': no extensions project bound"),
-                    ),
-                };
-                return Err(ext_err_val("ba.extensions.asset", &err));
-            };
-            let resolved = ba_ext::resolve_selector(dir, &selector)
+            let resolved = asset_registry
+                .resolve(&selector)
                 .map_err(|e| ext_err_val("ba.extensions.asset", &e))?;
+            let dir = asset_registry.project.as_deref().ok_or_else(|| {
+                ext_err_val(
+                    "ba.extensions.asset",
+                    &ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::PackMissing,
+                        "no project asset store bound",
+                    ),
+                )
+            })?;
             let path = resolved
                 .resolve_asset(dir, &name)
                 .map_err(|e| ext_err_val("ba.extensions.asset", &e))?;
@@ -3866,6 +3844,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         });
 
         HostValue::Object(vec![
+            ("selector".into(), HostValue::Function(selector_fn)),
             ("list".into(), HostValue::Function(list_fn)),
             ("describe".into(), HostValue::Function(describe_fn)),
             ("validate".into(), HostValue::Function(validate_fn)),
@@ -5371,8 +5350,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     fn error_value(cmd: &str, error: &CommandError) -> HostValue {
+        let code = if error
+            .details
+            .as_ref()
+            .is_some_and(|v| v["ext_code"] == "EXT_DISABLED")
+        {
+            "EXT_DISABLED"
+        } else {
+            error.code.as_str()
+        };
         let mut thrown = HostError::new(format!("{cmd}: {}", error.message))
-            .with_field("code", error.code.as_str())
+            .with_field("code", code)
             .with_field("retryable", error.code.is_retryable())
             .with_field("command", cmd);
         if let Some(hint) = &error.fix_hint {
@@ -8026,7 +8014,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     .as_ref()
                     .filter(|(exact, _)| raw_err == exact.as_str())
                     .map(|(_, error)| error);
+                // Dynamic imports fail in the module loader, outside the
+                // host-function error path. Preserve their extension code too.
+                let disabled = raw_err.starts_with("EXT_DISABLED: ");
                 let (code, hint) = match (&diagnostic.kind, from_command) {
+                    (_, None) if disabled => (
+                        ErrorCode::InvalidState,
+                        Some(ba_ext::ExtErrorCode::ExtDisabled.default_hint().to_string()),
+                    ),
                     (_, Some(error)) => (error.code, error.fix_hint.clone()),
                     (DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax, _) => (
                         ErrorCode::ValidationError,
@@ -8064,6 +8059,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 // One line: the message without its stack (the stack goes in details).
                 let first_line = message.lines().next().unwrap_or("").trim().to_string();
                 let mut details = json!({"kind": diagnostic.kind.name()});
+                if disabled {
+                    details["ext_code"] = json!("EXT_DISABLED");
+                } else if let Some(ext) = from_command
+                    .and_then(|e| e.details.as_ref())
+                    .filter(|v| v.get("ext_code").is_some())
+                {
+                    details["ext_code"] = ext["ext_code"].clone();
+                    if let Some(id) = ext.get("id") {
+                        details["id"] = id.clone();
+                    }
+                }
                 if let Some((file, line, column)) = &site {
                     details["file"] = json!(file);
                     details["line"] = json!(line);
@@ -8107,7 +8113,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // program, not the framework it called.
         matches!(
             file,
-            "bpy" | "mathutils" | "blood_motion" | "bl_ops" | "bpy_extras.object_utils" | "fs"
+            "bpy" | "mathutils" | "bl_ops" | "bpy_extras.object_utils" | "fs"
         ) || file.starts_with("std:")
     }
 
@@ -8216,6 +8222,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 specifier,
                 message,
             } => {
+                if let Some(reason) = message.strip_prefix("EXT_DISABLED: ") {
+                    return ext_cmd_err(&ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::ExtDisabled,
+                        reason,
+                    ));
+                }
                 let message = if message.contains(&format!("'{specifier}'")) {
                     message
                 } else {

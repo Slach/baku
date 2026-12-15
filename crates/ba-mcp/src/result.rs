@@ -567,7 +567,7 @@ pub fn error_catalog() -> Value {
 pub fn exit_code(code: &str) -> i32 {
     match serde_json::from_value::<ErrorCode>(json!(code)) {
         Ok(code) => code.exit_code(),
-        Err(_) if code == "SESSION_LIMIT" => EXIT_STATE,
+        Err(_) if matches!(code, "SESSION_LIMIT" | "EXT_DISABLED") => EXIT_STATE,
         Err(_) => EXIT_FAILURE,
     }
 }

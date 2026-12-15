@@ -1,5 +1,4 @@
-// Built-in script.run module. Blood Motion PR 17: camera{,_move,_map},
-// baku_ipc, take and warp_exr. No external modules, subprocesses or codecs.
+// Solved camera and render passes for Blood Motion PR 17.
 import { data as D, context as C } from "bpy";
 import { Matrix } from "mathutils";
 

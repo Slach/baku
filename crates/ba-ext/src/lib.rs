@@ -2,12 +2,13 @@
 //!
 //! Pure Rust, zero Blender dependency, fail-closed integrity and confinement:
 //! - RFC 8785 JCS + BLAKE3 canonical package identity (`baku.extension/1\0 || manifest_b3 || integrity_b3`)
+//! - Embedded defaults: read-only CAS overlay, shadowed by explicitly bound pins.
 //! - Project lockfile (`baku.extensions.lock`) with CAS blob store and atomic generations
 //! - Offline inverted index with precomputed <=512B cards, exact `tag:`/`cap:`/`id:` filters,
 //!   ranked free-text search, `QUERY_REQUIRED` guard (never dumps full catalog), <=2 KiB replies
 //! - Verified Psychoscript ESM pin resolver (`ext:<32hex>`) enforcing closed per-operation
 //!   import graphs, pre-invocation opt-in grant checks, and `INDEX_CHANGED` fencing.
-//!   Explicitly opted-in extensions run in `script.run`'s normal Psychoscript sandbox (no network,
+//!   Enabled extensions run in `script.run`'s normal Psychoscript sandbox (no network,
 //!   no processes, no native code, full atomic rollback); `effects`/`grants` are declared
 //!   metadata and pre-invocation gates, not an in-realm JS sandbox.
 
@@ -19,6 +20,8 @@ pub mod jcs;
 pub mod lock;
 pub mod manifest;
 pub mod path_hygiene;
+pub mod policy;
+pub mod registry;
 pub mod runtime;
 pub mod semver;
 
@@ -43,6 +46,8 @@ pub use manifest::{
     IntegrityEntry, IntegrityTable, KNOWN_EFFECTS, MAX_CARD_BYTES, OperationCardSpec,
     OperationSpec, QuickstartSpec, RuntimeSpec, validate_json_schema,
 };
+pub use policy::{Policy, set_enabled};
+pub use registry::Registry;
 pub use runtime::{
     EXT_FILE_PREFIX, ResolvedOperation, current_selectors, parse_ext_file_id,
     resolve_ext_relative_import, resolve_selector,

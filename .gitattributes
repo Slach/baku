@@ -5,3 +5,6 @@ patches/*.patch text eol=lf whitespace=-blank-at-eol
 # Shell scripts run under bash on every platform: a Windows autocrlf checkout must not add CR.
 *.sh text eol=lf
 *.md text eol=lf
+
+# Package bytes are pinned in integrity.json on every host.
+extensions/** text eol=lf

@@ -5,7 +5,7 @@ use crate::error::{ExtError, ExtErrorCode, ExtResult};
 use crate::jcs::{decode_hex32, encode_hex, parse_json_strict, to_jcs_string};
 use crate::lock::{
     LoadedPackage, Lockfile, index_file_path, load_lockfile, load_verified_package,
-    lockfile_digest, read_verified_blob, write_atomic,
+    lockfile_digest, write_atomic,
 };
 use crate::manifest::{MAX_CARD_BYTES, parse_effect};
 use serde::{Deserialize, Serialize};
@@ -118,7 +118,14 @@ impl ExtensionIndex {
         lock: &Lockfile,
         packages: &[LoadedPackage],
     ) -> ExtResult<Self> {
-        let project_key = project_identity_key(project_dir);
+        Self::build_with_key(project_identity_key(project_dir), lock, packages)
+    }
+
+    pub(crate) fn build_with_key(
+        project_key: String,
+        lock: &Lockfile,
+        packages: &[LoadedPackage],
+    ) -> ExtResult<Self> {
         let lock_digest = lockfile_digest(lock)?;
 
         let mut ops = Vec::new();
@@ -406,8 +413,43 @@ impl ExtensionIndex {
         Ok(index)
     }
 
+    /// Append a second read-only index for ranking, preserving the original
+    /// store-specific selectors and sorted posting lists.
+    #[allow(dead_code)] // The build script builds individual indexes only.
+    pub(crate) fn append(&mut self, other: &Self) {
+        let offset = self.ops.len();
+        for (dst, src) in [
+            (&mut self.by_tag, &other.by_tag),
+            (&mut self.by_cap, &other.by_cap),
+            (&mut self.by_id, &other.by_id),
+        ] {
+            for (key, indices) in src {
+                dst.entry(key.clone())
+                    .or_default()
+                    .extend(indices.iter().map(|i| i + offset));
+            }
+        }
+        for (key, list) in &other.postings {
+            self.postings
+                .entry(key.clone())
+                .or_default()
+                .extend(list.iter().map(|(i, t)| (i + offset, *t)));
+        }
+        self.selectors
+            .extend(other.selectors.iter().map(|(s, i)| (s.clone(), i + offset)));
+        self.ops.extend_from_slice(&other.ops);
+    }
+
     /// Execute a bounded 1-turn ranked search (`1 <= limit <= 3`).
     pub fn search(&self, query: &str, limit: usize) -> ExtResult<SearchReply> {
+        self.search_filtered(query, limit, |_| true)
+    }
+    pub(crate) fn search_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        include: impl Fn(&IndexedOperation) -> bool,
+    ) -> ExtResult<SearchReply> {
         if limit == 0 || limit > MAX_SEARCH_LIMIT {
             return Err(ExtError::new(
                 ExtErrorCode::ValidationError,
@@ -474,6 +516,9 @@ impl ExtensionIndex {
 
         for op_idx in candidate_indices {
             let op = &self.ops[op_idx];
+            if !include(op) {
+                continue;
+            }
             let mut covered = 0usize;
             let mut weight = 0u32;
             let mut op_specific_hits = 0usize;
@@ -757,7 +802,16 @@ pub fn describe_selector(project_dir: &Path, selector: &str, full: bool) -> ExtR
             ),
         )
     })?;
-    let entry = &index.ops[op_idx];
+    let entry = index
+        .ops
+        .get(op_idx)
+        .filter(|op| op.selector == selector)
+        .ok_or_else(|| {
+            ExtError::new(
+                ExtErrorCode::IndexChanged,
+                "inconsistent selector entry; re-run verification",
+            )
+        })?;
     let locked = lock.extensions.get(&entry.id).ok_or_else(|| {
         ExtError::new(
             ExtErrorCode::IndexChanged,
@@ -772,6 +826,16 @@ pub fn describe_selector(project_dir: &Path, selector: &str, full: bool) -> ExtR
     }
 
     let pkg = load_verified_package(project_dir, locked)?;
+    describe_operation(&index, entry, &pkg, full)
+}
+
+pub(crate) fn describe_operation(
+    index: &ExtensionIndex,
+    entry: &IndexedOperation,
+    pkg: &LoadedPackage,
+    full: bool,
+) -> ExtResult<Value> {
+    let locked = &pkg.locked;
     let op_spec = pkg.manifest.operations.get(&entry.op).ok_or_else(|| {
         ExtError::new(
             ExtErrorCode::IndexChanged,
@@ -806,19 +870,11 @@ pub fn describe_selector(project_dir: &Path, selector: &str, full: bool) -> ExtR
         }));
     }
 
-    let schema_entry = pkg.integrity.get(&op_spec.schema).ok_or_else(|| {
-        ExtError::new(
-            ExtErrorCode::HashMismatch,
-            format!("schema '{}' missing from integrity table", op_spec.schema),
-        )
-    })?;
-    let schema_bytes = read_verified_blob(
-        project_dir,
-        &schema_entry.blake3,
-        Some(schema_entry.bytes),
-        &op_spec.schema,
-    )?;
-    let schema_str = std::str::from_utf8(&schema_bytes).map_err(|_| {
+    let schema_bytes = pkg
+        .files
+        .get(&op_spec.schema)
+        .ok_or_else(|| ExtError::new(ExtErrorCode::HashMismatch, "missing schema"))?;
+    let schema_str = std::str::from_utf8(schema_bytes).map_err(|_| {
         ExtError::new(
             ExtErrorCode::InvalidManifest,
             format!("schema '{}' is not UTF-8", op_spec.schema),

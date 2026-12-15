@@ -9,6 +9,7 @@ use std::fmt;
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ExtErrorCode {
     QueryRequired,
+    ExtDisabled,
     ExtNotInstalled,
     IndexChanged,
     AbiMismatch,
@@ -32,6 +33,7 @@ impl ExtErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::QueryRequired => "QUERY_REQUIRED",
+            Self::ExtDisabled => "EXT_DISABLED",
             Self::ExtNotInstalled => "EXT_NOT_INSTALLED",
             Self::IndexChanged => "INDEX_CHANGED",
             Self::AbiMismatch => "ABI_MISMATCH",
@@ -56,6 +58,9 @@ impl ExtErrorCode {
         match self {
             Self::QueryRequired => {
                 "Provide a concise search query (1-12 terms, <=160 bytes), optionally with exact tag:x, cap:x, or id:x filters."
+            }
+            Self::ExtDisabled => {
+                "Enable the extension and remove any disabling flags or environment variables."
             }
             Self::ExtNotInstalled => {
                 "Install the extension with `ba extension install <dir|archive> --project <dir>` or re-search with ba_describe {topic:\"extensions\",query}."

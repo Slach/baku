@@ -214,6 +214,16 @@ Errors, jobs, config
   for external GPU work only; never wrap a Baku render or solve. Use session.shutdown when done.
 
 extensions
+  Default extensions ship in the binary. ba ext list and ba.extensions.list().items report
+  origin, enabled and shadows_default. Use await ba.extensions.use("baku.blood-motion") for
+  its API. An explicitly bound project (BAKU_EXTENSIONS=DIR or ba mcp --extensions DIR)
+  wins by ID with its own grants. Never bind from script root.
+  ba ext disable ID or ba ext disable --all-defaults; reverse with enable. Add --project DIR
+  for project scope. Settings: extensions.disabled and extensions.defaults_enabled in
+  the user baku/extensions.json or project .baku/extensions/policy.json.
+  For one invocation: --no-default-extensions or --disable-extension ID (repeatable);
+  BAKU_NO_DEFAULT_EXTENSIONS=1 or BAKU_DISABLE_EXTENSIONS=id1,id2. script.run accepts
+  no_default_extensions:true and disable_extension:["id"]. Any exclusion wins (EXT_DISABLED).
   Search installed extensions first; use matching operations instead of loose scripts.
   Query: ba_describe {topic:"extensions", query:"<terms> [tag:x] [cap:x] [id:x]"}.
   Returns top 3 ready-to-use cards (<=512B/card, <=2 KiB reply) with inline usage,
@@ -245,13 +255,16 @@ edit
   --rev N --id KEY --ops '[...]' (atomic, replayed by id), then ba edit build --project reel.
   ba edit help <op> prints one operation's example. MCP: ba mcp --edit DIR adds the edit tool.
   Its build action accepts args.conform with the same cut object.
-  Blood Motion: ba edit export --project reel --blood-motion out/edit.json [--rev N]
-  Keep edit.json with its baku-* directory. The active cut uses the exact picture rate, ZIP HALF
-  EXRs and stereo 48 kHz PCM24 stems (post-duck, before mastering). sources.json maps cuts to
-  selected shot take.json files with handles. The assembled take.json carries record events and
-  audio. Render all scene handles to the shared store first. New output only; ba edit help export.
-  For 3D passes in script.run, use a fresh root, set Cycles and import from "blood_motion":
-    import {importCamera, renderTake} from "blood_motion";
+  Open take: ba edit export --project reel --out out [--format take] [--rev N]
+  A new directory with take.json (baku.take/1), exact [num,den], sampled joins/retimes,
+  resolved events, associated linear RGBA HALF EXRs and stereo 48 kHz PCM24 WAVs starting at
+  sample zero (fades, automation, pan, ducking; before mastering). sources.json maps clips to
+  selected shot takes with handles. Render scene handles to the shared store first.
+  Blood Motion default extension: use the exported directory as root and run
+    const bm = await ba.extensions.use("baku.blood-motion");
+    return bm.toBloodMotionEdit(".", {out:"edit.json"});
+  For 3D passes use a fresh root, set Cycles and run:
+    const {importCamera, renderTake} = await ba.extensions.use("baku.blood-motion");
     importCamera(JSON.parse(fs.read("solve.json"))); // solved bm.camera/1, key each absolute frame
     return await renderTake({range:[1,3],rate:[30000,1001],passes:["beauty","shadow_mult","indirect_add"]});
   For radial camera-move supply {map:cameraMapReceipt} as importCamera's second argument, then

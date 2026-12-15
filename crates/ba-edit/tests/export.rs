@@ -1,8 +1,7 @@
-//! Run against a Blood Motion #17 checkout with BLOOD_MOTION=/.../scripts/motion.
 use anyhow::Result;
 use ba_edit::{Project, mix};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, path::Path};
 
 fn read(path: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
@@ -34,29 +33,43 @@ fn aligned_stems_and_source_events() -> Result<()> {
         "clips":[{"id":"a","at":[0,4],"shot":"hit","source_in":-1},
                  {"id":"hold","at":[4,31],"shot":"hit","source_in":0,"ramp":[[0,0],[27,0]]}],
         "stems":[{"id":"speech","source":"input.wav","role":"dialogue","at":47850,"samples":200},
-                 {"id":"bed","source":"input.wav","role":"music","at":-21,"fade_in":12,"samples":51000,
+                 {"id":"bed","source":"input.wav","role":"music","at":-21,"fade_in":42,"samples":51000,"pan":-1,
+                    "automation":{"gain":[{"at":0,"value":0.5},{"at":48000,"value":1.0}]},
                     "duck":{"key":"speech","duck_db":-12,"attack_ms":1,"release_ms":10,"hold_ms":1}}]}))?)?;
-    let path = root.join("handoff/edit.json");
-    assert!(p.export_blood_motion(&path, Some(1)).is_err());
+    let path = root.join("handoff");
+    assert!(p.export_take(&path, Some(1)).is_err());
     assert!(!path.exists());
-    let reply = p.export_blood_motion(&path, Some(0))?;
-    let doc = read(&path);
-    let tree = Path::new(reply["media"].as_str().unwrap());
+    let reply = p.export_take(&path, Some(0))?;
+    let doc = read(path.join("sources.json"));
+    let tree = Path::new(reply["path"].as_str().unwrap());
     let take = read(tree.join("take.json"));
     let shot = read(tree.join("shot-0/take.json"));
     assert_eq!(shot["frame_origin"], -2);
     assert_eq!(shot["events"][0]["source_frame"], 0);
-    assert_eq!(doc["media"]["shot-0"]["events"][0]["picture"], 2);
-    assert_eq!(doc["clips"][0]["in"], 1);
-    assert_eq!(doc["clips"][1]["at"], 4);
-    assert_eq!(doc["clips"][1]["duration"], 27);
+    assert_eq!(doc["clips"][0]["source_in"], -1);
+    assert_eq!(doc["clips"][1]["at"], json!([4, 31]));
+    let plate = exr::prelude::read_first_rgba_layer_from_file(
+        tree.join("shot-0/0.exr"),
+        |_, _| (0., 0., 0., 0.),
+        |p, _, v: (f32, f32, f32, f32)| *p = v,
+    )?;
+    let (r, g, b, a) = plate.layer_data.channel_data.pixels;
+    assert_eq!((r, b, a), (1., 0., 1.));
+    assert!((g - 0.21586).abs() < 0.0001);
+    assert!(
+        exr::prelude::MetaData::read_from_file(tree.join("shot-0/0.exr"), false)?.headers[0]
+            .channels
+            .list
+            .iter()
+            .all(|c| c.sample_type == exr::prelude::SampleType::F16)
+    );
     let events = take["events"].as_array().unwrap();
     assert_eq!(events.len(), 28);
     assert_eq!(events[27]["source_frame"], 30);
     assert_eq!(events[27]["sample_offset"], -37);
     assert_eq!(events[27]["world_pos_mm"], json!([100, -200, 300]));
     assert_eq!(take["rate"], json!([30000, 1001]));
-    assert_eq!(doc["rate"], "30000/1001");
+    assert_eq!(events[0]["sub_frame_ppm"], 654321);
     let t = p.snapshot()?;
     let n = t.samples()? as usize;
     let media: BTreeMap<_, _> = t
@@ -67,9 +80,9 @@ fn aligned_stems_and_source_events() -> Result<()> {
     let expected = mix::mix_block(&t.stems, &media, 0, n, &mut mix::MixState::default())?;
     assert!(expected.max_duck_db > 10.);
     let mut sum = vec![0.; 2 * n];
-    for (i, a) in take["audio"].as_array().unwrap().iter().enumerate() {
+    for a in take["audio"].as_array().unwrap() {
         let offset = a["start_offset_samples"].as_i64().unwrap();
-        assert_eq!(doc["clips"][i + 2]["audio_offset_samples"], offset);
+        assert_eq!(offset, 0);
         let file = tree.join(a["path"].as_str().unwrap());
         assert_eq!(a["sha256"], ba_frames::file_hash(&file)?);
         let mut w = hound::WavReader::open(file)?;
@@ -78,9 +91,30 @@ fn aligned_stems_and_source_events() -> Result<()> {
         assert_eq!(w.spec().channels, 2);
         assert_eq!(w.duration(), a["samples"].as_u64().unwrap() as u32);
         for (j, v) in w.samples::<i32>().enumerate() {
+            // Independent closed-form reference for this fixture. The key
+            // crosses the block boundary; the 1 ms hold ends at 48098.
+            let t = (j / 2) as f64;
+            let depth = 10_f64.powf(-12. / 20.);
+            let attack = ((t - 47849.).clamp(0., 248.) / -48.).exp();
+            let release = ((t - 48097.).max(0.) / -480.).exp();
+            let duck = 1. - (1. - depth) * (1. - attack) * release;
+            let fade = ((t + 21.) / 42.).min(1.);
+            let automation = 0.5 + 0.5 * ((t + 21.) / 48000.).min(1.);
+            let gain = match a["id"].as_str().unwrap() {
+                "bed" if j % 2 == 0 => duck * fade * automation,
+                "speech" if (47850.0..48050.0).contains(&t) => 1.,
+                _ => 0.,
+            };
+            let v = v?;
+            assert_eq!(
+                v,
+                (gain * 2097152.).round() as i32,
+                "PCM24 sample {j} of {}",
+                a["id"]
+            );
             let record = j as i64 - 2 * offset;
             if let Some(x) = sum.get_mut(record as usize) {
-                *x += v? as f32 / 8388608.;
+                *x += v as f32 / 8388608.;
             }
         }
     }
@@ -89,28 +123,7 @@ fn aligned_stems_and_source_events() -> Result<()> {
             .zip(expected.pcm)
             .all(|(x, y)| (x - y).abs() < 0.00000025)
     );
-    if let Some(bin) = std::env::var_os("BLOOD_MOTION") {
-        let status = Command::new(&bin)
-            .args(["project", "validate"])
-            .arg(&path)
-            .status()?;
-        assert!(status.success());
-        for (i, manifest) in [tree.join("take.json"), tree.join("shot-0/take.json")]
-            .iter()
-            .enumerate()
-        {
-            assert!(
-                Command::new(&bin)
-                    .args(["project", "import-take"])
-                    .arg(manifest)
-                    .args(["--engine", "linear", "-o"])
-                    .arg(root.join(format!("read-{i}.json")))
-                    .status()?
-                    .success()
-            );
-        }
-    }
-    assert!(p.export_blood_motion(&path, None).is_err());
-    assert_eq!(read(&path), doc);
+    assert!(p.export_take(&path, None).is_err());
+    assert_eq!(read(path.join("sources.json")), doc);
     Ok(())
 }

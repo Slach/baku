@@ -916,3 +916,68 @@ fn regression_shouldfix_untrusted_notice_and_reject_control_chars_in_usage() {
     let deep = describe_selector(&proj, &reply.items[0].module, true).unwrap();
     assert!(deep["notice"].as_str().unwrap().contains("Untrusted"));
 }
+
+#[test]
+fn bundled_package_uses_the_project_verifier_and_never_rescues_a_broken_pin() {
+    use ba_ext::Registry;
+    let dir = TempDir::new("overlay");
+    let id = "baku.blood-motion";
+    let mut host = Registry {
+        project: Some(dir.path().into()),
+        ..Registry::default()
+    };
+    let sel = host.selector(id, None).unwrap();
+    let api = host.resolve(&sel).unwrap();
+    assert_eq!(api.package.manifest.runtime.abi, ba_ext::HOST_RUNTIME_ABI);
+    assert!(api.closure.contains("edit.js"));
+    assert!(api.closure.contains("render.js"));
+    assert_eq!(api.effective_effects().len(), 4);
+    assert_eq!(
+        api.check_plan_in(None, &json!({"effects":["worker"]}))
+            .unwrap_err()
+            .code,
+        ExtErrorCode::CapabilityMissing
+    );
+    assert!(!dir.path().join(ba_ext::LOCKFILE_NAME).exists());
+    host.policy.defaults_enabled = false;
+    assert_eq!(
+        host.resolve(&sel).unwrap_err().code,
+        ExtErrorCode::ExtDisabled
+    );
+    assert_eq!(
+        host.selector(id, None).unwrap_err().code,
+        ExtErrorCode::ExtDisabled
+    );
+    assert!(
+        host.search("id:baku.blood-motion", 3)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions/baku-blood-motion");
+    let receipt = install(dir.path(), &src, Some(&[])).unwrap();
+    assert_eq!(api.pkg, receipt.pkg);
+    let project = host.selector(id, None).unwrap();
+    assert_ne!(sel, project);
+    assert_eq!(host.list().unwrap()["items"][0]["shadows_default"], true);
+    assert_eq!(
+        host.resolve(&sel).unwrap_err().code,
+        ExtErrorCode::IndexChanged
+    );
+    assert_eq!(
+        host.resolve(&project).unwrap_err().code,
+        ExtErrorCode::CapabilityMissing
+    );
+    set_grants(dir.path(), id, &api.grants).unwrap();
+    let current = host.selector(id, None).unwrap();
+    assert_eq!(host.resolve(&current).unwrap().pkg, api.pkg);
+    fs::write(
+        ba_ext::lock::blob_path(dir.path(), &receipt.manifest_b3).unwrap(),
+        b"changed",
+    )
+    .unwrap();
+    assert_eq!(
+        host.resolve(&current).unwrap_err().code,
+        ExtErrorCode::HashMismatch
+    );
+}

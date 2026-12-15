@@ -823,6 +823,8 @@ impl SessionManager {
         // env var into a shared daemon that other clients may attach to.
         command
             .env_remove("BAKU_EXTENSIONS")
+            .env_remove("BAKU_NO_DEFAULT_EXTENSIONS")
+            .env_remove("BAKU_DISABLE_EXTENSIONS")
             .env_remove("BAKU_EXTENSIONS_PROJECT");
         command.args(&self.daemon.args);
         command

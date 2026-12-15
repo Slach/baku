@@ -1,6 +1,6 @@
 //! script.run's modules: psychoscript-std's module system (static and dynamic imports, live
 //! bindings, one instance of each module per run) over ba's [`Loader`]. The builtins "bpy",
-//! "mathutils", "blood_motion", "bpy_extras.object_utils" and "bl_ops" are compiled once per process and shared by
+//! "mathutils", "bpy_extras.object_utils" and "bl_ops" are compiled once per process and shared by
 //! every run (their compiled form is an immutable `Arc` in psychoscript); every other specifier
 //! names a file under the module paths, read through [`Files`] (read-only, confined to the paths,
 //! cached by path, size and modification time, and read with a hard byte bound) with ba's
@@ -350,7 +350,7 @@ struct ExtCompileCache {
 /// ba's module loader: the builtins (compiled once, shared), then verified extension pins
 /// (`ext:`), then files under the module paths.
 pub struct Loader {
-    ext_project: Option<PathBuf>,
+    registry: ba_ext::Registry,
     unbound_lockfile: Option<PathBuf>,
     ext_cache: Mutex<ExtCompileCache>,
     files: Option<Files>,
@@ -388,6 +388,24 @@ impl Loader {
         ext_project: Option<PathBuf>,
         unbound_lockfile: Option<PathBuf>,
     ) -> Self {
+        Self::with_registry(
+            roots,
+            entry,
+            limits,
+            ba_ext::Registry {
+                project: ext_project,
+                policy: ba_ext::Policy::default(),
+            },
+            unbound_lockfile,
+        )
+    }
+    fn with_registry(
+        roots: &Roots,
+        entry: Option<&Path>,
+        limits: SourceLimits,
+        registry: ba_ext::Registry,
+        unbound_lockfile: Option<PathBuf>,
+    ) -> Self {
         let max_source_bytes = limits.module;
         let files = (!roots.0.is_empty()).then(|| Files {
             roots: roots.0.clone(),
@@ -396,7 +414,7 @@ impl Loader {
             ids: Mutex::default(),
         });
         Self {
-            ext_project,
+            registry,
             unbound_lockfile,
             ext_cache: Mutex::default(),
             files,
@@ -412,21 +430,18 @@ impl Loader {
         referrer: Option<&str>,
         specifier: &str,
     ) -> Result<Option<LoadedModule>, String> {
-        let project_dir = self.ext_project.as_deref().ok_or_else(|| {
-            if let Some(ref unbound) = self.unbound_lockfile {
-                format!(
-                    "{}: cannot resolve '{specifier}': found unbound {} in '{}'; extensions never auto-bind from script.run root (opt in explicitly with --extensions or BAKU_EXTENSIONS)",
-                    ba_ext::ExtErrorCode::ExtNotInstalled,
-                    ba_ext::LOCKFILE_NAME,
-                    unbound.display()
-                )
-            } else {
-                format!(
-                    "{}: cannot resolve '{specifier}': no extension project is bound to this session (opt in with --extensions or BAKU_EXTENSIONS)",
-                    ba_ext::ExtErrorCode::ExtNotInstalled
-                )
-            }
-        })?;
+        // Bare bundled IDs are reserved even when disabled. Only translate
+        // to a selector: evaluation still goes through the verified facade.
+        let named;
+        let specifier = if ba_ext::Registry::is_default(specifier) {
+            named = self
+                .registry
+                .selector(specifier, None)
+                .map_err(|e| e.to_string())?;
+            named.as_str()
+        } else {
+            specifier
+        };
 
         // Case 1: `ext:<32hex>` facade import from program or `ba.extensions.use`.
         // NEVER allow an extension module (`ext:` / `ext-file:`) to import another `ext:` selector!
@@ -437,8 +452,17 @@ impl Loader {
                     ba_ext::ExtErrorCode::UndeclaredImport
                 ));
             }
-            let resolved = ba_ext::resolve_selector(project_dir, specifier)
-                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+            let resolved = self.registry.resolve(specifier).map_err(|error| {
+                if error.code == ba_ext::ExtErrorCode::ExtNotInstalled
+                    && let Some(unbound) = &self.unbound_lockfile
+                {
+                    return format!(
+                        "{error}: found unbound {} in '{}'; opt in with --extensions or BAKU_EXTENSIONS",
+                        ba_ext::LOCKFILE_NAME, unbound.display()
+                    );
+                }
+                error.to_string()
+            })?;
             let cache_key = resolved.facade_cache_key();
             let mut cache = self.ext_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((module, has_tla)) = cache.compiled.get(&cache_key) {
@@ -466,7 +490,7 @@ impl Loader {
                     ba_ext::ExtErrorCode::UndeclaredImport
                 ));
             }
-            return self.load_ext_closure_file(project_dir, &selector, &rel_path);
+            return self.load_ext_closure_file(&selector, &rel_path);
         }
 
         // Case 3: Package-local import from an already verified `ext-file:<32hex>/<rel>`.
@@ -475,7 +499,7 @@ impl Loader {
         {
             let (selector, target_rel) = ba_ext::resolve_ext_relative_import(ref_id, specifier)
                 .map_err(|e| format!("{}: {}", e.code, e.message))?;
-            return self.load_ext_closure_file(project_dir, &selector, &target_rel);
+            return self.load_ext_closure_file(&selector, &target_rel);
         }
 
         Err(format!(
@@ -486,16 +510,17 @@ impl Loader {
 
     fn load_ext_closure_file(
         &self,
-        project_dir: &Path,
         selector: &str,
         rel_path: &str,
     ) -> Result<Option<LoadedModule>, String> {
         // Always re-verify lock generation, BLAKE3 root, ABI, and grants before reading or
         // serving a compiled cache hit!
-        let resolved = ba_ext::resolve_selector(project_dir, selector)
+        let resolved = self
+            .registry
+            .resolve(selector)
             .map_err(|e| format!("{}: {}", e.code, e.message))?;
         let source = resolved
-            .read_closure_source(project_dir, rel_path)
+            .read_closure_source(rel_path)
             .map_err(|e| format!("{}: {}", e.code, e.message))?;
         let module_id = format!(
             "{}{}/{}",
@@ -600,7 +625,10 @@ impl ModuleLoader for Loader {
         }
         // Reserved `ext:` / `ext-file:` specifiers and imports originating inside an extension
         // are ALWAYS handled by the verified pin resolver and NEVER fall back to `module_paths`.
-        if is_ext_id(specifier) || referrer.is_some_and(is_ext_id) {
+        if is_ext_id(specifier)
+            || referrer.is_some_and(is_ext_id)
+            || ba_ext::Registry::is_default(specifier)
+        {
             let loaded = self.load_extension(referrer, specifier)?;
             let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             match &loaded {
@@ -740,7 +768,7 @@ const MAX_SYSTEM_BYTES: usize = 32 << 20;
 /// source limits.
 type Key = (
     Vec<PathBuf>,
-    Option<PathBuf>,
+    ba_ext::Registry,
     Option<PathBuf>,
     Option<PathBuf>,
     usize,
@@ -787,16 +815,15 @@ pub fn modules(
     roots: &Roots,
     entry: Option<&Path>,
     limits: SourceLimits,
-    ext_project: Option<&Path>,
+    registry: &ba_ext::Registry,
     unbound_lockfile: Option<&Path>,
 ) -> (Modules, Arc<Loader>) {
     static CACHE: OnceLock<Mutex<Systems>> = OnceLock::new();
     let entry_dir = entry.and_then(Path::parent).map(Path::to_path_buf);
-    let ext_dir = ext_project.map(Path::to_path_buf);
     let unbound_dir = unbound_lockfile.map(Path::to_path_buf);
     let key: Key = (
         roots.0.clone(),
-        ext_dir.clone(),
+        registry.clone(),
         unbound_dir.clone(),
         entry_dir,
         limits.entry,
@@ -812,11 +839,11 @@ pub fn modules(
         cache.entries.insert(0, entry);
         return out;
     }
-    let loader = Arc::new(Loader::with_extensions_and_unbound(
+    let loader = Arc::new(Loader::with_registry(
         roots,
         entry,
         limits,
-        ext_dir,
+        registry.clone(),
         unbound_dir,
     ));
     let modules = Modules::from_arc(loader.clone()).with_limits(Limits {

@@ -218,13 +218,16 @@ Only when several agents build one production; a single agent needs none of this
 - `ba wait --as <role> [--job <session>:<job_id>]` is the only way to wait for another agent: it blocks, spending no turns, until work is assigned to you, someone notes your task, its needs are done, the named job ends, or a task you created is done, blocked or in review. Never poll or sleep.
 - `ba status` is the shared state: open tasks, latest artifacts (STALE marked), running jobs, GPU slots and queue. Answer status questions from it.
 
-## Blood Motion interchange
+## Default extensions and open takes
 
-- **Cut:** `ba edit export --project reel --blood-motion out/edit.json [--rev N]`. Use a new path and copy the adjacent `baku-*` folder with it. `sources.json` indexes the selected shot takes and original cuts; `take.json` opens the assembled picture and sound. The exact rate, cut positions and events travel with EXR plates; joins and retimes use the sampled pictures. Render scene handles first. Fades, pan and ducking are printed into stereo 48 kHz PCM24 stems; the master stays in `ba edit build`. Positive sample offsets seek, negative offsets delay. Check with `motion project validate out/edit.json`.
+- `ba ext list` / `ba.extensions.list().items` show origin, enabled state and shadowing. The binary includes verified default packages. Project pins (`BAKU_EXTENSIONS=DIR` or `ba mcp --extensions DIR`) take precedence, including their own grants. A script root never opts in.
+- `ba ext disable baku.blood-motion` or `ba ext disable --all-defaults`; use `enable` to undo. Add `--project DIR` for just that bound project. Restrictions combine with `--no-default-extensions`, repeatable `--disable-extension ID`, `BAKU_NO_DEFAULT_EXTENSIONS=1` and `BAKU_DISABLE_EXTENSIONS=id1,id2`. In script.run use `no_default_extensions:true` or `disable_extension:["id"]`. Disabled imports fail with `EXT_DISABLED`.
+- **Cut:** `ba edit export --project reel --out out [--format take] [--rev N]` creates a new directory. `sources.json` indexes full selected shots and original clips. `take.json` (baku.take/1) holds exact [num,den], [start,end), scene-linear associated RGBA HALF EXRs, resolved events and stereo 48 kHz PCM24 WAVs aligned at sample zero. Render scene handles first. Joins and retimes use sampled pictures. Gain, automation, fades, pan and ducking are printed before mastering.
+- **Blood Motion:** with the exported directory as script root, run `const bm = await ba.extensions.use("baku.blood-motion"); return bm.toBloodMotionEdit(".", {out:"edit.json"});` to write the PR #17 project. Keep it with the media; check with `motion project validate out/edit.json`.
 - **Solved 3D camera and passes:** set a fresh script root containing the solve, use Cycles and run:
 
 ```js
-import {importCamera, renderTake} from "blood_motion";
+const {importCamera, renderTake} = await ba.extensions.use("baku.blood-motion");
 const cam = importCamera(JSON.parse(fs.read("camera.json")));
 return await renderTake({range:[1,3], rate:[30000,1001], camera:"camera.json",
   passes:["beauty","shadow_mult","indirect_add","normal","stmap"], render:{camera:cam.name,samples:32}});

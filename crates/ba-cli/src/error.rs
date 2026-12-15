@@ -98,6 +98,12 @@ impl CliError {
 /// `retryable` (whether the same call may succeed unchanged; from the code unless already
 /// set) and `params`, the failing parameter paths, when the details name them.
 pub fn complete_error_body(body: &mut Map<String, Value>) {
+    if body
+        .get("details")
+        .is_some_and(|v| v["ext_code"] == "EXT_DISABLED")
+    {
+        body.insert("code".into(), json!("EXT_DISABLED"));
+    }
     if !body.contains_key("retryable") {
         let code = body.get("code").and_then(Value::as_str).unwrap_or("");
         let retryable = ba_mcp::result::retryable(code);

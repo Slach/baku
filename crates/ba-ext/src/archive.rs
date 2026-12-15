@@ -171,7 +171,9 @@ fn parse_tar(buf: &[u8]) -> ExtResult<BTreeMap<String, Vec<u8>>> {
         cleaned.push((trimmed.to_string(), bytes));
     }
 
-    let has_root_manifest = cleaned.iter().any(|(n, _)| n == "extension.json");
+    let has_root_manifest = cleaned
+        .iter()
+        .any(|(n, _)| n == "extension.json" || n == "baku.ext.json");
     let strip_prefix: Option<String> = if !has_root_manifest {
         let first_dir = cleaned[0].0.split('/').next().unwrap_or("");
         if !first_dir.is_empty()

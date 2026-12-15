@@ -353,13 +353,13 @@ impl Machine {
         // M-EDIT-5. After any journal traversal the exported take must
         // still agree with the independent per-picture model and gain.
         let temp = tempfile::tempdir()?;
-        let path = temp.path().join("edit.json");
-        let receipt = self.p.export_blood_motion(&path, Some(self.rev))?;
-        let doc: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let path = temp.path().join("take");
+        let receipt = self.p.export_take(&path, Some(self.rev))?;
+        let doc: serde_json::Value = serde_json::from_slice(&fs::read(path.join("sources.json"))?)?;
         let take: serde_json::Value =
             serde_json::from_slice(&fs::read(receipt["take"].as_str().context("take")?)?)?;
         ensure!(
-            doc["clips"][1]["at"] == cut.split && take["available"] == json!([0, cut.end]),
+            doc["clips"][1]["at"][0] == cut.split && take["available"] == json!([0, cut.end]),
             "M-EDIT-5: cut"
         );
         for (f, id) in ids.iter().enumerate() {
@@ -371,10 +371,8 @@ impl Machine {
                 "M-EDIT-5: wrong occurrence {f}: {e}"
             );
         }
-        let mut stem = hound::WavReader::open(
-            temp.path()
-                .join(doc["media"]["audio.vox"].as_str().context("voice")?),
-        )?;
+        let mut stem =
+            hound::WavReader::open(path.join(take["audio"][0]["path"].as_str().context("voice")?))?;
         ensure!(
             stem.duration() == n as u32 && stem.spec().bits_per_sample == 24,
             "M-EDIT-5: stem format"

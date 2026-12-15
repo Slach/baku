@@ -220,6 +220,7 @@ version = "0.4.30"
 dependencies = [
  "anyhow",
  "ba-commands",
+ "ba-ext",
  "ba-farm",
  "ba-protocol",
  "ba-spec",
@@ -264,6 +265,7 @@ dependencies = [
  "flate2",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "unicode-normalization",
 ]
