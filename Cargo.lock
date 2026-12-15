@@ -230,6 +230,7 @@ dependencies = [
  "anyhow",
  "ba-commands",
  "ba-farm",
+ "ba-fluid-gpu",
  "ba-imaging",
  "ba-mcp",
  "ba-protocol",

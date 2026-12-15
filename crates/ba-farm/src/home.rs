@@ -102,7 +102,7 @@ impl ProtocolHandler for Handler {
 }
 
 struct Offer {
-    mixed: bool,
+    calibrate: bool,
     source: Hash,
     relay: Arc<std::sync::atomic::AtomicU64>,
     scope: Scope,
@@ -286,7 +286,8 @@ impl Home {
                 continue;
             }
             let offer = Offer {
-                mixed: !self.exact(cohort, r.spec.recipe.device),
+                calibrate: !self.exact(cohort, r.spec.recipe.device)
+                    && r.spec.calibration != ba_protocol::farm::Calibration::Off,
                 source: r.bundle.digest,
                 relay: r.relay.clone(),
                 scope: Scope {
@@ -443,7 +444,7 @@ impl Home {
         {
             return Ok(());
         }
-        if o.mixed {
+        if o.calibrate {
             // The home always renders ordinal zero. Keep its immutable
             // receipt as the reference for the candidate profile's first unit.
             loop {
@@ -519,7 +520,7 @@ impl Home {
         let lease = r.pull(
             o.owner,
             o.bundle.manifest.recipe.device,
-            o.mixed,
+            o.calibrate,
             lanes,
             self.now(),
         )?;

@@ -16,7 +16,7 @@ use ba_commands::blend_digest;
 use ba_commands::handlers::render::{
     activate_cycles_device, enabled_cycles_devices, render_farm_unit,
 };
-use ba_commands::render_export::eligible;
+use ba_commands::render_export::fluids::Bundle;
 use ba_commands::shots::MAX_FRAME;
 use ba_protocol::farm::{Device, Recipe, Unit};
 use blender_sys::BlenderEngine;
@@ -133,11 +133,13 @@ pub(super) fn serve() -> Result<()> {
     // before opening a file: a mismatched build must not run scene scripts.
     require_autorun_disabled()?;
 
-    if let Some(digest) = expected_digest {
+    if let Some(digest) = &expected_digest {
         engine
             .file_open_copy(prepared.input())
             .context("cannot open the sealed scene")?;
-        eligible(&engine)
+        digest
+            .0
+            .eligible(&engine)
             .map_err(|why| anyhow!("scene is not eligible for remote rendering: {why}"))?;
         verify_reload(&engine, prepared.input(), digest)?;
     } else {
@@ -150,8 +152,15 @@ pub(super) fn serve() -> Result<()> {
 
     #[cfg(target_os = "macos")]
     let started = super::timestamp_us();
+    let bound = expected_digest
+        .as_ref()
+        .map(|(bundle, _)| bundle.bind(&engine, task.unit.frame, prepared.scratch()))
+        .transpose()?;
     let frame = render_farm_unit(&engine, task.recipe, task.unit, prepared.scratch())
         .map_err(|e| anyhow!("farm render failed: {e}"))?;
+    if let Some(bound) = bound {
+        bound.finish()?;
+    }
     if gpu && !matches!(blender_sys::cycles_kernels_state(), "none" | "ready") {
         bail!("Cycles kernels not ready");
     }
@@ -237,22 +246,28 @@ mod metal {
                     !task.probe && task.retain && task.recipe.device == Device::Metal,
                     "invalid retained task"
                 );
-                if let Some(recipe) = sealed {
-                    ensure!(recipe == task.recipe, "the recipe changed");
+                if let Some((recipe, _)) = &sealed {
+                    ensure!(*recipe == task.recipe, "the recipe changed");
                 } else {
                     let digest = input_digest(prepared.input())?;
                     engine.file_open_copy(prepared.input())?;
                     require_autorun_disabled()?;
-                    eligible(engine).map_err(anyhow::Error::msg)?;
-                    verify_reload(engine, prepared.input(), digest)?;
+                    digest.0.eligible(engine).map_err(anyhow::Error::msg)?;
+                    verify_reload(engine, prepared.input(), &digest)?;
                     ensure_backend(engine, task.recipe)?;
-                    sealed = Some(task.recipe);
+                    sealed = Some((task.recipe, digest.0));
                 }
                 fs::remove_dir_all(prepared.scratch())?;
                 fs::create_dir(prepared.scratch())?;
                 let started = super::super::timestamp_us();
+                let bound = sealed.as_ref().context("missing scene")?.1.bind(
+                    engine,
+                    task.unit.frame,
+                    prepared.scratch(),
+                )?;
                 let png = render_farm_unit(engine, task.recipe, task.unit, prepared.scratch())
                     .map_err(|e| anyhow!(e.message))?;
+                bound.finish()?;
                 validate_frame(&png, dimensions)?;
                 prepared.write_frame(&png)?;
                 self.reply(task.unit, started)?;
@@ -301,29 +316,30 @@ fn validate_task(task: &Task) -> Result<[u32; 2]> {
     Ok(dimensions)
 }
 
-fn input_digest(input: &std::path::Path) -> Result<(memmap2::Mmap, u64)> {
+fn input_digest(input: &std::path::Path) -> Result<(Bundle, u64)> {
     let file = std::fs::File::open(input)?;
     // SAFETY: the launcher has sealed this private read-only input for the
     // lifetime of the child; no writer or peer-supplied path is exposed.
     let bytes = unsafe { memmap2::Mmap::map(&file)? };
-    let digest = blend_digest::digest_blend(&bytes, &[])
+    let bundle = Bundle::parse(bytes)?;
+    let digest = blend_digest::digest_blend(bundle.blend(), &[])
         .map_err(anyhow::Error::msg)?
         .global;
-    Ok((bytes, digest))
+    Ok((bundle, digest))
 }
 
 fn verify_reload(
     engine: &BlenderEngine,
     input: &std::path::Path,
-    (bytes, expected): (memmap2::Mmap, u64),
+    (bundle, expected): &(Bundle, u64),
 ) -> Result<()> {
     let saved = engine
-        .file_save_exact_against(input, &bytes)
+        .file_save_exact_against(input, bundle.blend())
         .context("cannot re-save the reopened scene")?;
     let digest = blend_digest::digest_exact(&saved, &[], false).map_err(|why| {
         anyhow!("cannot digest the reopened scene although the sealed input was readable: {why}")
     })?;
-    if digest.global != expected {
+    if digest.global != *expected {
         bail!("reopened scene digest differs from the sealed input");
     }
     Ok(())

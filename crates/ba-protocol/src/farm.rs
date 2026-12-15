@@ -79,9 +79,21 @@ pub struct Unit {
     pub recipe_index: u32,
 }
 
+/// Only the home broker decides whether to issue calibration leases.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Calibration {
+    #[default]
+    Default,
+    Strict,
+    Off,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunSpec {
+    #[serde(default)]
+    pub calibration: Calibration,
     pub session: String,
     pub job: Option<String>,
     pub recipe: Recipe,

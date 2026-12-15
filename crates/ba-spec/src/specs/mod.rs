@@ -130,6 +130,8 @@ fn with_render_status(mut spec: CommandSpec) -> CommandSpec {
                     "estimated_worker_s":{"type":"number","minimum":0},
                     "remaining_local_s":{"type":"number","minimum":0},
                     "mae_milli":{"type":"integer","minimum":0},
+                    "p99_99":{"type":"integer","minimum":0,"maximum":255},
+                    "outliers_gt32":{"type":"integer","minimum":0},
                     "max":{"type":"integer","minimum":0}
                 },
                 "required":["reason"],

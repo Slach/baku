@@ -228,6 +228,7 @@ fn cpu_child_enforces_containment_pixel_parity_and_export_policy() {
     );
     let error = render_export::seal(&engine, root.path()).unwrap_err();
     assert_eq!(error, render_export::ASSET_OUTSIDE_ROOT);
+    sealed_fluid_take_seeks_out_of_order_and_restores_proxies(&engine);
 }
 
 #[cfg(target_os = "macos")]
@@ -332,4 +333,131 @@ async fn contained_metal_reference() {
         .expect("orphaned Metal child")
         .unwrap();
     assert_eq!(status.code(), Some(125), "child must stop on parent EOF");
+}
+
+/// A worker can play the sealed copy after the home files are gone.
+fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEngine) {
+    use ba_commands::render_export::fluids::Bundle;
+    use ba_fluid_gpu::{
+        export::{BfluidFrame, write_bfluid_file},
+        gas_solver::GasVolumeFrame,
+        mesher::FluidMesh,
+        vdb_writer::write_vdb_bytes,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let cache = root.join("take");
+    fs::create_dir(&cache).unwrap();
+    for frame in 1..=2 {
+        let mesh = FluidMesh {
+            positions: vec![[frame as f32, 0., 0.], [0., 1., 0.], [0., 0., 0.]],
+            normals: vec![[0., 0., 1.]; 3],
+            velocities: vec![[0.; 3]; 3],
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        };
+        write_bfluid_file(
+            &cache.join(format!("frame_{frame:04}.bfluid")),
+            &BfluidFrame {
+                frame,
+                mesh,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let gas = GasVolumeFrame {
+            frame,
+            resolution: [8; 3],
+            domain_min: [0.; 3],
+            voxel_size: 0.1,
+            active_bricks: vec![],
+            total_density: 0.,
+            max_temp_k: 300.,
+            step_ms: 0.,
+        };
+        fs::write(
+            cache.join(format!("smoke_{frame:04}.vdb")),
+            write_vdb_bytes(&gas, false).unwrap(),
+        )
+        .unwrap();
+    }
+    engine.file_reset(128, 128, 1, 24).unwrap();
+    let handlers = HandlerRegistry::new();
+    let specs = SpecRegistry::load_all();
+    let mut state = SessionState::new("farm-fluid-test");
+    let mut cfg = BaConfig::default();
+    let mut script = |code: &str| {
+        handlers
+            .dispatch(
+                "script.run",
+                &json!({"code":code}),
+                engine,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap()["result"]
+            .clone()
+    };
+    script(
+        r#"
+    const s=C.scene; s.render.engine="CYCLES";
+    const camera=D.objects.new("Cam",D.cameras.new("Cam"));
+    s.collection.objects.link(camera); camera.location=[0,0,5]; s.camera=camera;
+    const ob=D.objects.new("Water",D.meshes.new("Proxy"));
+    s.collection.objects.link(ob);
+    ob["baku_fluid_sequence_dir"]="//take";
+    const v=D.volumes.new("Mist"); s.collection.objects.link(D.objects.new("Smoke",v));
+    v.filepath="//take/smoke_0001.vdb"; v.is_sequence=true;
+    v.frame_start=1; v.frame_duration=2; v.frame_offset=0;
+    "#,
+    );
+    engine
+        .file_save(root.join("main.blend"), false, false)
+        .unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            cache.join("frame_0001.bfluid"),
+            cache.join("frame_0003.bfluid"),
+        )
+        .unwrap();
+        assert!(matches!(
+            Bundle::capture(engine, &root, &[3], true),
+            Err(render_export::ASSET_OUTSIDE_ROOT)
+        ));
+    }
+    let take = Bundle::capture(engine, &root, &[1, 2], true)
+        .unwrap()
+        .unwrap();
+    assert!(take.external());
+    let incoming = root.join("worker.blend");
+    fs::write(&incoming, &take.bytes).unwrap();
+    fs::remove_dir_all(&cache).unwrap();
+    let remote = root.join("worker");
+    fs::create_dir(&remote).unwrap();
+    let mut task = reference_task();
+    task["probe"] = json!(false);
+    task["unit"]["frame"] = json!(2);
+    if let Some(png) = cpu_child(&remote, &take.bytes, &task) {
+        ba_farm::png::validate(&png, [64, 64]).unwrap();
+    }
+    engine.file_open_copy(&incoming).unwrap();
+    take.eligible(engine).unwrap();
+    for frame in [2, 1] {
+        let guard = take.bind(engine, frame, &root).unwrap();
+        let actual = script(
+            "return [D.objects['Water'].data.vertices[0].co[0],D.volumes['Mist'].filepath];",
+        );
+        assert_eq!(actual[0].as_f64(), Some(frame as f64));
+        let file = actual[1].as_str().unwrap();
+        assert!(std::path::Path::new(file).starts_with(&root));
+        assert!(fs::metadata(file).unwrap().len() > 0);
+        guard.finish().unwrap();
+        assert_eq!(
+            script("return [D.objects['Water'].data.name,D.volumes['Mist'].is_sequence];"),
+            json!(["Proxy", true])
+        );
+        assert!(!std::path::Path::new(file).exists());
+    }
 }

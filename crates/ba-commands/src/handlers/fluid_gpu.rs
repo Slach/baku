@@ -14,7 +14,7 @@
 //! initialises a graphics driver.
 
 mod material;
-mod playback;
+pub(crate) mod playback;
 
 use crate::CommandContext;
 use ba_fluid_gpu::bench_scene;

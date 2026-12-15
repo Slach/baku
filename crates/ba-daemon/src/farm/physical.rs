@@ -159,6 +159,7 @@ fn sequence(device: Device) -> Result<()> {
         samples: 4,
     };
     let spec = RunSpec {
+        calibration: Default::default(),
         session: "film".into(),
         job: Some("physical".into()),
         recipe,

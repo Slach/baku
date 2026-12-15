@@ -181,7 +181,7 @@ fn flow_fields(
 /// The cache reader validates every index before it reaches this point. Reuse
 /// the existing Mesh ID (and hence material slots, transforms and modifiers).
 /// Blender 5.3 consumes POINT custom_normal float3s directly as vertex normals.
-fn upload(
+pub(crate) fn upload(
     engine: &BlenderEngine,
     name: &str,
     mut surface: Surface,

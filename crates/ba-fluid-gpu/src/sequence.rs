@@ -387,6 +387,15 @@ pub struct Sample {
     scalars: Option<ScalarCache>,
 }
 
+impl Sample {
+    /// Only indexed companion files are part of a portable sample.
+    pub fn scalar_filename(&self, layer: Layer) -> Option<String> {
+        self.scalars
+            .as_ref()
+            .map(|_| scalar_file(layer, self.frame))
+    }
+}
+
 /// Scene binding at bake time. Importers choose their own target rather than
 /// letting a file name an object to be overwritten.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]

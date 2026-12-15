@@ -15,8 +15,9 @@ use super::{
     render_sequence_run, render_tiles_cb, rna_bool, rna_i32, rna_str, unique_path, write_bytes,
 };
 use crate::CommandContext;
+use crate::render_export::fluids::Bundle;
 use crate::render_plan;
-use ba_protocol::farm::{Device, Outcome, Product, Recipe, RenderLane, RunSpec, Unit};
+use ba_protocol::farm::{Calibration, Device, Outcome, Product, Recipe, RenderLane, RunSpec, Unit};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use serde_json::json;
@@ -278,6 +279,7 @@ fn render_tile_unit(
 /// [`render_farm_unit`]; `verified` accepts a unit's checked PNG (local or remote). A unit is
 /// staged by ordinal in a fresh private directory, so no pre-existing file can satisfy it.
 pub(crate) struct FarmLane<'a> {
+    bundle: Option<&'a Bundle>,
     eng: &'a BlenderEngine,
     recipe: Recipe,
     dims: [u32; 2],
@@ -316,6 +318,7 @@ impl<'a> FarmLane<'a> {
         })?;
         let count = frames.len();
         Ok(Self {
+            bundle: None,
             eng,
             recipe,
             dims,
@@ -438,7 +441,17 @@ impl RenderLane for FarmLane<'_> {
             )
         })?;
         let started = Instant::now();
+        let bound = self
+            .bundle
+            .map(|b| b.bind(self.eng, unit.frame, &dir))
+            .transpose()
+            .map_err(|e| {
+                CommandError::new(ErrorCode::InvalidState, format!("Farm fluid input: {e}"))
+            })?;
         let rendered = render_farm_unit(self.eng, self.recipe, unit, &dir);
+        if let Some(bound) = bound {
+            bound.finish()?;
+        }
         let _ = std::fs::remove_dir_all(&dir);
         let png = rendered?;
         self.rendered_here = true;
@@ -534,7 +547,7 @@ fn stay_local(session: &str, reason: &'static str, report: &mut Report) {
 /// run splitting, repair and verification. The broker sees the entire pending
 /// list once per attempt, even if the public chunk cap is one.
 pub(super) struct SequenceFarm {
-    pub scene: memmap2::Mmap,
+    pub scene: Bundle,
     recipe: Recipe,
     session: String,
     stage: TempDir,
@@ -605,6 +618,7 @@ impl SequenceFarm {
         eng: &BlenderEngine,
         missing: Vec<i32>,
         chunk_size: usize,
+        calibration: Calibration,
         report: &mut Report,
     ) -> Result<(), CommandError> {
         self.batch = None;
@@ -615,14 +629,16 @@ impl SequenceFarm {
         }
         let stage = TempDir(unique_path(self.directory(), "pending"));
         let mut lane = FarmLane::new(eng, self.recipe, missing, stage.path().to_owned())?;
+        lane.bundle = Some(&self.scene);
         let spec = RunSpec {
+            calibration,
             session: self.session.clone(),
             job: jobs::current_job_id(),
             recipe: self.recipe,
             frames: lane.frames.clone(),
             chunk_size: chunk_size as u32,
         };
-        match render_plan::run(&spec, &self.scene, &mut lane)? {
+        match render_plan::run(&spec, &self.scene.bytes, &mut lane)? {
             Outcome::Local(reason) => {
                 render_plan::local_only(&self.session, reason);
                 report.local(reason, render_plan::local_warning(reason));
@@ -631,6 +647,13 @@ impl SequenceFarm {
             }
             Outcome::Complete => {}
             Outcome::HomeOnly(detail) => report.home_only(detail),
+            Outcome::Mixed(other) if calibration == Calibration::Off => {
+                self.mixed = self.recipe.device != other;
+                report.warnings.push(format!(
+                    "{} contributed frames with farm calibration off. Pixels may differ.",
+                    other.backend()
+                ));
+            }
             Outcome::Mixed(other) if self.recipe.device == other => {
                 report.warnings.push(format!(
                     "Mixed Cycles preview: different {} profiles passed a common frame comparison. Pixels can vary across machines.",
@@ -681,7 +704,7 @@ impl SequenceFarm {
 
 pub(super) fn prepare_sequence(
     ctx: &CommandContext<'_>,
-    count: usize,
+    frames: &[i32],
     [width, height, percentage]: [i32; 3],
     samples: Option<i32>,
     audio: Option<&Path>,
@@ -693,7 +716,7 @@ pub(super) fn prepare_sequence(
     }
     let eng = ctx.engine;
     let recipe = (|| {
-        if count < 2 {
+        if frames.len() < 2 {
             return Err("single_frame");
         }
         if rna_str(eng, "scene.render.engine").as_deref() != Some("CYCLES") {
@@ -726,8 +749,9 @@ pub(super) fn prepare_sequence(
         }
     };
     crate::render_flush::prepare(eng)?;
-    let scene = match seal(eng, &ctx.state.scratch_dir) {
-        Ok(bytes) => bytes,
+    let scene = match Bundle::capture(eng, &ctx.state.scratch_dir, frames, true) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
         Err(reason) => {
             render_plan::local_only(session, reason);
             report.local(reason, render_plan::export_warning(reason));
@@ -870,6 +894,7 @@ pub(crate) fn run_sheet(
     let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-sheet"));
     let mut lane = FarmLane::new(eng, recipe, frames.to_vec(), stage.path().to_path_buf())?;
     let spec = RunSpec {
+        calibration: Calibration::Default,
         session: session.clone(),
         job: jobs::current_job_id(),
         recipe,

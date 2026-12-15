@@ -246,7 +246,11 @@ farm
   At home: ba --session NAME worker host <worker-id>; paste the printed ticket into that
   prompt. The grant shares the session's whole scene. ba status shows the lanes (idle: ready);
   renders then use them with no extra parameters. ba worker revoke <id> removes access.
-  Pack external assets; stills, previews and bakes stay local.
+  render.sequence --farm-calibration default compares mixed profiles on the first frame:
+  mean channel difference <= 2 and p99.99 <= 32 (8-bit). strict uses max <= 32 instead;
+  off skips comparison for trusted fleets. See ba status → farm.jobs[].calibration.
+  External Baku Fluid and OpenVDB sequences travel with the scene (see physics).
+  Pack other external assets; stills, previews and bakes stay local.
 
 physics
   Start with ba fluid presets or ba.fluid.presets() instead of a custom harness.
@@ -304,6 +308,11 @@ physics
   check a downstream dry witness too. Then render the range with render.sequence.
   Multi-frame layered or sequence_dir solves create a
   keyed collection (output_object, default FluidGPU); save the .blend for self-contained playback.
+  .bfluid = Baku Fluid, a generic binary fluid cache for water, beer, espresso, honey, blood, etc.
+  For lightweight render.sequence playback, save the scene and set a proxy mesh object's
+  baku_fluid_sequence_dir to "//take" and baku_fluid_layer to "liquid" or "spray".
+  Keep sequence.json and .scalars companions. Use Blender Volume sequences for smoke/fire (.vdb).
+  Farm workers receive only referenced samples under the saved scene's folder.
   take.gpu_fluid.layers lists the sampled tracks. liquid: .bfluid mesh + velocity;
   spray: .bfluid live droplets instanced by Geometry Nodes. Cycles Beer–Lambert transmission
   and volume absorption bind by default; override materials:{liquid:"Glass",spray:"Drops"}

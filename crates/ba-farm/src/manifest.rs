@@ -1,6 +1,7 @@
 //! Canonical, bounded descriptors for exact farm payloads.
 //!
-//! A [`Manifest`] freezes one exact byte string - a packed scene or a returned
+//! A [`Manifest`] freezes one exact byte string - a scene with its optional
+//! indexed Baku Fluid/OpenVDB payload or a returned
 //! PNG - into equal-sized leaves with a short tail. Every chunk carries both hashes the farm
 //! contract needs: SHA-256 for the release-grade identity and BLAKE3 for the
 //! content-addressed store key. The encoded descriptor is the root of the

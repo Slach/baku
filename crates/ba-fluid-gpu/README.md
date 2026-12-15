@@ -161,6 +161,20 @@ Automatic charts target a common 6.5 mm pitch and coarsen together if needed to 
 
 ## Playback and checks
 
+**`.bfluid` means Baku Fluid.** The binary mesh and particle cache is independent
+of the preset: water, beer, espresso, honey, blood and custom mixtures all use it.
+The same sequence system exports smoke and fire grids as OpenVDB (`.vdb`).
+
+For lightweight `render.sequence` playback, save the scene next to the take
+directory. On an existing mesh with its materials set, use
+`D.objects["Pour"]["baku_fluid_sequence_dir"] = "//take"` and
+`D.objects["Pour"]["baku_fluid_layer"] = "liquid"` (or `"spray"` on a droplet
+proxy with its instancer). Keep the index and scalar companions together.
+For volumes use a Blender Volume with e.g. `//smoke/frame_0001.vdb` and
+sequence timing enabled. The farm bundles the requested samples. Each lane
+binds temporary data for one frame and restores the scene afterward. Use
+`import_sequence` instead when the saved file needs standalone Blender playback.
+
 `sequence.json` indexes the liquid mesh (`frame_####.bfluid`), every live secondary (`spray_####.bfluid`) and enabled compressed grids (`*.ba_mseq`). The point track carries radius, velocity, kind, slot, lifetime and age. A slot persists while the drop lives and can be reused after retirement. The reader also exposes legacy embedded secondaries.
 
 `ba.fluid.import_sequence({sequence_dir:'gate', output_object:'Replay'})` creates ordinary keyed Blender objects, shared droplet instances and Cycles materials. `materials:{liquid:'MyGlass',spray:'MyDrops'}` selects existing materials per layer. Set `auto_material:false` for an unshaded inspection. For a single sample, use `ba.fluid.load_sequence_frame({sequence_dir:'gate',object:'Points',layer:'spray',frame:30})`.

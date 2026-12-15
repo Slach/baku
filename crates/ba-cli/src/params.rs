@@ -70,6 +70,11 @@ pub fn coerce_params_with_stdin(
             Some((key, value)) => (key.to_string(), Some(value.to_string())),
             None => (body.to_string(), None),
         };
+        let key = if spec.name == "render.sequence" && key == "farm-calibration" {
+            "farm_calibration".to_owned()
+        } else {
+            key
+        };
         if key.is_empty() {
             return Err(CliError::validation("empty flag name '--'")
                 .with_hint("Use --name value or --name=value."));
@@ -1075,6 +1080,26 @@ mod tests {
         let err = coerce_params(&spec, &tokens(&["--mode", "c"])).expect_err("enum");
         assert_eq!(err.code, "VALIDATION_ERROR");
         assert!(err.message.contains("mode"));
+    }
+
+    #[test]
+    fn farm_calibration_is_a_sequence_only_cli_alias() {
+        let spec = ba_spec::SpecRegistry::find_command("render.sequence").unwrap();
+        for mode in ["default", "strict", "off"] {
+            let p = coerce_params(
+                &spec,
+                &tokens(&["--out_dir", "test", "--farm-calibration", mode]),
+            )
+            .unwrap();
+            assert_eq!(p["farm_calibration"], mode);
+        }
+        assert!(
+            coerce_params(
+                &spec,
+                &tokens(&["--out_dir", "test", "--farm-calibration", "loose"])
+            )
+            .is_err()
+        );
     }
 
     #[test]

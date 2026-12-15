@@ -1,0 +1,634 @@
+//! Fluid tracks ride in the same immutable, chunk-verified farm input. The exact
+//! blend is the prefix (Blender stops at ENDB). Only home resolves source paths.
+//! The child materializes one requested sample at a time under its private scratch.
+use super::{ASSET_OUTSIDE_ROOT, LOCAL_ONLY, MAX_EXPORT_BYTES, MISSING_DATA, TOO_LARGE};
+use crate::handlers::asset::{
+    Handles,
+    rna::{Arg, R},
+};
+use crate::handlers::fluid_gpu::playback;
+use anyhow::{Context, Result, ensure};
+use ba_fluid_gpu::sequence::{Layer, MANIFEST, Sequence, Surface};
+use blender_sys::{BlenderEngine, rna};
+use memmap2::Mmap;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{Read, Write},
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+const MAGIC: &[u8; 8] = b"BAFLUID1";
+const MAX_INDEX: usize = 32 << 20;
+type Span = Range<usize>;
+
+#[derive(Serialize, Deserialize)]
+struct Sample {
+    number: u32,
+    data: Option<Span>, // None only for a clipped VDB frame.
+    scalars: Option<Span>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Track {
+    name: String,
+    layer: Layer,
+    index: Option<Span>,
+    frames: BTreeMap<i32, Sample>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Index {
+    blend: usize,
+    tracks: Vec<Track>,
+}
+
+pub struct Bundle {
+    pub bytes: Mmap,
+    index: Index,
+}
+
+struct Source {
+    name: String,
+    raw: String,
+    layer: Layer,
+    timing: Option<Timing>,
+}
+
+struct Timing {
+    duration: i64,
+    start: i64,
+    offset: i64,
+    mode: String,
+}
+
+fn prop(id: R, key: &str) -> Option<String> {
+    let value = rna::idprop_get(id.0, key).ok()?;
+    (value.tag == rna::STRING)
+        .then(|| value.text().into_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn sources(volumes: bool) -> Result<Vec<Source>, String> {
+    let data = R::data()?;
+    let mut result = Vec::new();
+    for ob in data.ptr("objects")?.items()? {
+        if ob.string("type")? != "MESH" {
+            continue;
+        }
+        // Keyed imports use baku_fluid_sequence as a collection label, not a path.
+        let raw = if let Some(path) = [
+            "baku_fluid_sequence_dir",
+            "baku_fluid_path",
+            "baku_fluid_bfluid_dir",
+            "baku_fluid_dir",
+            "baku_fluid_sequence_path",
+        ]
+        .iter()
+        .find_map(|key| prop(ob, key))
+        {
+            path
+        } else if let Some(path) = prop(ob, "baku_fluid_sequence") {
+            if let Some(group) = data.ptr("collections")?.named(&path)?
+                && prop(group, "baku_fluid_sequence").as_ref() == Some(&path)
+            {
+                continue;
+            }
+            path
+        } else {
+            continue;
+        };
+        if ob.opt("library")?.is_some() || ob.ptr("data")?.opt("library")?.is_some() {
+            return Err("linked fluid proxy".into());
+        };
+        let layer = match prop(ob, "baku_fluid_layer").as_deref() {
+            Some("spray") => Layer::Spray,
+            Some("liquid") | None => Layer::Liquid,
+            _ => return Err("unsupported Baku Fluid layer".into()),
+        };
+        result.push(Source {
+            name: ob.string("name")?,
+            raw,
+            layer,
+            timing: None,
+        });
+    }
+    if volumes {
+        for v in data.ptr("volumes")?.items()? {
+            let raw = v.string("filepath")?;
+            if raw.to_ascii_lowercase().ends_with(".vdb") && v.opt("packed_file")?.is_none() {
+                result.push(Source {
+                    name: v.string("name")?,
+                    raw,
+                    layer: Layer::Vdb,
+                    timing: if v.boolean("is_sequence")? {
+                        Some(Timing {
+                            duration: v.int("frame_duration")?.into(),
+                            start: v.int("frame_start")?.into(),
+                            offset: v.int("frame_offset")?.into(),
+                            mode: v.string("sequence_mode")?,
+                        })
+                    } else {
+                        None
+                    },
+                });
+            }
+        }
+    }
+    Ok(result)
+}
+
+// Blender's volume_sequence_frame: offset is applied after cycling.
+fn volume_frame(v: &Timing, frame: i32) -> Result<Option<i32>, String> {
+    let n = v.duration;
+    if n <= 0 {
+        return Ok(None);
+    }
+    let t = i64::from(frame) - v.start;
+    let i = match v.mode.as_str() {
+        "CLIP" if !(0..n).contains(&t) => return Ok(None),
+        "CLIP" | "EXTEND" => t.clamp(0, n - 1),
+        "REPEAT" => t.rem_euclid(n),
+        "PING_PONG" if n == 1 => 0,
+        "PING_PONG" => n - 1 - (t.rem_euclid(2 * n - 2) - (n - 1)).abs(),
+        _ => return Err("unknown volume sequence mode".into()),
+    };
+    i32::try_from(i + 1 + v.offset)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+fn numbered(path: &Path, frame: i32) -> Result<PathBuf> {
+    let stem = path
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .context("invalid fluid filename")?;
+    let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '#');
+    let width = stem.len() - prefix.len();
+    ensure!(
+        (1..=18).contains(&width),
+        "expected numbered fluid filename"
+    );
+    let ext = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .context("missing fluid extension")?;
+    Ok(path.with_file_name(format!("{prefix}{frame:0width$}.{ext}")))
+}
+
+struct Writer {
+    file: File,
+    root: PathBuf,
+    pos: usize,
+    seen: BTreeMap<PathBuf, Span>,
+}
+
+impl Writer {
+    fn check(&self, path: &Path) -> Result<()> {
+        let relative = path.strip_prefix(&self.root).context(ASSET_OUTSIDE_ROOT)?;
+        let mut entry = self.root.clone();
+        for part in relative.components() {
+            ensure!(
+                matches!(part, std::path::Component::Normal(_)),
+                ASSET_OUTSIDE_ROOT
+            );
+            entry.push(part);
+            let meta = fs::symlink_metadata(&entry)?;
+            ensure!(!meta.is_symlink(), ASSET_OUTSIDE_ROOT);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(meta.file_attributes() & 0x400 == 0, ASSET_OUTSIDE_ROOT);
+            }
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, path: PathBuf) -> Result<Span> {
+        if let Some(span) = self.seen.get(&path) {
+            return Ok(span.clone());
+        }
+        self.check(&path)?;
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(meta.is_file() && meta.len() > 0, MISSING_DATA);
+        let end = (self.pos as u64)
+            .checked_add(meta.len())
+            .context(TOO_LARGE)?;
+        ensure!(end <= MAX_EXPORT_BYTES, TOO_LARGE);
+        let mut input = File::open(&path)?;
+        let mut header = [0; 8];
+        input.read_exact(&mut header)?;
+        let supported = match path.extension().and_then(|s| s.to_str()) {
+            Some("bfluid") => header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC),
+            Some("scalars") => header.starts_with(b"BSAT"),
+            Some(ext) if ext.eq_ignore_ascii_case("vdb") => header == *b" BDV\0\0\0\0",
+            _ => path.file_name().is_some_and(|f| f == MANIFEST),
+        };
+        ensure!(supported, MISSING_DATA);
+        self.file.write_all(&header)?;
+        ensure!(
+            std::io::copy(
+                &mut Read::by_ref(&mut input).take(meta.len() - 8),
+                &mut self.file
+            )? == meta.len() - 8
+                && input.metadata()?.len() == meta.len(),
+            "fluid sample changed"
+        );
+        let span = self.pos..end as usize;
+        self.pos = span.end;
+        self.seen.insert(path, span.clone());
+        Ok(span)
+    }
+
+    fn track(&mut self, source: Source, base: &Path, frames: &[i32]) -> Result<Track> {
+        let raw = source.raw.strip_prefix("//").unwrap_or(&source.raw);
+        let path = crate::render_inputs::resolve_export_path(
+            base.join(raw).to_str().context(MISSING_DATA)?,
+            base,
+        )
+        .context(MISSING_DATA)?;
+        let layer = source.layer;
+        let direct = path
+            .extension()
+            .is_some_and(|e| e == "bfluid" || e == "json")
+            || layer == Layer::Vdb;
+        let dir = if direct {
+            path.parent().context(MISSING_DATA)?
+        } else {
+            &path
+        };
+        self.check(dir)?;
+        let mut track = Track {
+            name: source.name,
+            layer,
+            index: None,
+            frames: BTreeMap::new(),
+        };
+        let sequence = if layer != Layer::Vdb && dir.join(MANIFEST).try_exists()? {
+            let seq = Sequence::open(dir)?;
+            track.index = Some(self.add(dir.join(MANIFEST))?);
+            Some(seq)
+        } else {
+            None
+        };
+        for &frame in frames {
+            let mut sample = Sample {
+                number: 0,
+                data: None,
+                scalars: None,
+            };
+            if layer == Layer::Vdb {
+                sample.data = match &source.timing {
+                    Some(timing) => volume_frame(timing, frame)
+                        .map_err(anyhow::Error::msg)?
+                        .map(|i| self.add(numbered(&path, i)?))
+                        .transpose()?,
+                    None => Some(self.add(path.clone())?),
+                };
+            } else {
+                let f = u32::try_from(frame)?;
+                if let Some(seq) = &sequence {
+                    ensure!((seq.frame_start..=seq.frame_end).contains(&f), MISSING_DATA);
+                    let src = if layer == Layer::Spray && seq.embedded_spray() {
+                        Layer::Liquid
+                    } else {
+                        layer
+                    };
+                    let i = ((f - seq.frame_start) / seq.output.stride) as usize;
+                    let row = seq
+                        .layers
+                        .get(&src)
+                        .and_then(|rows| rows.get(i))
+                        .context(MISSING_DATA)?;
+                    sample.number = row.frame;
+                    sample.data = Some(self.add(dir.join(src.file(row.frame)))?);
+                    if let Some(file) = row.scalar_filename(src) {
+                        sample.scalars = Some(self.add(dir.join(file))?);
+                    }
+                } else {
+                    ensure!(layer == Layer::Liquid, "spray requires sequence.json");
+                    sample.number = f;
+                    let file = if direct {
+                        ensure!(
+                            path.extension().is_some_and(|e| e == "bfluid"),
+                            MISSING_DATA
+                        );
+                        numbered(&path, frame)?
+                    } else {
+                        dir.join(layer.file(f))
+                    };
+                    sample.data = Some(self.add(file)?);
+                }
+            }
+            track.frames.insert(frame, sample);
+        }
+        Ok(track)
+    }
+}
+
+impl Bundle {
+    /// A local fallback needs the same animated meshes, but Blender already
+    /// resolves its own local volume paths.
+    pub fn capture(
+        engine: &BlenderEngine,
+        scratch: &Path,
+        frames: &[i32],
+        farm: bool,
+    ) -> Result<Option<Self>, &'static str> {
+        let inputs = {
+            let _scope = Handles::acquire().map_err(|_| LOCAL_ONLY)?;
+            sources(farm).map_err(|_| LOCAL_ONLY)?
+        };
+        if !farm && inputs.is_empty() {
+            return Ok(None);
+        }
+        let volumes: Vec<_> = inputs
+            .iter()
+            .filter(|s| s.layer == Layer::Vdb)
+            .map(|s| s.name.as_str())
+            .collect();
+        let blend = if farm {
+            Some(super::exact(engine, scratch, &volumes)?)
+        } else {
+            None
+        };
+        if inputs.is_empty() {
+            return Ok(blend.map(|bytes| Self {
+                index: Index {
+                    blend: bytes.len(),
+                    tracks: vec![],
+                },
+                bytes,
+            }));
+        }
+        let file = PathBuf::from(engine.file_path());
+        let base = file.parent().ok_or(ASSET_OUTSIDE_ROOT)?;
+        let root = std::env::var_os("BAKU_FARM_FLUID_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| base.to_owned());
+        if !super::narrow_root(&root) || !base.is_absolute() {
+            return Err(ASSET_OUTSIDE_ROOT);
+        }
+        Self::pack(
+            blend.as_deref().unwrap_or_default(),
+            scratch,
+            root,
+            base,
+            inputs,
+            frames,
+        )
+        .map(Some)
+        .map_err(|e| match e.to_string().as_str() {
+            ASSET_OUTSIDE_ROOT => ASSET_OUTSIDE_ROOT,
+            TOO_LARGE => TOO_LARGE,
+            _ => MISSING_DATA,
+        })
+    }
+
+    fn pack(
+        blend: &[u8],
+        scratch: &Path,
+        root: PathBuf,
+        base: &Path,
+        inputs: Vec<Source>,
+        frames: &[i32],
+    ) -> Result<Self> {
+        ensure!(
+            inputs.len().saturating_mul(frames.len()) <= MAX_INDEX / 64,
+            TOO_LARGE
+        );
+        let mut file = tempfile::tempfile_in(scratch)?;
+        file.write_all(blend)?;
+        let mut writer = Writer {
+            file,
+            root,
+            pos: blend.len(),
+            seen: BTreeMap::new(),
+        };
+        let tracks = inputs
+            .into_iter()
+            .map(|s| writer.track(s, base, frames))
+            .collect::<Result<Vec<_>>>()?;
+        let metadata = serde_json::to_vec(&Index {
+            blend: blend.len(),
+            tracks,
+        })?;
+        ensure!(
+            metadata.len() <= MAX_INDEX
+                && (writer.pos + metadata.len() + 12) as u64 <= MAX_EXPORT_BYTES,
+            TOO_LARGE
+        );
+        writer.file.write_all(&metadata)?;
+        writer
+            .file
+            .write_all(&(metadata.len() as u32).to_le_bytes())?;
+        writer.file.write_all(MAGIC)?;
+        // SAFETY: anonymous staging file, no writes after mapping.
+        Self::parse(unsafe { Mmap::map(&writer.file)? })
+    }
+
+    /// Only called after the worker has verified the entire farm manifest.
+    pub fn parse(bytes: Mmap) -> Result<Self> {
+        let index = if bytes.ends_with(MAGIC) {
+            let end = bytes.len().checked_sub(12).context("short fluid footer")?;
+            let len = u32::from_le_bytes(bytes[end..end + 4].try_into()?) as usize;
+            ensure!(len <= MAX_INDEX && len <= end, "invalid fluid index");
+            let index: Index = serde_json::from_slice(&bytes[end - len..end])?;
+            ensure!(
+                index.blend <= end - len && !index.tracks.is_empty(),
+                "invalid blend prefix"
+            );
+            for track in &index.tracks {
+                ensure!(
+                    matches!(track.layer, Layer::Liquid | Layer::Spray | Layer::Vdb),
+                    "invalid fluid layer"
+                );
+                for span in track.index.iter().chain(
+                    track
+                        .frames
+                        .values()
+                        .flat_map(|s| s.data.iter().chain(&s.scalars)),
+                ) {
+                    ensure!(
+                        span.start >= index.blend && span.start < span.end && span.end <= end - len,
+                        "invalid fluid extent"
+                    );
+                }
+            }
+            index
+        } else {
+            Index {
+                blend: bytes.len(),
+                tracks: vec![],
+            }
+        };
+        Ok(Self { bytes, index })
+    }
+
+    pub fn blend(&self) -> &[u8] {
+        &self.bytes[..self.index.blend]
+    }
+    pub fn external(&self) -> bool {
+        !self.index.tracks.is_empty()
+    }
+
+    pub fn eligible(&self, engine: &BlenderEngine) -> Result<(), &'static str> {
+        let names: Vec<_> = self
+            .index
+            .tracks
+            .iter()
+            .filter(|t| t.layer == Layer::Vdb)
+            .map(|t| t.name.as_str())
+            .collect();
+        super::eligible_rooted(engine, None, &names)
+    }
+
+    pub fn bind(&self, engine: &BlenderEngine, frame: i32, scratch: &Path) -> Result<BoundFrame> {
+        let mut guard = BoundFrame::default();
+        if !self.external() {
+            return Ok(guard);
+        }
+        let _handles = Handles::acquire().map_err(anyhow::Error::msg)?;
+        let data = R::data().map_err(anyhow::Error::msg)?;
+        for track in &self.index.tracks {
+            let sample = track
+                .frames
+                .get(&frame)
+                .context("frame absent from fluid bundle")?;
+            let tmp = tempfile::tempdir_in(scratch)?;
+            let dir = tmp.path();
+            if track.layer == Layer::Vdb {
+                let v = data
+                    .ptr("volumes")
+                    .and_then(|c| c.named(&track.name))
+                    .map_err(anyhow::Error::msg)?
+                    .context("missing volume")?;
+                let Some(span) = &sample.data else { continue };
+                let path = dir.join("sample.vdb");
+                fs::write(&path, &self.bytes[span.clone()])?;
+                let raw = v.string("filepath").map_err(anyhow::Error::msg)?;
+                let text = path.to_str().context("invalid scratch path")?;
+                let seq = v.boolean("is_sequence").map_err(anyhow::Error::msg)?;
+                guard.volumes.push((track.name.clone(), raw, seq, tmp));
+                v.set_bool("is_sequence", false)
+                    .and_then(|()| v.set_str("filepath", text))
+                    .map_err(anyhow::Error::msg)?;
+                continue;
+            }
+            let bytes = &self.bytes[sample.data.clone().context("missing surface")?];
+            let (surface, time, mixed, foam, current) = if let Some(index) = &track.index {
+                fs::write(dir.join(MANIFEST), &self.bytes[index.clone()])?;
+                let seq = Sequence::open(dir)?;
+                let source = if track.layer == Layer::Spray && seq.embedded_spray() {
+                    Layer::Liquid
+                } else {
+                    track.layer
+                };
+                let file = dir.join(source.file(sample.number));
+                fs::write(&file, bytes)?;
+                if let Some(span) = &sample.scalars {
+                    fs::write(file.with_extension("scalars"), &self.bytes[span.clone()])?;
+                }
+                let f = u32::try_from(frame)?;
+                let liquid = track.layer == Layer::Liquid;
+                (
+                    seq.load(dir, track.layer, f)?,
+                    seq.sample_time(f),
+                    liquid && seq.mixed,
+                    liquid && seq.foam.is_some(),
+                    liquid && !seq.legacy_foam(),
+                )
+            } else {
+                let cache = ba_fluid_gpu::export::read_bfluid_bytes(bytes)?;
+                ensure!(cache.frame == sample.number, "wrong Baku Fluid frame");
+                (
+                    Surface {
+                        mesh: cache.mesh,
+                        scalars: vec![],
+                    },
+                    0.,
+                    false,
+                    false,
+                    false,
+                )
+            };
+            let ob = data
+                .ptr("objects")
+                .and_then(|c| c.named(&track.name))
+                .map_err(anyhow::Error::msg)?
+                .context("missing fluid object")?;
+            let mesh = ob.ptr("data").map_err(anyhow::Error::msg)?;
+            ensure!(
+                ob.string("type").map_err(anyhow::Error::msg)? == "MESH",
+                "invalid fluid object"
+            );
+            let name = mesh.string("name").map_err(anyhow::Error::msg)?;
+            let copy = mesh.make("copy", &[]).map_err(anyhow::Error::msg)?;
+            if let Err(error) = ob.set_ptr("data", Some(copy)) {
+                let _ = data
+                    .ptr("meshes")
+                    .and_then(|c| c.exec("remove", &[Arg::Ptr(copy)]));
+                return Err(anyhow::Error::msg(error));
+            }
+            guard.meshes.push((track.name.clone(), name));
+            playback::upload(engine, &track.name, surface, time, mixed, foam, current)
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(guard)
+    }
+}
+
+/// Restore by name: render callbacks may have ended the original RNA scope.
+#[derive(Default)]
+pub struct BoundFrame {
+    volumes: Vec<(String, String, bool, tempfile::TempDir)>,
+    meshes: Vec<(String, String)>,
+}
+
+impl BoundFrame {
+    /// Report a restoration error before the caller publishes this frame.
+    /// Drop also restores on early returns and cancellation.
+    pub fn finish(mut self) -> Result<(), ba_protocol::CommandError> {
+        self.restore().map_err(|e| {
+            ba_protocol::CommandError::new(
+                ba_protocol::ErrorCode::InvalidState,
+                format!("Restoring fluid playback: {e}"),
+            )
+        })
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        if self.meshes.is_empty() && self.volumes.is_empty() {
+            return Ok(());
+        }
+        let _handles = Handles::acquire()?;
+        let data = R::data()?;
+        for (name, raw, seq, _tmp) in self.volumes.drain(..) {
+            let volume = data.ptr("volumes")?.named(&name)?.ok_or("missing volume")?;
+            volume.set_str("filepath", &raw)?;
+            volume.set_bool("is_sequence", seq)?;
+        }
+        for (name, old) in self.meshes.drain(..) {
+            let objects = data.ptr("objects")?;
+            let meshes = data.ptr("meshes")?;
+            let ob = objects.named(&name)?.ok_or("missing fluid mesh object")?;
+            let tmp = ob.ptr("data")?;
+            ob.set_ptr(
+                "data",
+                Some(meshes.named(&old)?.ok_or("missing original mesh")?),
+            )?;
+            meshes.exec("remove", &[Arg::Ptr(tmp)])?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BoundFrame {
+    fn drop(&mut self) {
+        if let Err(error) = self.restore() {
+            eprintln!("ba: restoring fluid playback: {error}");
+        }
+    }
+}

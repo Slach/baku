@@ -4757,20 +4757,56 @@ fn render_sequence(
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
     #[cfg(feature = "farm")]
+    let calibration = match get_str(params, "farm_calibration")?.unwrap_or("default") {
+        "default" => ba_protocol::farm::Calibration::Default,
+        "strict" => ba_protocol::farm::Calibration::Strict,
+        "off" => ba_protocol::farm::Calibration::Off,
+        _ => {
+            return Err(invalid(
+                "Unknown farm calibration",
+                "Choose default, strict or off.",
+            ));
+        }
+    };
+    #[cfg(feature = "farm")]
     let mut farm = farm::prepare_sequence(
         ctx,
-        frames.len(),
+        &frames,
         resolution,
         effective_samples,
         audio.as_deref(),
         &mut farm_report,
     )?;
     #[cfg(feature = "farm")]
-    let sealed = farm.as_ref().map(|f| &f.scene[..]);
+    let local_fluids = if farm.is_none() {
+        crate::render_export::fluids::Bundle::capture(eng, &ctx.state.scratch_dir, &frames, false)
+            .map_err(|e| {
+            invalid(
+                format!("Baku Fluid playback: {e}"),
+                "Check the saved scene and its relative sequence directory.",
+            )
+        })?
+    } else {
+        None
+    };
+    #[cfg(feature = "farm")]
+    let external = local_fluids.is_some() || farm.as_ref().is_some_and(|f| f.scene.external());
+    #[cfg(not(feature = "farm"))]
+    let external = false;
+    // Each fluid sample has its own transient mesh/volume. Never reuse a
+    // frame keyed solely by the unchanged proxy mesh in the .blend.
+    let chunk_size = if external { 1 } else { chunk_size };
+    #[cfg(feature = "farm")]
+    let sealed = farm.as_ref().map(|f| f.scene.blend());
     #[cfg(not(feature = "farm"))]
     let sealed = None;
-    let store = ba_frames::Store::from_env();
+    let store = if external {
+        None
+    } else {
+        ba_frames::Store::from_env()
+    };
     let mut cache_off = match (&store, size) {
+        _ if external => Some("external_fluid".to_owned()),
         (None, _) => Some("frame_store_disabled".to_owned()),
         (_, None) => Some("cropped_border".to_owned()),
         _ => None,
@@ -4807,7 +4843,7 @@ fn render_sequence(
         #[cfg(feature = "farm")]
         if let Some(farm) = &mut farm {
             if let Some(missing) = pending.take() {
-                farm.dispatch(eng, missing, chunk_size, &mut farm_report)?;
+                farm.dispatch(eng, missing, chunk_size, calibration, &mut farm_report)?;
             }
             if let Some(intervals) = farm.supply(run, stage)? {
                 chunks.push(json!({
@@ -4821,6 +4857,13 @@ fn render_sequence(
                 return Ok(());
             }
         }
+        #[cfg(feature = "farm")]
+        let bound = farm
+            .as_ref()
+            .map(|f| &f.scene)
+            .or(local_fluids.as_ref())
+            .map(|b| b.bind(eng, run[0], stage))
+            .transpose()?;
         let t0 = Instant::now();
         let (res, intervals) = console
             .chunk(run, step, || {
@@ -4842,6 +4885,10 @@ fn render_sequence(
                 );
                 error
             })?;
+        #[cfg(feature = "farm")]
+        if let Some(bound) = bound {
+            bound.finish()?;
+        }
         check_freestyle_script_error()?;
         chunks.push(json!({
             "frame_start": res.frame_start,

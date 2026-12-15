@@ -115,15 +115,26 @@ pub fn canonical(data: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
 pub struct Metrics {
     pub mae_milli: u32,
     pub max: u8,
+    /// Nearest-rank 99.99th percentile of all channel differences.
+    pub p99_99: u8,
+    pub outliers_gt32: u32,
 }
 
 impl Metrics {
-    /// Conservative preview parity gate: normalized mean error at most 2/255
-    /// and normalized worst sample at most 32/255.
+    /// At least 99.99% of samples must be within 32, including alpha.
     pub fn acceptable(self) -> bool {
-        // Rounding up does not change the comparison: ceil(x) <= 2000 exactly
-        // when x <= 2000.
-        self.mae_milli <= MAE_MILLI_LIMIT && self.max <= MAX_SAMPLE_LIMIT
+        self.mae_milli <= MAE_MILLI_LIMIT && self.p99_99 <= MAX_SAMPLE_LIMIT
+    }
+
+    pub(crate) fn passes(self, policy: ba_protocol::farm::Calibration) -> bool {
+        use ba_protocol::farm::Calibration;
+        match policy {
+            Calibration::Default => self.acceptable(),
+            Calibration::Strict => {
+                self.mae_milli <= MAE_MILLI_LIMIT && self.max <= MAX_SAMPLE_LIMIT
+            }
+            Calibration::Off => true,
+        }
     }
 }
 
@@ -148,15 +159,31 @@ pub fn compare(reference: &[u8], candidate: &[u8], dimensions: [u32; 2]) -> Resu
 
     let mut total = 0u64;
     let mut max = 0u8;
+    // At most 64M pixels x 4 channels. No sorted sample buffer.
+    let mut histogram = [0u32; 256];
     for (&left, &right) in reference.pixels.iter().zip(&candidate.pixels) {
         let difference = left.abs_diff(right);
+        histogram[difference as usize] += 1;
         total += u64::from(difference);
         max = max.max(difference);
     }
     let samples = reference.pixels.len() as u64;
     let mae_milli = u32::try_from((total * 1000).div_ceil(samples))
         .context("mean sample error does not fit in u32")?;
-    Ok(Metrics { mae_milli, max })
+    // Discard exactly floor(N/10000) highest samples; for N < 10000 use max.
+    let mut tail = samples as u32 / 10_000;
+    let mut p99_99 = max;
+    while histogram[p99_99 as usize] <= tail {
+        tail -= histogram[p99_99 as usize];
+        p99_99 -= 1;
+    }
+    let outliers_gt32 = histogram[MAX_SAMPLE_LIMIT as usize + 1..].iter().sum();
+    Ok(Metrics {
+        mae_milli,
+        max,
+        p99_99,
+        outliers_gt32,
+    })
 }
 
 fn decode(data: &[u8], dimensions: [u32; 2]) -> Result<Decoded> {
@@ -747,7 +774,9 @@ mod tests {
                 metrics,
                 Metrics {
                     mae_milli: 0,
-                    max: 0
+                    max: 0,
+                    p99_99: 0,
+                    outliers_gt32: 0,
                 }
             );
             assert!(metrics.acceptable());
@@ -764,7 +793,9 @@ mod tests {
             compare(&reference, &candidate, [2, 1]).unwrap(),
             Metrics {
                 mae_milli: 500,
-                max: 3
+                max: 3,
+                p99_99: 3,
+                outliers_gt32: 0,
             }
         );
 
@@ -774,7 +805,9 @@ mod tests {
             compare(&reference, &candidate, [1, 1]).unwrap(),
             Metrics {
                 mae_milli: 334,
-                max: 1
+                max: 1,
+                p99_99: 1,
+                outliers_gt32: 0,
             }
         );
     }
@@ -811,7 +844,9 @@ mod tests {
             compare(&reference, &at_mae_limit, [2, 2]).unwrap(),
             Metrics {
                 mae_milli: 2_000,
-                max: 2
+                max: 2,
+                p99_99: 2,
+                outliers_gt32: 0,
             }
         );
         assert!(
@@ -836,7 +871,9 @@ mod tests {
             compare(&reference, &at_max_limit, [8, 1]).unwrap(),
             Metrics {
                 mae_milli: 1_000,
-                max: 32
+                max: 32,
+                p99_99: 32,
+                outliers_gt32: 0,
             }
         );
         assert!(
@@ -847,6 +884,34 @@ mod tests {
         let over = compare(&reference, &over_max_limit, [8, 1]).unwrap();
         assert_eq!(over.max, 33);
         assert!(!over.acceptable());
+    }
+
+    #[test]
+    fn isolated_ray_ties_pass_but_broad_drift_does_not() {
+        let pixels = vec![0; 100_000];
+        let baseline = encode(250, 100, Color::Rgba, &pixels, false);
+        let mut changed = pixels;
+        let metrics = |data: &[u8]| {
+            compare(
+                &baseline,
+                &encode(250, 100, Color::Rgba, data, false),
+                [250, 100],
+            )
+            .unwrap()
+        };
+        changed[..10].fill(84);
+        let m = metrics(&changed);
+        assert_eq!(
+            (m.mae_milli, m.max, m.p99_99, m.outliers_gt32),
+            (9, 84, 0, 10)
+        );
+        assert!(m.acceptable());
+        assert!(!m.passes(ba_protocol::farm::Calibration::Strict));
+        changed[10] = 33;
+        assert_eq!(metrics(&changed).p99_99, 33);
+        assert!(!metrics(&changed).acceptable());
+        changed.fill(3);
+        assert!(!metrics(&changed).acceptable());
     }
 
     #[test]

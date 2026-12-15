@@ -491,7 +491,7 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         let advanced: &[&str] = match spec.name.as_str() {
             "render.frame" => &["view", "strict_warnings"],
             "render.contact_sheet" => &["views"],
-            "render.sequence" => &["strict_warnings"],
+            "render.sequence" => &["strict_warnings", "farm_calibration"],
             "script.run" => &["rollback"],
             _ => &[],
         };

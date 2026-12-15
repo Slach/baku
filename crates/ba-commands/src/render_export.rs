@@ -33,6 +33,8 @@ use crate::eligibility::Rna;
 use blender_sys::{BlenderEngine, rna};
 use std::path::{Component, Path, PathBuf};
 
+pub mod fluids;
+
 /// Biggest exact copy the broker accepts. A larger scene keeps the ordinary
 /// local path; it is never truncated or split.
 pub const MAX_EXPORT_BYTES: u64 = ba_protocol::farm::MAX_SCENE_BYTES;
@@ -131,7 +133,7 @@ const SEAL_NAME: &str = ".sealed.blend";
 /// is [`ASSET_OUTSIDE_ROOT`], because granting a root is an operator decision
 /// and is never inferred from the scene.
 pub fn eligible(engine: &BlenderEngine) -> Result<(), &'static str> {
-    eligible_rooted(engine, None)
+    eligible_rooted(engine, None, &[])
 }
 
 /// The same check after a restricted open, when the child's materialized bundle
@@ -146,10 +148,14 @@ pub fn eligible_in_root(engine: &BlenderEngine, root: &Path) -> Result<(), &'sta
     if !narrow_root(root) {
         return Err(ASSET_OUTSIDE_ROOT);
     }
-    eligible_rooted(engine, Some(root))
+    eligible_rooted(engine, Some(root), &[])
 }
 
-fn eligible_rooted(engine: &BlenderEngine, root: Option<&Path>) -> Result<(), &'static str> {
+fn eligible_rooted(
+    engine: &BlenderEngine,
+    root: Option<&Path>,
+    volumes: &[&str],
+) -> Result<(), &'static str> {
     if crate::eligibility::process_state_changed() {
         return Err(PROCESS_STATE);
     }
@@ -157,14 +163,17 @@ fn eligible_rooted(engine: &BlenderEngine, root: Option<&Path>) -> Result<(), &'
         return Err(RENDER_RUNNING);
     }
     let blend = PathBuf::from(engine.file_path());
-    scoped(|| inspect(&blend, root))?;
+    scoped(|| inspect(&blend, root, volumes))?;
     if root.is_none() {
         // Follow the typed checks with the shim's live BPath walk. It skips
         // packed data, expands owner-relative paths and catches path fields
         // a new Blender version might add before this adapter knows them.
         let paths = engine.external_paths_json().map_err(|_| LOCAL_ONLY)?;
         let paths: Vec<String> = serde_json::from_str(&paths).map_err(|_| LOCAL_ONLY)?;
-        if !paths.is_empty() {
+        if paths
+            .iter()
+            .any(|path| volumes.is_empty() || !path.to_ascii_lowercase().ends_with(".vdb"))
+        {
             return Err(ASSET_OUTSIDE_ROOT);
         }
     }
@@ -190,10 +199,18 @@ fn eligible_rooted(engine: &BlenderEngine, root: Option<&Path>) -> Result<(), &'
 /// `eval::flush`) so the copy holds the values the author sees. This function
 /// starts no render, reserves no device and writes no output.
 pub fn seal(engine: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static str> {
+    exact(engine, scratch, &[])
+}
+
+fn exact(
+    engine: &BlenderEngine,
+    scratch: &Path,
+    volumes: &[&str],
+) -> Result<memmap2::Mmap, &'static str> {
     if !scratch.is_absolute() || scratch.file_name().is_none() {
         return Err(LOCAL_ONLY);
     }
-    eligible(engine)?;
+    eligible_rooted(engine, None, volumes)?;
     let before = fingerprint(engine)?;
     let dir = tempfile::tempdir_in(scratch).map_err(|_| "export_open_failed")?;
     let path = dir.path().join(SEAL_NAME);
@@ -246,7 +263,7 @@ fn scoped<T>(f: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static 
     crate::mirror::with_scope(|| Ok(f())).map_err(|_| LOCAL_ONLY)?
 }
 
-fn inspect(blend: &Path, root: Option<&Path>) -> Result<(), &'static str> {
+fn inspect(blend: &Path, root: Option<&Path>, volumes: &[&str]) -> Result<(), &'static str> {
     let data = rna::root(0).map_err(|_| LOCAL_ONLY)?;
     let mut r = Rna::default();
     if r.has_override(data).closed()? {
@@ -255,7 +272,7 @@ fn inspect(blend: &Path, root: Option<&Path>) -> Result<(), &'static str> {
     check_ids(&mut r, data)?;
     check_libraries(&mut r, data, blend, root)?;
     check_images(&mut r, data, blend, root)?;
-    check_media(&mut r, data, blend, root)?;
+    check_media(&mut r, data, blend, root, volumes)?;
     check_objects(&mut r, data)?;
     check_scenes(&mut r, data, blend, root)?;
     check_node_trees(&mut r, data, blend, root)?;
@@ -475,6 +492,7 @@ fn check_media(
     data: f64,
     blend: &Path,
     root: Option<&Path>,
+    volumes: &[&str],
 ) -> Result<(), &'static str> {
     for font in r.optional_items(data, "fonts").closed()? {
         let raw = r
@@ -500,6 +518,12 @@ fn check_media(
             .unwrap_or_default();
         // An empty path is a procedural volume, not a missing file.
         if raw.is_empty() {
+            continue;
+        }
+        if raw.to_ascii_lowercase().ends_with(".vdb")
+            && volumes.contains(&r.text(volume, "name").closed()?.as_str())
+            && r.optional_pointer(volume, "library").closed()?.is_none()
+        {
             continue;
         }
         let sequence = r

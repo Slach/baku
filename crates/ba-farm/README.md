@@ -63,14 +63,25 @@ are read-only to the child; the writable scratch tree is separate. Jobs
 therefore need local disk space for a copy of the runtime. A Windows
 GPU request does not silently switch to the CPU lane.
 
-The supported input is a self-contained, uncompressed exact copy (up to
-64 GiB). The exporter checks live RNA, packed state, the native BPath walk
-and reload identity. External assets, linked libraries, simulations, scene
+The supported input is an uncompressed exact copy and its referenced fluid
+samples (64 GiB combined). The exporter checks live RNA, packed state, the native BPath walk
+and reload identity. Other external assets, linked libraries, simulations, scene
 actions, dirty image data or unsafe output nodes stay local. Pack external
 assets before retrying. The supported output is 8-bit RGB/RGBA PNG, up to
 64 MP and 256 MiB. Small previews, explicit per-cell camera overrides, shader
 warmups, image-only sheets, stills, other engines and bakes keep the existing
 local path. Missing eligible sheet cells retain their order and duplicates.
+
+For `render.sequence`, `.bfluid` means **Baku Fluid**. On a mesh object set
+`baku_fluid_sequence_dir` to `//take` and `baku_fluid_layer` to `liquid`
+or `spray`. A `baku_fluid_path` such as `//take/frame_0001.bfluid` also
+works for numbered liquid files. Native Volume `.vdb` sequences follow
+Blender's start, offset, duration and repeat mode. Keep files beneath the
+saved scene directory or set `BAKU_FARM_FLUID_ROOT` on home to the absolute
+project directory. Links and escaping paths are refused. Requested samples,
+the sequence index and referenced scalar companions share the scene's
+verified transfer. Workers stage one frame at a time. No shared mount is
+needed. These takes bypass the frame store to avoid stale proxy geometry.
 
 Host render settings and output names never become remote commands. The
 numeric recipe, exact scene and image receipts travel on `baku/render/1`.
@@ -129,9 +140,14 @@ credit only after its contained reference render passes. A CPU lane never takes
 a GPU lease. Set `"mixed":false` on both ends for strict matching, or
 `"mixed":true` on both to also allow calibration between CPU profiles.
 
-Each candidate computes the first actual frame too. Home compares the
-decoded RGBA or RGB samples before trusting the profile for this job
-(mean absolute error at most 2 and max 32 on the 0–255 scale). The
+`ba render.sequence --farm-calibration default` asks each mixed profile
+to compute the first actual frame too. Home accepts a mean absolute error
+of at most 2 and at least 99.99% of decoded RGB or RGBA channel differences
+within 32 on the 0–255 scale. `strict` requires every sample within 32
+and the same mean bound. `off` skips this comparison on trusted fleets;
+it still checks build compatibility, device readiness and image integrity.
+`ba status` shows `farm.jobs[].calibration[]` with the mean in thousandths
+(`mae_milli`), `max`, `p99_99`, `outliers_gt32` and `accepted`. The
 extra check never counts as a second accepted frame. Drift keeps the
 candidate out of the sequence. `device: "MIXED"` and a warning mean
 both GPU backends contributed. A CPU request stays CPU even with this

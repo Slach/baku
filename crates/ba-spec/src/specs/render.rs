@@ -629,6 +629,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Frame rate used when encoding the MP4. Defaults to the scene's frame rate (fps / fps_base)."},
                     "audio": {"type": "string", "minLength": 1, "description": "Audio file (WAV, FLAC, MP3, AAC, ...) muxed into the video as AAC, padded with silence or cut at the last frame: exactly as long as the video, to the sample, both from time 0; no limiter or loudness normalisation. Needs encode_mp4."},
                     "device": device_schema(),
+                    "farm_calibration": {"type":"string","enum":["default","strict","off"],"default":"default","description":"--farm-calibration default: mean error <= 2 and p99.99 <= 32 per 8-bit channel. strict uses max <= 32 instead. off skips the shared-frame check for trusted fleets."},
                     "strict_warnings": strict_warnings_schema(),
                     "encode_mp4": {
                         "title": "MP4 file path (not a bool)",

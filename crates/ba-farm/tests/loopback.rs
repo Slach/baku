@@ -42,6 +42,7 @@ const WAIT: Duration = Duration::from_secs(20);
 
 fn spec() -> RunSpec {
     RunSpec {
+        calibration: Default::default(),
         session: "film".into(),
         job: Some("job-1-3".into()),
         recipe: Recipe {
@@ -589,12 +590,14 @@ impl Renderer for Gpu {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn mixed_gpu_needs_a_matching_abi_and_an_accepted_real_frame() -> Result<()> {
-    for (device, drift) in [
-        (Device::Metal, false),
-        (Device::Metal, true),
-        (Device::Cuda, false),
-        (Device::Hip, false),
-        (Device::Oneapi, false),
+    use ba_protocol::farm::Calibration;
+    for (device, drift, policy) in [
+        (Device::Metal, false, Calibration::Default),
+        (Device::Metal, true, Calibration::Default),
+        (Device::Metal, false, Calibration::Off),
+        (Device::Cuda, false, Calibration::Strict),
+        (Device::Hip, false, Calibration::Default),
+        (Device::Oneapi, false, Calibration::Default),
     ] {
         let dir = tempfile::tempdir()?;
         let home = Home::new(
@@ -665,10 +668,22 @@ async fn mixed_gpu_needs_a_matching_abi_and_an_accepted_real_frame() -> Result<(
         assert!(!home.ready(GENERATION, Device::Cpu));
         let mut run = spec();
         run.recipe.device = Device::Optix;
+        run.calibration = policy;
         finish(home.start(run, GENERATION, scene())?.unwrap()).await?;
         let status = home.snapshot();
         let job = &status["jobs"][0];
-        assert_eq!(job["calibration"][0]["accepted"], !drift, "{job}");
+        if policy == Calibration::Off {
+            assert_eq!(job["calibration"], serde_json::json!([]));
+            assert_eq!(
+                candidate.calls.load(SeqCst) as u64,
+                24 - job["home_frames"].as_u64().unwrap()
+            );
+        } else {
+            let m = &job["calibration"][0];
+            assert_eq!(m["accepted"], !drift, "{job}");
+            assert_eq!(m["p99_99"], m["max"]);
+            assert_eq!(m["outliers_gt32"].as_u64().unwrap() > 0, drift);
+        }
         assert_eq!(job["verified"], 24, "probe counted as public frame");
         assert_eq!(job["provenance"].as_array().unwrap().len(), 24);
         if drift {

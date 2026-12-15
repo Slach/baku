@@ -808,3 +808,115 @@ fn p_farm_2_lease_traces_and_fences() {
     .title("scheduler traces keep verified work unique, grants fenced and counters exact")
     .check();
 }
+
+/// Compare to an independent nearest-rank oracle on RGB and RGBA, including
+/// fractional tails and both sides of the one-in-ten-thousand boundary.
+#[tear_pbt::test(profile = "pr")]
+fn p_farm_calibration_quantile() {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    property(
+        r#gen::tuple((
+            r#gen::u32_range(2400..=5500),
+            r#gen::u8_range(0..=4),
+            r#gen::u8_range(0..=4),
+            r#gen::bool(),
+        )),
+        |_, (width, count, base, alpha)| {
+            let (channels, color) = if alpha {
+                (4, ExtendedColorType::Rgba8)
+            } else {
+                (3, ExtendedColorType::Rgb8)
+            };
+            let encode = |data: &[u8]| {
+                let mut bytes = Vec::new();
+                PngEncoder::new(&mut bytes)
+                    .write_image(data, width, 1, color)
+                    .unwrap();
+                bytes
+            };
+            let n = width as usize * channels;
+            let mut samples = vec![base; n];
+            samples[..count as usize].fill(84);
+            let m =
+                ba_farm::png::compare(&encode(&vec![0; n]), &encode(&samples), [width, 1]).unwrap();
+            samples.sort_unstable();
+            assert_eq!(m.p99_99, samples[(9999 * n).div_ceil(10_000) - 1]);
+            assert_eq!(m.outliers_gt32, u32::from(count));
+            assert_eq!(
+                m.acceptable(),
+                samples.iter().map(|&x| x as usize).sum::<usize>() <= 2 * n
+                    && count as usize * 10_000 <= n
+            );
+        },
+    )
+    .check();
+}
+
+/// Pull actual Baku Fluid data through the normal grant, descriptor and
+/// chunk verification path. No shared worker filesystem is available.
+#[test]
+fn farm_fetch_includes_only_the_referenced_bfluid_samples() {
+    use ba_commands::{HandlerRegistry, SessionState, render_export::fluids::Bundle};
+    use ba_fluid_gpu::export::{BfluidFrame, write_bfluid_bytes};
+    use farm_fixture::{COHORT, GENERATION, address, broker, peer, sequence};
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let mut driver = broker(&base);
+    let mut worker = peer(1, COHORT);
+    let home = driver.home.clone();
+    let ticket = home
+        .host(worker.id, GENERATION, address(home.id()))
+        .unwrap()
+        .unwrap();
+    assert!(driver.connect(&mut worker, Some(&ticket.encode())).unwrap());
+    let dir = base.join("cache");
+    fs::create_dir(&dir).unwrap();
+    let frames = vec![1, 3, 5, 7];
+    let mut expected = Vec::new();
+    for &frame in &frames {
+        let bytes = write_bfluid_bytes(&BfluidFrame {
+            frame: frame as u32,
+            ..Default::default()
+        })
+        .unwrap();
+        fs::write(dir.join(format!("frame_{frame:04}.bfluid")), &bytes).unwrap();
+        expected.extend(bytes);
+    }
+    fs::write(dir.join("frame_0002.bfluid"), b"unrequested filler").unwrap();
+    let path = base.join("home.blend");
+    let wanted = frames.clone();
+    let bundle = blender_sys::shared_engine(move |e| {
+        e.file_reset(64, 64, 1, 24).unwrap();
+        HandlerRegistry::new()
+            .dispatch(
+                "script.run",
+                &serde_json::json!({"code":r#"
+            const s=C.scene; s.render.engine='CYCLES';
+            const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+            s.collection.objects.link(cam); s.camera=cam;
+            const ob=D.objects.new('Foam',D.meshes.new('Proxy'));
+            s.collection.objects.link(ob); ob['baku_fluid_path']='//cache/frame_0001.bfluid';
+        "#}),
+                e,
+                &mut SessionState::new("tear-farm-fluid"),
+                &mut ba_protocol::BaConfig::default(),
+                &ba_spec::SpecRegistry::load_all(),
+            )
+            .unwrap();
+        e.file_save(&path, false, false).unwrap();
+        Bundle::capture(e, path.parent().unwrap(), &wanted, true)
+            .unwrap()
+            .unwrap()
+    });
+    let offset = bundle.blend().len();
+    fs::remove_dir_all(dir).unwrap();
+    let _run = home
+        .start(sequence(frames), GENERATION, bundle.bytes)
+        .unwrap()
+        .unwrap();
+    let offer = driver.offer(worker).unwrap().unwrap();
+    let payload = driver.fetch(&offer).unwrap();
+    assert_eq!(&payload[offset..offset + expected.len()], expected);
+    assert!(!payload.windows(18).any(|w| w == b"unrequested filler"));
+}

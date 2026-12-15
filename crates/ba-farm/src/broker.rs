@@ -135,7 +135,7 @@ impl Run {
             let probe = self.probes.get_mut(&owner).context("missing calibration")?;
             match probe.metrics {
                 None => return Ok(probe.scheduler.pull(owner, 1, now)),
-                Some(m) if !m.acceptable() => return Ok(None),
+                Some(m) if !m.passes(self.spec.calibration) => return Ok(None),
                 Some(_) => {}
             }
         }
@@ -181,7 +181,8 @@ impl Run {
 
     fn summary(&self) -> Value {
         let probes:Vec<_>=self.probes.values().filter_map(|p| p.metrics.map(|m|json!({
-            "device":p.device.backend(),"frame":self.spec.frames[0],"mae_milli":m.mae_milli,"max":m.max,"accepted":m.acceptable()
+            "device":p.device.backend(),"frame":self.spec.frames[0],"mae_milli":m.mae_milli,"max":m.max,
+            "p99_99":m.p99_99,"outliers_gt32":m.outliers_gt32,"accepted":m.passes(self.spec.calibration)
         }))).collect();
         let lanes: Vec<_> = self
             .contributors
@@ -202,7 +203,7 @@ impl Run {
             "relay_bytes":self.relay.load(std::sync::atomic::Ordering::Relaxed),
             "ineligibility":self.refusal, "last_committed_frame":self.last_committed,
             "home_frames":self.local_count,"lanes":lanes,
-            "cycles":self.spec.recipe.device.backend(), "calibration":probes,
+            "cycles":self.spec.recipe.device.backend(), "calibration":probes,"farm_calibration":self.spec.calibration,
             "provenance":self.trace,
         })
     }
@@ -756,12 +757,13 @@ impl Home {
                 .transpose()?;
             let mut s = this.lock();
             let r = s.runs.get(&run).context("run closed")?;
-            let device = if owner != LOCAL {
+            let (device, mixed) = if owner != LOCAL {
                 let id = EndpointId::from_bytes(&owner.peer)?;
                 ensure!(this.allowed(&s, id, owner, r), "grant closed");
-                s.peers[&id].cohort.device
+                let peer = s.peers[&id].cohort;
+                (peer.device, !this.exact(peer, r.spec.recipe.device))
             } else {
-                r.spec.recipe.device
+                (r.spec.recipe.device, false)
             };
             let r = s.runs.get_mut(&run).context("run closed")?;
             let now = this.now();
@@ -798,20 +800,19 @@ impl Home {
             if let Some(metrics) = metrics {
                 let probe = r.probes.get_mut(&owner).context("unknown calibration")?;
                 probe.metrics = Some(metrics);
-                if !metrics.acceptable() {
+                if !metrics.passes(r.spec.calibration) {
                     r.declined.insert(owner.peer);
                     r.refusal = Some(
                         json!({"reason":"calibration_failed","worker":hex::encode(owner.peer),
-                        "mae_milli":metrics.mae_milli,"max":metrics.max}),
+                        "mae_milli":metrics.mae_milli,"max":metrics.max,
+                        "p99_99":metrics.p99_99,"outliers_gt32":metrics.outliers_gt32}),
                     );
                 }
             } else if committed {
                 r.last_committed = Some(unit.frame);
                 // A later same-backend contributor must not mask an earlier
                 // cross-backend contribution in the public device report.
-                if r.probes.contains_key(&owner)
-                    && (r.mixed.is_none() || device != r.spec.recipe.device)
-                {
+                if mixed && (r.mixed.is_none() || device != r.spec.recipe.device) {
                     r.mixed = Some(device);
                 }
                 let end_ms = received.duration_since(r.started).as_millis() as u64;
