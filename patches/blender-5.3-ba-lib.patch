@@ -4416,6 +4416,24 @@ index 9ae58d2b..b88d7f62 100644
                                                                   DeviceKernel kernel)
  {
    return get_shader_cache(device->mtlDevice)->get_best_pipeline(kernel, device);
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.cpp b/intern/cycles/integrator/path_trace_work_gpu.cpp
+index 5aaad3e6..35aaf357 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.cpp
++++ b/intern/cycles/integrator/path_trace_work_gpu.cpp
+@@ -134,6 +134,13 @@ void PathTraceWorkGPU::alloc_integrator_soa()
+   /* Free existing state, before state size estimation which takes into account free memory. */
+   integrator_state_soa_.clear();
+ 
++  /* Clear all SoA pointers before re-allocating. When volume_stack_size shrinks between
++   * persistent-data frames, the template loops below only rewrite slots [0, volume_stack_size),
++   * leaving dangling device_ptr entries in volume_stack / shadow_volume_stack tail slots that
++   * MetalDevice::const_copy_to() dereferences as MetalMem*. Preserve queue/sort pointers from
++   * queue_counter onward. */
++  memset(&integrator_state_gpu_, 0, offsetof(IntegratorStateGPU, queue_counter));
++
+   /* Determine the number of path states. Deferring this for as long as possible allows the
+    * back-end to make better decisions about memory availability. */
+   const size_t single_state_size = estimate_single_state_size(
 diff --git a/intern/cycles/kernel/device/metal/bvh.h b/intern/cycles/kernel/device/metal/bvh.h
 index 76bd5e12..3f675ad1 100644
 --- a/intern/cycles/kernel/device/metal/bvh.h
