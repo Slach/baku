@@ -1,0 +1,165 @@
+namespace baku
+
+@derive(std.Json)
+struct PickOp { op: str, shot: str, take: str }
+
+pub fn arguments(s: Studio, nonce: str) -> Vec<str> {
+    let rev = "${s.project.revision}"
+    let root = s.project.dir.clone()
+    let session = s.live.session.clone()
+    match s.event {
+        "take_pick" => {
+            let clip = s.project.clips[scene_index(s)]
+            let ops: Vec<PickOp> = [PickOp { op: "take.pick", shot: clip.shot.clone(), take: s.pending.clone() }]
+            ["edit", "apply", "--project", root, "--rev", rev, "--id", "ui-$nonce", "--ops", std.json.encode(ops)]
+        }
+        "build" => ["edit", "build", "--project", root, "--rev", rev]
+        "cancel" => ["--no-start", "--session", session, "job.cancel", "--job_id", s.live.job.clone()]
+        "lint" => ["--no-start", "--session", session, "lint", "--frames", "${source_frame(s.project.clips[scene_index(s)], s.frame)}"]
+        "analyze" => {
+            let query = std.json.object()
+            query.add("wav", .Str { value: s.project.stems[s.stem].source.clone() })
+            ["edit", "get", "--project", root, "--args", std.json.encode(query.finish())]
+        }
+        _ => []
+    }
+}
+
+pub fn lint_report(mut s: Studio, report: std.json.Value) {
+    s.findings.clear()
+    s.details.clear()
+    s.finding = NONE
+    s.linted = !(report is .Null)
+    s.report_shot = s.project.clips[scene_index(s)].shot.clone()
+    let hits = if report is .List { .. } { values(report) } else { values(field(report, "findings")) }
+    for hit in hits {
+        let what = first(get(hit, "message"), first(get(hit, "kind"), scalar(hit, "Finding")))
+        let who = first(get(hit, "object"), get(hit, "a"))
+        let pair = field(hit, "objects")
+        let title = first(who, index(pair, 0))
+        if index(pair, 1) != "" { title.push(" / ${index(pair, 1)}") }
+        s.findings.push("${get(hit, "severity")}  ·  $what  ·  $title")
+        // The evidence behind a finding, for the row the director opens.
+        let evidence: Vec<str> = []
+        if get(hit, "frame") != "" { evidence.push("source f${get(hit, "frame")}") }
+        if get(hit, "intersecting_tris") != "" { evidence.push("${get(hit, "intersecting_tris")} tris") }
+        if get(hit, "frames_affected") != "" { evidence.push("${get(hit, "frames_affected")} frames") }
+        if get(hit, "camera") != "" { evidence.push("in ${get(hit, "camera")}") }
+        s.details.push(std.text.join(evidence, "  ·  "))
+    }
+}
+
+pub fn flags_path(s: Studio, home: str) -> str { "$home/ui-flags-${ui.key(s.project.dir).bits}.json" }
+
+pub fn emit(mut s: Studio, home: str, sh: ui.WindowShell) needs { std.sys.Time, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    if s.event == "" { return }
+    let stamp = std.sys.Time.now().ns
+    let json = context(s, stamp / 1000000)
+    // Playback updates the exact current frame without treating every tick
+    // as an operator scrub. Play, cut and pause are durable log boundaries.
+    if s.event == "playback" {
+        if (try std.sys.Fs.write_atomic("$home/ui-context.json", json)).is_err() { s.status = "Context write failed" }
+        s.event = ""
+        return
+    }
+    if (try publish(home, json)).is_err() { s.status = "Context write failed" }
+    if s.event == "copy" {
+        let ok = sh.clipboard_write(json)
+        s.status = if ok { "Context copied" } else { "Clipboard unavailable" }
+        if ok { s.copied = s.now + 2000000000 }
+    }
+    if s.event == "reviewed" {
+        if (try std.sys.Fs.write_atomic(reviewed_path(s.project, home), "{\"revision\":${s.reviewed}}")).is_err() { s.status = "Could not save review mark" }
+        else { s.status = "r${s.reviewed} marked reviewed" }
+    }
+    if s.event == "flag_retake" {
+        if (try std.sys.Fs.write_atomic(flags_path(s, home), std.json.encode(s.flags))).is_err() { s.status = "Could not save flags" }
+    }
+    let argv = arguments(s, "$stamp")
+    if argv.len() > 0 {
+        if (s.event == "build" || s.event == "take_pick") && !s.project.editable { s.status = "Read-only take" }
+        else if s.event == "cancel" && s.live.job == "" { s.status = "No active job" }
+        else if (s.event == "lint" || s.event == "cancel") && s.live.session == "" { s.status = "No active session" }
+        else if s.busy != "" { s.status = "Waiting for ba" }
+        else {
+            // Pass data exclusively through positional arguments. The short-lived
+            // launcher returns immediately, including during a long edit build.
+            let path = "$home/ui-${std.sys.Process.pid()}-$stamp"
+            let cmd = std.sys.command("/bin/sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, "umask 077; (ba \"$$@\" >\"$$0.out\" 2>\"$$0.err\"; echo $$? >\"$$0.tmp\"; mv \"$$0.tmp\" \"$$0.done\") </dev/null >/dev/null 2>&1 &")
+            std.sys.arg(mut cmd, path)
+            for arg in argv { std.sys.arg(mut cmd, arg) }
+            let started: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            if started.is_some() {
+                s.busy = path
+                s.operation = s.event.clone()
+                s.subject = if s.event == "analyze" { s.project.stems[s.stem].id.clone() } else { s.project.clips[scene_index(s)].shot.clone() }
+                s.status = "ba  ·  ${s.event}…"
+            } else { s.status = "Could not launch ba" }
+        }
+    }
+    s.event = ""
+    s.pending = ""
+}
+
+pub fn refresh(mut s: Studio) -> bool needs { std.sys.Fs } {
+    if !s.project.editable { return false }
+    let rev = num(read("${s.project.dir}/project.json"), "revision")
+    if rev == 0 || rev == s.project.revision { return false }
+    let next = load(s.project.dir)
+    if next.total == 0 { return false }
+    let selected = if s.stem < s.project.stems.len() { s.project.stems[s.stem].id.clone() } else { "" }
+    s.project = next
+    s.armed = 0
+    s.span = std.num.min(s.span, s.project.total)
+    s.phase = 0.0
+    s.left = std.num.min(s.left, s.project.total - s.span)
+    s.stem = 0
+    for i in 0..s.project.stems.len() {
+        if s.project.stems[i].id == selected { s.stem = i; break }
+    }
+    s.linted = false
+    s.object = ""
+    s.ab = false
+    review_state(mut s)
+    seek(mut s, s.frame)
+    s.event = "revision"
+    true
+}
+
+pub fn collect(mut s: Studio) -> bool needs { std.sys.Fs } {
+    let path = s.busy.clone()
+    if path == "" || !(std.sys.Fs.exists("$path.done") ?? false) { return false }
+    let success = (std.sys.Fs.read_text("$path.done") ?? "").trim() == "0"
+    if success {
+        let data = read("$path.out")
+        if s.operation == "lint" {
+            lint_report(mut s, data)
+            s.report_shot = s.subject.clone()
+        }
+        if s.operation == "analyze" {
+            for i in 0..s.project.stems.len() {
+                if s.project.stems[i].id == s.subject { s.project.stems[i].diagnostics = data.clone() }
+            }
+        }
+        s.status = "${s.operation} complete"
+    } else { s.status = short(first(std.sys.Fs.read_text("$path.err") ?? "", "ba failed"), 25) }
+    for suffix in ["out", "err", "done"] { let _ = try std.sys.Fs.remove("$path.$suffix") }
+    s.busy = ""
+    true
+}
+
+pub fn jobs(mut l: Live) needs { std.sys.Process } {
+    if l.session == "" { return }
+    let cmd = std.sys.command("ba")
+    for arg in ["--no-start", "--session", l.session.clone(), "job.list", "--json", "{\"state\":[\"running\",\"queued\"]}"] { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 300000000)
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(output) = result else { return }
+    for job in values(field(parse(output.stdout), "jobs")) {
+        let id = get(job, "job_id")
+        if l.job == "" { l.job = id.clone() }
+        l.jobs.push("$id  ${get(job, "state")}  ${std.json.encode(field(job, "progress"))}")
+    }
+}

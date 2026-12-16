@@ -1,0 +1,10 @@
+Package {
+    name: "baku"
+    entry: "baku.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui_kit" }
+        Dep { name: "image", allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi {} }
+}

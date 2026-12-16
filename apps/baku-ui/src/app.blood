@@ -1,0 +1,245 @@
+namespace baku
+
+pub fn option(args: Vec<str>, name: str, fallback: str) -> str {
+    for i in 1..args.len() { if args[i - 1] == name { return args[i].clone() } }
+    fallback.clone()
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.os.Libc } { run(std.os.args()) }
+}
+
+/// The frame on the monitor: the pick, or the rival take while A/B shows B.
+fn shown_path(s: Studio) -> str needs { std.sys.Fs } {
+    if s.ab { take_path(s.project, s.frame, rival(s.project.clips[scene_index(s)])) } else { frame_path(s.project, s.frame) }
+}
+
+// Presses the control Haunt knows as `id` in the frame on screen, as an assistive client would.
+fn press(mut w: ui.slab.Window<Msg>, mut s: Studio, id: str) -> bool {
+    let bytes = w.a11y.curr.bytes.view_of()
+    for n in w.a11y.curr.nodes {
+        let value = std.text.from_utf8_slice(bytes[n.value_at.to_u64()..(n.value_at + n.value_len).to_u64()]) ?? ""
+        if value.split("\t")[0] == id {
+            w.input(mut s, .Activate { id: n.id })
+            return true
+        }
+    }
+    false
+}
+
+fn run(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Time, std.sys.Clock } {
+    if args.len() == 0 { std.sys.Stdio.eprintln("Usage: baku-ui PROJECT_DIR [--frame N] [--tab shot|audio|retakes|farm] [--scene] [--since REV] [--press ID,ID] [--gallery] [--screenshot OUT.png [--scale 2]]"); return 1 }
+    let home = option(args, "--home", "${std.os.env("HOME") ?? "."}/.baku")
+    let hex = option(args, "--hex-out", "")
+    if hex != "" { return export_hex(args, home, hex) }
+    let farm = option(args, "--farm", "$home/farm/status.json")
+    let project = load(std.sys.Fs.resolve(args[0]) ?? args[0].clone())
+    if project.total == 0 { std.sys.Stdio.eprintln("No picture timeline in ${args[0]}"); return 2 }
+    let output = option(args, "--screenshot", "")
+    let session = option(args, "--session", std.os.env("BAKU_SESSION") ?? "")
+    let s = Studio { project, live: live(home, farm, session), scene: args.contains("--scene") }
+    s.span = std.num.clamp(std.num.parse_u64(option(args, "--span", "432")) ?? 432u64, 1u64, s.project.total)
+    s.left = std.num.min(s.project.total - s.span, std.num.parse_u64(option(args, "--left", "0")) ?? 0u64)
+    seek(mut s, std.num.parse_u64(option(args, "--frame", "0")) ?? 0)
+    s.tab = match option(args, "--tab", "shot") { "audio" => 1u64, "retakes" => 2u64, "farm" => 3u64, _ => 0u64 }
+    s.flags = std.json.decode<Vec<Flag>>(std.sys.Fs.read_text(option(args, "--flags", flags_path(s, home))) ?? "") ?? []
+    let stem = option(args, "--stem", "")
+    for i in 0..s.project.stems.len() {
+        let a = s.project.stems[i]
+        if a.id == stem || (stem == "" && a.start <= s.frame.to_f64() && a.end > s.frame.to_f64()) {
+            s.stem = i
+            break
+        }
+    }
+    let report = option(args, "--diagnostics", "")
+    if report != "" && s.stem < s.project.stems.len() { s.project.stems[s.stem].diagnostics = read(report) }
+    lint_report(mut s, read(option(args, "--lint", "${s.project.dir}/lint.json")))
+    // What changed since the director last acknowledged a revision; `--since` pins it for a capture.
+    s.reviewed = std.num.parse_u64(option(args, "--since", "")) ?? last_reviewed(s.project, home)
+    review_state(mut s)
+    s.wall_ms = (std.sys.Time.now().ns / 1000000).to_u64()
+    let retina = option(args, "--scale", "1") == "2"
+    let mode: ui.SurfaceMode = if output == "" { .Standard { min_w_pt: 1180.0, min_h_pt: 800.0 } }
+        else if retina { .Headless { scale: .Retina2x } } else { .Headless { scale: .Scale1x } }
+    let sh = ui.WindowShell.open(1440, 900, "Baku  /  ${s.project.title}", .Dark, mode)
+    if !sh.is_open() { return 3 }
+    let reserved = node_budget(s.project)
+    let w = ui.slab.Window.open<Msg>(reserved, 1440.0, 900.0)
+    w.prefer(.Instant)
+    // One device pixel for every hairline, and SF Symbols where the host has them.
+    let dense = sh.pixel_size().w.to_f32() >= 1.5 * 1440.0 || retina
+    s.kit = Kit { symbols: std.os.target_os() == 1u8, hair: if dense { 0.5 } else { 1.0 } }
+    s.gallery = args.contains("--gallery")
+    let text = ui.slab.OutlineText {}
+    s.surface = plate(shown_path(s), mut sh)
+    if output != "" { while warm(mut s, 8) {} }
+    let kind = w.step_host(s, mut sh)
+    // A capture can press controls first, by the identity Haunt uses, to show a state. The
+    // press runs the real message; nothing is published and `ba` is never launched.
+    let pressed = option(args, "--press", "")
+    if output != "" && pressed != "" {
+        for id in pressed.split(",") {
+            if !press(mut w, mut s, id) { std.sys.Stdio.eprintln("No control $id in this frame"); return 5 }
+            s.event = ""
+            let _ = w.step_host(s, mut sh)
+        }
+        s.surface = plate(shown_path(s), mut sh)
+        while warm(mut s, 8) {}
+        w.invalidate()
+        kind = w.step_host(s, mut sh)
+    }
+    if output != "" {
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), kind, false)
+        let ok = sh.screenshot(output)
+        sh.close()
+        return if ok { 0u8 } else { 4u8 }
+    }
+    let _ = sh.flush(w.slab.v.decl.bytes.view_of(), kind, true)
+    let ev = std.buf.filled<ui.HostEvent>(64, ui.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let next_poll = 0u64
+    let next_frame = 0u64
+    let stop_after = std.num.parse_u64(option(args, "--frames", "0")) ?? 0
+    let iterations = 0u64
+    let open = true
+    let rolling = false
+    let panning = false
+    let last = std.sys.Clock.now()
+    s.animate = true
+    s.event = "open"
+    emit(mut s, home, sh)
+    while open {
+        let n = {
+            let batch = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 64)
+            sh.poll_window(if s.playing || rolling { 4u64 } else { 30u64 }, mut batch, mut w, text)
+        }
+        let old = s.frame
+        let side = s.ab
+        if expire(mut s, std.sys.Clock.now()) { w.invalidate() }
+        for i in 0..n {
+            let e = ev.get(i)
+            if e.input(w.eph.pointer_x, w.eph.pointer_y) is .Some(input) {
+                let armed = s.armed
+                let consumed = interrupt_cancel(mut s, w, input)
+                if armed != s.armed { w.invalidate() }
+                if consumed { continue }
+                let width = w.slab.v.vw
+                let floor = w.slab.v.vh
+                let rail = !s.scene && w.eph.pointer_x >= GUTTER && w.eph.pointer_x < width - RIGHT
+                match input {
+                    .Down { x, y } => {
+                        let on_rail = !s.scene && x >= GUTTER && x < width - RIGHT
+                        let top = floor - FOOT + RULER_TOP
+                        s.dragging = on_rail && y >= top && y < top + RULER_H
+                        if s.dragging { scrub(mut s, x, width) }
+                        panning = on_rail && y >= floor - NAV_INSET - NAV_H - 4.0 && y < floor
+                        if panning { navigate(mut s, x, width); w.invalidate() }
+                    }
+                    .Move { x, .. } => {
+                        if s.dragging { scrub(mut s, x, width) }
+                        if panning { navigate(mut s, x, width); w.invalidate() }
+                    }
+                    .Up { .. } | .Cancel => { s.dragging = false; panning = false }
+                    // Over the timeline a wheel only ever slides the view; with Cmd (Ctrl) it zooms
+                    // about the frame under the pointer, a fifth at a time. Neither moves the playhead.
+                    .Wheel { y, dy, .. } => {
+                        if rail && y >= floor - FOOT {
+                            wheel(mut s, w.eph.pointer_x, width, dy, (e.mods & 1u32) != 0u32)
+                            w.invalidate()
+                        }
+                    }
+                    .Pan { y, dy, .. } => {
+                        if rail && y >= floor - FOOT { pan(mut s, -(dy.to_f64() * s.span.to_f64() / rail_width(width).to_f64()).to_i64()); w.invalidate() }
+                    }
+                    _ => ()
+                }
+            }
+            if !sh.route_event(e, mut w, mut s) { open = false }
+            if s.event == "session" { session = s.live.session.clone(); next_poll = 0 }
+            if s.event != "" { emit(mut s, home, sh); w.invalidate() }
+        }
+        // Hover, press and the caret live in the window; the views read them through the kit.
+        let typing = w.eph.caret.is_some()
+        if w.eph.hover != s.kit.hot || w.eph.press != s.kit.held || typing != s.typing {
+            s.kit.hot = w.eph.hover
+            s.kit.held = w.eph.press
+            s.typing = typing
+            w.invalidate()
+        }
+        let now = std.sys.Clock.now()
+        if expire(mut s, now) { w.invalidate() }
+        if s.copied != 0 && now >= s.copied { s.copied = 0; w.invalidate() }
+        if !s.playing { next_frame = 0 }
+        else {
+            let period = std.num.max(1u64, (1000000000.0 / s.project.fps).to_u64())
+            if next_frame == 0 { next_frame = now + period }
+            if now >= next_frame {
+                let step = 1 + (now - next_frame) / period
+                next_frame += step * period
+                let before = scene_index(s)
+                seek(mut s, s.frame + step)
+                s.event = if before == scene_index(s) { "playback" } else { "cut" }
+                if s.frame + 1 == s.project.total { s.playing = false; s.event = "pause" }
+            }
+        }
+        let reload = false
+        if collect(mut s) { w.invalidate(); next_poll = 0 }
+        if now >= next_poll {
+            s.live = live(home, farm, session)
+            jobs(mut s.live)
+            let _ = expire(mut s, now)
+            s.wall_ms = (std.sys.Time.now().ns / 1000000).to_u64()
+            reload = refresh(mut s) || s.surface.image.is_none()
+            // A revision that outgrew the window's reservation gets a new window state, not a trap.
+            if node_budget(s.project) > reserved {
+                reserved = node_budget(s.project) * 2
+                let size = ui.slab.Size { w: w.slab.v.vw, h: w.slab.v.vh }
+                w = ui.slab.Window.open<Msg>(reserved, size.w, size.h)
+                w.prefer(.Instant)
+            }
+            next_poll = now + 2000000000
+            w.invalidate()
+        }
+        if reload || old != s.frame || side != s.ab {
+            let previous = s.surface.image
+            s.surface = plate(shown_path(s), mut sh)
+            if !previous.is_none() && !previous.is_external() { sh.release_image(previous) }
+            w.invalidate()
+        }
+        if s.event != "" { emit(mut s, home, sh) }
+        // Envelopes arrive a few cues a turn, so a zoom out never stalls a frame on a hundred WAVs.
+        if warm(mut s, 3) { w.invalidate() }
+        // The readout's wheels turn on the frame clock and stop asking for frames once they rest.
+        let dt = std.num.min(0.05f32, (now - last).to_f32() / 1000000000.0)
+        last = now
+        rolling = s.clock.frame.advance(dt)
+        for i in 0..s.clock.digits.len() { if s.clock.digits[i].advance(dt) { rolling = true } }
+        if rolling { w.invalidate() }
+        let update = w.step_host(s, mut sh)
+        if !(update is .Idle) { let _ = sh.flush(w.slab.v.decl.bytes.view_of(), update, w.wants_frame()) }
+        iterations += 1
+        if stop_after > 0 && iterations >= stop_after { break }
+    }
+    sh.close()
+    0u8
+}
+
+// The slab normally activates a focused button on Enter or Space. A destructive
+// question must never be activated by that fallback, even in a batched event poll.
+fn interrupt_cancel(mut s: Studio, w: ui.slab.Window<Msg>, input: ui.slab.Input) -> bool {
+    match input {
+        .Key { key, .. } => {
+            s.armed = 0
+            if key is .Enter || key is .Space {
+                for n in w.a11y.curr.nodes {
+                    if n.id != w.eph.focus { continue }
+                    let bytes = w.a11y.curr.bytes.view_of()
+                    let value = std.text.from_utf8_slice(bytes[n.value_at.to_u64()..(n.value_at + n.value_len).to_u64()]) ?? ""
+                    if value.starts_with("baku.action.cancel\t") { return key is .Enter || s.typing }
+                }
+            }
+        }
+        .Cancel | .Focus { .. } | .Wheel { .. } | .Pan { .. } => { s.armed = 0 }
+        _ => ()
+    }
+    false
+}

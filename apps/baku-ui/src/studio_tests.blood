@@ -1,0 +1,625 @@
+namespace baku
+
+fn sample() -> Studio needs { std.sys.Fs } {
+    let dir = "testdata/film"
+    let s = Studio { project: load(dir), live: live(dir, "$dir/farm/status.json", "") }
+    seek(mut s, 142)
+    s
+}
+
+test "catalog takes use timeline picks; source handles, stems, farm and scene follow the revision" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        assert s.project.revision == 7 && s.project.total == 240
+        assert s.project.clips[1].take == "p3" && s.project.clips[1].takes.len() == 3
+        assert source_frame(s.project.clips[1], 142) == 25
+        assert s.project.clips[1].camera == "Camera A"
+        assert s.project.stems[0].fx == "gate" && s.project.stems[1].duck == "voice  -9 dB"
+        assert s.live.workers[1].rtt == "3" && s.live.workers[1].state == "warming"
+    }
+}
+
+test "open take signed handles, rational clock and ordered plates" {
+    provide { std.sys.SystemFs } {
+        let p = load("testdata/take")
+        assert !p.editable && p.total == 2 && p.fps > 23.97 && p.fps < 23.98
+        assert source_frame(p.clips[0], 0) == -1 && frame_path(p, 1) == "testdata/take/b.png"
+        assert p.stems[0].source == "stem-0.wav"
+    }
+}
+
+test "Hex context keeps selection, exact time, active samples and pins; atomic snapshot and two JSONL events" {
+    provide { std.sys.SystemFs, std.sys.SystemTime } {
+        let s = sample()
+        s.scene = true
+        s.object = "Roof"
+        s.event = "scrub"
+        let path = "target/test-${std.sys.Time.now().ns}"
+        assert (try publish(path, context(s, 1))).is_ok()
+        s.note.set("Review \"clouds\"")
+        s.flags.push(pin(s))
+        s.event = "flag_retake"
+        assert (try publish(path, context(s, 2))).is_ok()
+        let doc = read("$path/ui-context.json")
+        assert get(doc, "schema") == "baku.ui.context/1" && num(doc, "ts_ms") == 2
+        assert get(doc, "viewport_mode") == "scene" && get(doc, "timecode") == "00:05.92"
+        assert get(field(doc, "camera"), "name") == "Camera A" && num(field(doc, "camera"), "lens_mm") == 42
+        assert index(field(doc, "selected_objects"), 0) == "Roof"
+        assert index(field(doc, "active_stems"), 0) == "voice"
+        assert get(values(field(doc, "retake_flags"))[0], "note") == "Review \"clouds\""
+        let log = std.sys.Fs.read_text("$path/ui-events.jsonl") ?? ""
+        let lines = log.trim().split("\n")
+        assert lines.len() == 2 && get(parse(lines[0]), "event") == "scrub" && get(parse(lines[1]), "event") == "flag_retake"
+        assert (try std.sys.Fs.remove_tree(path)).is_ok()
+    }
+}
+
+test "take.pick is revision checked and quotes ids; job cancel is session scoped" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.event = "take_pick"
+        s.pending = "alt\"1"
+        let args = arguments(s, "42")
+        assert args[1] == "apply" && args[5] == "7"
+        let op = values(parse(args[9]))[0]
+        assert get(op, "op") == "take.pick" && get(op, "take") == s.pending && get(op, "shot") == "S09b"
+        s.live.job = "job-7"
+        s.live.session = "artist"
+        s.event = "cancel"
+        let cancel = arguments(s, "")
+        assert cancel[2] == "artist" && cancel[3] == "job.cancel" && cancel[5] == "job-7"
+    }
+}
+
+fn text_of(t: ui.slab.SemTree, at: u32, len: u32) -> str {
+    let bytes = t.bytes.view_of()
+    std.text.from_utf8_slice(bytes[at.to_u64()..(at + len).to_u64()]) ?? ""
+}
+
+fn fields(w: ui.slab.Window<Msg>, n: ui.slab.Sem) -> Vec<str> {
+    text_of(w.a11y.curr, n.value_at, n.value_len).split("\t")
+}
+
+fn verify_ax(w: ui.slab.Window<Msg>, id: str, label: str, value: str) -> bool {
+    for n in w.a11y.curr.nodes {
+        let parts = fields(w, n)
+        if parts.len() == 3 && parts[0] == id {
+            return parts[1] == label && parts[2] == value && n.bounds.w > 0.0 && n.bounds.h > 0.0
+        }
+    }
+    false
+}
+
+test "Haunt AX identifiers, labels, values, and real control bounds" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let val = "frame=142/240 tc=00:05.92 shot=S09b take=p3 blend=shots/s09b/scene.blend rev=7 active_stems=[\"voice\",\"music\",\"rain\"] retake_flags=[]"
+        assert verify_ax(w, "baku.monitor", "Program monitor", val)
+        assert verify_ax(w, "baku.playhead", "Scrub playhead", val)
+        assert verify_ax(w, "baku.action.flag_retake", "Flag Retake", val)
+        assert verify_ax(w, "baku.inspector.take.p3", "p3", "shot=S09b take=p3 selected=true")
+        assert verify_ax(w, "baku.timeline.clip.S09b", "S09B · p3", "shot=S09b take=p3 in=120 out=240 blend=shots/s09b/scene.blend")
+        assert verify_ax(w, "baku.action.build", "Build", "revision=7")
+        assert verify_ax(w, "baku.timeline.stem.voice", "voice  FX  -2.5 dB", "id=voice role=dialogue gain_db=-2.5 duck= fx=gate in=120.0 out=168.0")
+    }
+}
+
+fn audit(w: ui.slab.Window<Msg>) -> u64 {
+    let fb = ui.FrameBuffers.new()
+    ui.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    let items: Vec<ui.AuditItem> = []
+    for n in w.a11y.curr.nodes {
+        let parts = fields(w, n)
+        if !(n.role is .Button) && !(n.role is .TextField) && !(parts.len() == 3 && parts[0] == "baku.monitor") { continue }
+        let .Some(i) = w.slab.v.decl.find(n.id) else { return 100 }
+        let rect = w.slab.shown.presented[i.to_u64()]
+        if rect.w <= 0.0 || rect.h <= 0.0 || rect.w != n.bounds.w || rect.h != n.bounds.h { return 101 }
+        let name = if n.role is .TextField { text_of(w.a11y.curr, n.label_at, n.label_len) } else { parts[0].clone() }
+        if !name.starts_with("baku.") { return 102 }
+        items.push(ui.AuditItem { ref_id: name, rect, selected: true })
+    }
+    let warnings: Vec<ui.AuditWarning> = []
+    let advances: Vec<f32> = []
+    for run in fb.runs {
+        let font = ui.slab.Font.sized(run.size_milli.to_f32() / 16.0, run.face)
+        let ink = ui.slab.OutlineText {}.line(font, w.slab.v.decl.bytes, run.byte_off, run.byte_len)
+        advances.push(ink.w)
+    }
+    ui.audit_frame(fb, [], advances.view_of(), items.view_of(), ui.AuditConfig {
+        viewport: ui.Rect.new(0.0, 0.0, 1440.0, 900.0), check_all_text_runs: true
+    }, mut warnings)
+    for warning in warnings { dbg(warning.kind.slug()); dbg(warning.ref_id.clone()); dbg(warning.rect.x); dbg(warning.rect.y); dbg(warning.rect.w); dbg(warning.limit_rect.w) }
+    warnings.len()
+}
+
+test "FakeShell encoded Edit, Scene, audio, retakes and farm have zero audit_frame warnings" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.surface.image = ui.ImageId.external(ui.ExternalSlot { raw: 1 })
+        s.flags.push(pin(s))
+        for i in 0..5 {
+            s.tab = i % 4
+            s.scene = i == 4
+            let sh = ui.slab.FakeShell {}
+            let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+            let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+            assert sh.presented > 0 && audit(w) == 0
+        }
+    }
+}
+
+fn centre(w: ui.slab.Window<Msg>, id: str) -> ui.Rect {
+    for n in w.a11y.curr.nodes {
+        let parts = fields(w, n)
+        if parts.len() == 3 && parts[0] == id {
+            let .Some(i) = w.slab.v.decl.find(n.id) else { return ui.Rect.zero() }
+            let at = w.slab.shown.presented[i.to_u64()]
+            return ui.Rect.new(at.x + at.w / 2.0, at.y + at.h / 2.0, at.w, at.h)
+        }
+    }
+    ui.Rect.zero()
+}
+
+test "Tape replays transport, pointer retake and zoom, preserving frame context" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let flag = centre(w, "baku.action.flag_retake")
+        assert flag.w >= 28.0 && flag.h >= 24.0
+        let tape = ui.slab.Tape { steps: [
+            .Tick { now_ns: 1 }, .Key { key: .Right }, .Key { key: .Char { ch: 61 } },
+            .Down { x: flag.x, y: flag.y }, .Up { x: flag.x, y: flag.y }
+        ] }
+        let _ = tape.run(mut w, mut s, mut sh, ui.slab.OutlineText {})
+        assert s.frame == 143 && s.span == 120 && s.tab == 2
+        assert s.flags.len() == 1 && s.flags[0].take == "p3"
+        scrub(mut s, GUTTER, 1440.0)
+        assert s.frame == s.left
+    }
+}
+
+test "Haunt activation routes real clip, stem, worker and retake controls through the displayed tree" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let text = ui.slab.OutlineText {}
+        w.prefer(.Instant)
+        for id in ["baku.timeline.stem.music", "baku.timeline.clip.S01", "baku.action.flag_retake", "baku.lane.m5", "baku.farm.worker.home"] {
+            let _ = w.step(s, mut sh, text)
+            let found = ui.Id.none()
+            for n in w.a11y.curr.nodes {
+                let parts = fields(w, n)
+                if parts.len() == 3 && parts[0] == id { found = n.id }
+            }
+            assert found != ui.Id.none()
+            w.input(mut s, .Activate { id: found })
+            if id == "baku.timeline.stem.music" { assert s.tab == 1 && s.stem == 1 }
+            if id == "baku.timeline.clip.S01" { assert s.frame == 0 && s.tab == 0 }
+            if id == "baku.action.flag_retake" { assert s.tab == 2 && s.flags[0].shot == "S01" }
+            if id == "baku.lane.m5" { assert s.worker == 1 && s.tab == 3 }
+        }
+        assert s.worker == 0 && s.tab == 3
+    }
+}
+
+test "reverse ramps use floor division and scrubbing never escapes the visible slice" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.project.clips[1].ramp = values(parse("[[0,12],[8,8],[32,8]]"))
+        assert source_frame(s.project.clips[1], 121) == 11
+        assert source_frame(s.project.clips[1], 132) == 8
+        zoom(mut s, true)
+        scrub(mut s, 2000.0, 1440.0)
+        assert s.frame == s.left + s.span - 1
+        scrub(mut s, -50.0, 1440.0)
+        assert s.frame == s.left
+    }
+}
+
+test "review copy: dense timeline and overlapping audio cues audit cleanly" {
+    provide { std.sys.SystemFs } {
+        let dir = if std.sys.Fs.exists("target/review/project.json") ?? false { "target/review" } else { "testdata/film" }
+        let project = load(dir)
+        assert project.total > 0
+        let s = Studio { project, live: live("testdata/film", "testdata/film/farm/status.json", "") }
+        if s.project.total >= 1808 { s.left = 1280; s.span = 528 }
+        seek(mut s, 1600)
+        s.flags.push(pin(s))
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        assert audit(w) == 0
+    }
+}
+
+test "ba export maps shot keys to active picks and exact plate provenance" {
+    provide { std.sys.SystemFs } {
+        let p = load("testdata/export")
+        assert p.clips[0].take == "alt" && p.clips[0].shot == "sky"
+        assert frame_path(p, 1) == "testdata/export/shot-0/6.exr"
+        assert source_frame(p.clips[0], 1) == 6
+    }
+}
+
+test "farm progress and job cancellation never cross sessions" {
+    provide { std.sys.SystemFs, std.sys.SystemTime } {
+        let path = "target/farm-${std.sys.Time.now().ns}"
+        assert (try std.sys.Fs.make_dir_all("$path/sessions")).is_ok()
+        assert (try std.sys.Fs.write_atomic("$path/status.json", "{\"snapshot\":{\"jobs\":[{\"job\":\"job-3\",\"session\":\"edit\",\"stage\":\"render\",\"verified\":12,\"total\":99}]}}")).is_ok()
+        let ours = live(path, "$path/status.json", "edit")
+        let theirs = live(path, "$path/status.json", "preview")
+        assert ours.job == "job-3" && ours.jobs[0].contains("12/99 frames") && theirs.job == ""
+        assert (try std.sys.Fs.remove_tree(path)).is_ok()
+    }
+}
+
+test "lint on the source clock and single-object findings" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.event = "lint"
+        s.live.session = "preview"
+        let argv = arguments(s, "")
+        assert argv[3] == "lint" && argv[5] == "25"
+        lint_report(mut s, parse("{\"findings\":[{\"severity\":\"warning\",\"kind\":\"uv\",\"objects\":[\"Roof\"]}]}"))
+        assert lint_here(s) && s.findings[0].ends_with("Roof")
+        seek(mut s, 0)
+        assert !lint_here(s)
+    }
+}
+
+test "Hex export rebases only this project's context changes to the recording clock" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        let log = "${context(s, 1000)}\n"
+        seek(mut s, 144)
+        log.push("${context(s, 1250)}\n")
+        s.project.dir = "unrelated"
+        seek(mut s, 155)
+        log.push("${context(s, 1300)}\n")
+        s.project.dir = "testdata/film"
+        log.push("${context(s, 1600)}\n")
+        let result = parse(hex_fragment(log, s.project.dir, 1100, 1400))
+        assert get(field(result, "context"), "baku.frame") == "142"
+        let found = false
+        for change in values(field(result, "contextChanges")) {
+            assert num(change, "t") == 150
+            if get(change, "key") == "baku.frame" { found = get(change, "value") == "144" }
+        }
+        assert found
+    }
+}
+
+test "Cancel Job asks once in place: the first press arms, only a second inside the window cancels" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.event = ""
+        s.live.job = "job-7"
+        s.live.session = "artist"
+        s.now = 1000
+        let _ = ui.slab.App.on(mut s, Msg.Cancel)
+        assert s.event == "" && s.armed == 1000 + ARMED_NS
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        // Armed, the same control with the same identity asks its question; Haunt still finds it.
+        assert verify_ax(w, "baku.action.cancel", "Cancel Job", "job-7")
+        // Anything else relaxes it, and so does the deadline.
+        let _ = ui.slab.App.on(mut s, Msg.Forward)
+        assert s.armed == 0
+        s.event = ""
+        let _ = ui.slab.App.on(mut s, Msg.Cancel)
+        s.now = s.armed + 1
+        let _ = ui.slab.App.on(mut s, Msg.Cancel)
+        assert s.event == "" && s.armed == s.now + ARMED_NS
+        let _ = ui.slab.App.on(mut s, Msg.Disarm)
+        assert s.armed == 0 && s.event == ""
+        let _ = ui.slab.App.on(mut s, Msg.Cancel)
+        let _ = ui.slab.App.on(mut s, Msg.Confirm { deadline: s.armed })
+        assert s.event == "cancel" && s.armed == 0
+        // With nothing to cancel there is nothing to arm: the press reports that at once.
+        s.live.job = ""
+        s.event = ""
+        let _ = ui.slab.App.on(mut s, Msg.Cancel)
+        assert s.event == "" && s.armed == 0 && s.status == "No active job"
+    }
+}
+
+test "zoom keeps the playhead's place on screen; panning never moves the playhead or the selection" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.project.total = 4000
+        s.project.clips[1].end = 4000
+        s.span = 400
+        s.left = 1000
+        seek(mut s, 1100)
+        zoom(mut s, true)
+        // A quarter of the way in before, a quarter of the way in after.
+        assert s.span == 200 && s.frame - s.left == 50
+        zoom(mut s, false)
+        zoom(mut s, false)
+        assert s.span == 800 && s.frame - s.left == 200
+        zoom_to(mut s, 100, 1500)
+        assert s.span == 100 && s.frame == 1100
+        let stem = s.stem
+        pan(mut s, -5000)
+        assert s.left == 0 && s.frame == 1100 && s.stem == stem
+        pan(mut s, 9000)
+        assert s.left == 3900 && s.frame == 1100
+        let _ = ui.slab.App.on(mut s, Msg.Fit)
+        assert s.left == 0 && s.span == 4000
+    }
+}
+
+test "ruler labels can never touch at any zoom, and name whole seconds or exact frames" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.project.total = 200000
+        for span in [24u64, 37, 120, 528, 2030, 9000, 86400, 200000] {
+            s.span = span
+            let step = tick_step(s, 1240.0)
+            assert step.to_f32() * 1240.0 / span.to_f32() >= 112.0 || step == 600 * 24
+            assert step < 24 || step % 24 == 0
+        }
+    }
+}
+
+test "the revision diff is two committed timelines compared, down to the shot and the cue" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        assert !review(s.project, 7).any() && review(s.project, 7).summary == ""
+        let d = review(s.project, 6)
+        assert d.takes == 1 && d.picks.len() == 1 && d.picks[0] == "S09B p2→p3"
+        assert d.fresh == 0 && d.recut == 0 && d.cut == 0
+        assert d.stems_new == 1 && d.stems_changed == 1 && d.stems_cut == 1
+        assert d.shots.len() == 1 && d.shots[0] == "S09b" && d.stems.contains("voice") && d.stems.contains("step") && !d.stems.contains("music")
+        assert d.summary == "+1 take  ·  S09B p2→p3  ·  +1 stem  ·  1 stem changed  ·  −1 stem"
+        // A history that was pruned, or a take with none, says nothing rather than guessing.
+        assert !review(s.project, 3).any()
+        assert last_reviewed(s.project, "target/none") == 6
+        s.reviewed = 6
+        s.diff = d
+        let _ = ui.slab.App.on(mut s, Msg.Reviewed)
+        assert s.reviewed == 7 && !s.diff.any() && s.event == "reviewed"
+    }
+}
+
+test "A/B shows the rival take's frame without picking it, and leaves with the shot" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        let c = s.project.clips[1]
+        assert rival(c) == "p2" && rival(s.project.clips[0]) == ""
+        assert take_path(s.project, 142, "p2") == "testdata/film/shots/s09b/p2-25.png" && take_path(s.project, 142, "p1") == ""
+        let _ = ui.slab.App.on(mut s, Msg.Compare)
+        assert s.ab && s.event == "compare" && s.pending == "" && s.project.clips[1].take == "p3"
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        assert verify_ax(w, "baku.compare.B", "B  p2", "take=p2 picked=false")
+        // The context still names the picked take: a look is not a pick.
+        assert get(parse(context(s, 1)), "take_id") == "p3"
+        seek(mut s, 0)
+        assert !s.ab
+        let _ = ui.slab.App.on(mut s, Msg.Compare)
+        assert !s.ab
+    }
+}
+
+test "a pinned note says when the cut moved on under it" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.flags.push(Flag { frame: 142, timecode: "00:05.92", shot: "S09b", take: "p2", blend_path: "", note: "Late", revision: 5 })
+        s.flags.push(Flag { frame: 142, timecode: "00:05.92", shot: "S09b", take: "p3", blend_path: "", note: "Same take", revision: 5 })
+        s.flags.push(pin(s))
+        s.flags.push(Flag { frame: 9, timecode: "00:00.38", shot: "S77", take: "a1", blend_path: "", note: "Gone", revision: 2 })
+        assert standing(s, s.flags[0]).text == "Take moved on:  p2 → p3  since r5" && standing(s, s.flags[0]).role == Role.Warn
+        assert standing(s, s.flags[1]).text == "Pinned at r5, same take in r7" && standing(s, s.flags[1]).role == Role.Muted
+        assert standing(s, s.flags[2]).text == ""
+        assert standing(s, s.flags[3]).role == Role.Danger
+        s.tab = 2
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        assert sh.presented > 0 && audit(w) == 0
+    }
+}
+
+test "while a note is typed the keys are its own; solo, mute and fold are looks that publish nothing" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.typing = true
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let tape = ui.slab.Tape { steps: [.Tick { now_ns: 1 }, .Key { key: .Space }, .Key { key: .Right }, .Key { key: .Char { ch: 61 } }] }
+        let _ = tape.run(mut w, mut s, mut sh, ui.slab.OutlineText {})
+        assert !s.playing && s.frame == 142 && s.span == 240
+        s.typing = false
+        s.event = ""
+        for id in ["baku.track.sfx.solo", "baku.track.music.mute", "baku.track.dialogue.fold"] {
+            let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+            let found = ui.Id.none()
+            for n in w.a11y.curr.nodes {
+                let parts = fields(w, n)
+                if parts.len() == 3 && parts[0] == id { found = n.id }
+            }
+            assert found != ui.Id.none()
+            w.input(mut s, .Activate { id: found })
+        }
+        assert s.solo == 4 && s.muted == 2 && s.folded == 1 && s.event == ""
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        assert audit(w) == 0 && verify_ax(w, "baku.track.sfx.solo", "Solo sfx", "on")
+        // A folded lane keeps its place but gives up its cues; the others keep theirs.
+        assert !verify_ax(w, "baku.timeline.stem.voice", "voice  FX  -2.5 dB", "id=voice role=dialogue gain_db=-2.5 duck= fx=gate in=120.0 out=168.0")
+        assert centre(w, "baku.timeline.stem.music").w > 0.0
+    }
+}
+
+test "a lint finding selects the object at fault, and the scene outliner carries its mark" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.scene = true
+        lint_report(mut s, parse("{\"findings\":[{\"severity\":\"error\",\"kind\":\"clipping\",\"objects\":[\"Roof\",\"Cloud\"],\"frame\":25,\"intersecting_tris\":12}]}"))
+        assert s.details[0] == "source f25  ·  12 tris" && worst(s) == Role.Danger
+        let _ = ui.slab.App.on(mut s, Msg.Finding { i: 0 })
+        assert s.finding == 0 && s.object == "Roof" && s.event == "select_finding"
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        assert verify_ax(w, "baku.scene.object.Roof", "Roof", "selected=true") && verify_ax(w, "baku.lint.finding.0", "error  ·  clipping  ·  Roof / Cloud", "selected=true")
+        assert audit(w) == 0
+        let _ = ui.slab.App.on(mut s, Msg.Finding { i: 0 })
+        assert s.finding == NONE
+    }
+}
+
+fn wav(bits: u64, format: u64, samples: [i64]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let width = bits / 8
+    let put = samples.len * width
+    for x in [0x52u8, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20, 16, 0, 0, 0] { b.push(x) }
+    for x in [format, 1u64] { b.push((x & 255).to_u8()); b.push((x >> 8).to_u8()) }
+    for x in [48000u64, 48000 * width] { for k in 0..4u64 { b.push(((x >> (8 * k)) & 255).to_u8()) } }
+    for x in [width, bits] { b.push((x & 255).to_u8()); b.push((x >> 8).to_u8()) }
+    for x in [0x64u8, 0x61, 0x74, 0x61] { b.push(x) }
+    for k in 0..4u64 { b.push(((put >> (8 * k)) & 255).to_u8()) }
+    for v in samples {
+        let u = if v < 0 { ((1i64 << bits.to_i64()) + v).to_u64() } else { v.to_u64() }
+        for k in 0..width { b.push(((u >> (8 * k)) & 255).to_u8()) }
+    }
+    b
+}
+
+test "a cue's waveform is its WAV's own peaks at any word length, and nothing at all when unreadable" {
+    provide { std.sys.SystemFs, std.sys.SystemTime } {
+        let dir = "target/wav-${std.sys.Time.now().ns}"
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        // 1920 frames: silence, then a full-scale burst, then a quiet negative tail.
+        let pcm: Vec<i64> = []
+        for i in 0..1920u64 { pcm.push(if i < 640 { 0i64 } else if i < 1280 { 8388607i64 } else { -83886i64 }) }
+        assert (try std.sys.Fs.write("$dir/a.wav", wav(24, 1, pcm.view_of()))).is_ok()
+        let e = envelope("$dir/a.wav", 0, 0)
+        assert e.len() == PEAKS && e[0] == 0 && e[63] == 0 && e[64] == 255 && e[127] == 255 && e[191] > 30 && e[191] < 60
+        // A cue that starts inside its source reads only its own range.
+        let tail = envelope("$dir/a.wav", 1280, 640)
+        assert tail.len() == PEAKS && tail[0] == e[191] && tail[191] == e[191]
+        let short_pcm: Vec<i64> = [0i64, 32767, -32768, 100]
+        assert (try std.sys.Fs.write("$dir/b.wav", wav(16, 1, short_pcm.view_of()))).is_ok()
+        assert envelope("$dir/b.wav", 0, 0).len() == PEAKS
+        assert (try std.sys.Fs.write("$dir/c.wav", wav(32, 3, short_pcm.view_of()))).is_ok()
+        assert envelope("$dir/c.wav", 0, 0).len() == 0 && envelope("$dir/missing.wav", 0, 0).len() == 0
+        let s = sample()
+        s.project.dir = dir.clone()
+        s.project.stems[0].source = "a.wav"
+        assert warm(mut s, 1) && s.project.stems[0].peaks.len() == PEAKS
+        while warm(mut s, 8) {}
+        assert s.project.stems[1].peaked && s.project.stems[1].peaks.len() == 0 && !warm(mut s, 8)
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        assert audit(w) == 0
+        assert (try std.sys.Fs.remove_tree(dir)).is_ok()
+    }
+}
+
+test "the agent's state is a word and a colour, and a job without a heartbeat is stalled, not rendering" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        assert pulse(s).text == "No session" && pulse(s).role == Role.Muted && !pulse(s).live
+        s.live.session = "artist"
+        assert pulse(s).text == "Idle" && pulse(s).role == Role.Ok
+        s.live.job = "job-7"
+        s.live.done = 12
+        s.live.total = 99
+        s.live.published_ms = 1000000
+        s.wall_ms = 1030000
+        assert pulse(s).text == "Rendering  12/99" && pulse(s).live && pulse(s).role == Role.Accent
+        s.wall_ms = 1000000 + 240000
+        assert pulse(s).text == "Stalled  4 m" && pulse(s).role == Role.Warn && !pulse(s).live
+        s.tab = 3
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        assert audit(w) == 0 && verify_ax(w, "baku.action.cancel", "Cancel Job", "job-7")
+    }
+}
+
+test "an idle console draws nothing; the kit page and narrow windows audit clean" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.surface.image = ui.ImageId.external(ui.ExternalSlot { raw: 1 })
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let shown = sh.presented
+        let again = w.step(s, mut sh, ui.slab.OutlineText {})
+        assert again is .Idle && sh.presented == shown && !w.wants_frame()
+        s.gallery = true
+        let g = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        let _ = g.step(s, mut sh, ui.slab.OutlineText {})
+        assert sh.presented > shown
+    }
+}
+
+test "the whole film with every envelope read fits the window's reservation on every tab" {
+    provide { std.sys.SystemFs } {
+        let dir = if std.sys.Fs.exists("target/review/project.json") ?? false { "target/review" } else { "testdata/film" }
+        let s = Studio { project: load(dir), live: live("testdata/film", "testdata/film/farm/status.json", "") }
+        s.surface.image = ui.ImageId.external(ui.ExternalSlot { raw: 1 })
+        let _ = ui.slab.App.on(mut s, Msg.Fit)
+        seek(mut s, s.project.total / 2)
+        while warm(mut s, 16) {}
+        for i in 0..60u64 { s.flags.push(pin(s)) }
+        s.diff = review(s.project, std.num.max(3u64, s.project.revision) - 2)
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+        for i in 0..10u64 {
+            s.tab = i % 4
+            s.scene = i >= 8
+            s.span = if i % 2 == 0 { s.project.total } else { std.num.min(s.project.total, 96u64) }
+            s.left = std.num.min(s.project.total - s.span, s.frame)
+            let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+            assert w.slab.v.decl.len() < node_budget(s.project) && audit(w) == 0
+        }
+    }
+}
+
+fn linear(c: u32) -> f32 {
+    let s = c.to_f32() / 255.0
+    if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+/// WCAG 2.1 contrast of two opaque colours, 1 to 21.
+fn contrast(a: u32, b: u32) -> f32 {
+    let ya = 0.2126 * linear((a >> 16) & 255u32) + 0.7152 * linear((a >> 8) & 255u32) + 0.0722 * linear(a & 255u32)
+    let yb = 0.2126 * linear((b >> 16) & 255u32) + 0.7152 * linear((b >> 8) & 255u32) + 0.0722 * linear(b & 255u32)
+    (std.num.max(ya, yb) + 0.05) / (std.num.min(ya, yb) + 0.05)
+}
+
+test "every ink reads on every ground it is set on: words 4.5:1, marks 3:1" {
+    // Faint ink is for the page only; on a card the quietest words are muted.
+    assert contrast(FAINT, BASE) >= 4.5
+    for ground in [BASE, CARD] {
+        assert contrast(TEXT, ground) >= 15.0 && contrast(MUTED, ground) >= 7.0
+        for role in [Role.Accent, Role.Ok, Role.Warn, Role.Danger] {
+            assert contrast(role.ink(), mix(ground, role.signal(), WASH)) >= 7.0
+            assert contrast(role.signal(), ground) >= 3.0
+        }
+        assert contrast(material(Tone.Danger, ground).ink, material(Tone.Danger, ground).hover) >= 7.0
+    }
+    assert contrast(PRIMARY_INK, PRIMARY_FILL) >= 12.0 && contrast(TEXT, NEUTRAL_FILL) >= 12.0 && contrast(0x0a1424, ACCENT) >= 7.0
+    // A cue's name and tags on its own wash, at rest and chosen, in every role's hue.
+    for name in ROLES {
+        let hue = role_hue(name)
+        assert contrast(mix(hue, WHITE, 0.5), mix(DEEP, hue, 0.24)) >= 7.0 && contrast(mix(hue, WHITE, 0.74), mix(DEEP, hue, 0.34)) >= 7.0
+        assert contrast(mix(DEEP, hue, 0.9), mix(DEEP, hue, 0.24)) >= 4.5 && contrast(mix(hue, WHITE, 0.45), mix(DEEP, hue, 0.34)) >= 4.5
+    }
+    // The chrome around the picture is neutral: no hue to bias a judgement of the frame.
+    for grey in [DEEP, PAGE, BASE, L1, L2, L3, TEXT, MUTED, FAINT] {
+        assert (grey >> 16) & 255u32 == (grey >> 8) & 255u32 && (grey >> 8) & 255u32 == grey & 255u32
+    }
+}

@@ -1,0 +1,338 @@
+namespace baku
+
+// M-UI-1. A trace is data, including its parameters. Removing an action during
+// shrinking never changes later draws. Replays start from a fresh ba store.
+@derive(Copy)
+struct Action { op: u64, arg: u64 }
+
+fn trace(seed: u64) -> Vec<Action> {
+    let d = dice(seed + 8800)
+    let bag: Vec<u64> = []
+    for i in 0..26u64 {
+        if i != 21 && i != 18 && i != 19 { bag.push(i) }
+    }
+    let out: Vec<Action> = []
+    while bag.len() > 0 {
+        let index = draw(mut d, bag.len())
+        let op = bag[index]
+        bag[index] = bag[bag.len() - 1]
+        let _ = try bag.pop()
+        out.push(Action { op, arg: draw(mut d, 100000) })
+        // Occasionally put a deadline or a revision right next to the action it affects.
+        if op == 20 {
+            out.push(Action { op: 21, arg: if seed % 2 == 0 { 3999u64 } else { 4000u64 } })
+            out.push(Action { op: 20, arg: 0 })
+        }
+        if op == 17 {
+            out.push(Action { op: 19, arg: 0 })
+            out.push(Action { op: 18, arg: 0 })
+        }
+    }
+    while out.len() > 25 { let _ = try out.pop() }
+    out
+}
+
+// Independent two-shot oracle. Nothing here calls a Studio transition or derives
+// an expectation from the slab. Positions are continuous in frame units.
+struct Director {
+    frame: u64 = 0, span: u64 = 240, start: f64 = 0.0
+    tab: u64 = 0, scene: bool = false, playing: bool = false, ab: bool = false
+    solo: u64 = 0, muted: u64 = 0, folded: u64 = 0
+    rev: u64 = 0, reviewed: u64 = 0
+    last: [u64; 2] = [0, 0], alt: [bool; 2] = [false, false]
+    pins: Vec<u64> = [], pin_rev: Vec<u64> = []
+    now: u64 = 1, deadline: u64 = 0, cancel: bool = false
+    width: u64 = 1440, height: u64 = 900
+}
+
+fn follow(mut m: Director, frame: u64) {
+    if m.frame / 120 != frame / 120 { m.ab = false }
+    m.frame = frame
+    if frame < m.start.to_u64() || frame.to_f64() >= m.start + m.span.to_f64() {
+        m.start = std.num.clamp(frame.to_f64() - (m.span / 3).to_f64(), 0.0, (240 - m.span).to_f64())
+    }
+}
+
+fn predict(mut m: Director, a: Action) {
+    let arg = a.arg
+    let op = a.op
+    m.cancel = false
+    if op != 20 && op != 21 && op != 4 && op != 24 && op != 25 && op != 23 { m.deadline = 0 }
+    match op {
+        0 => { m.ab = false; m.start = m.start.floor() }
+        1 => {
+            m.playing = false
+            let px = (m.width - 196).to_f64()
+            follow(mut m, (m.start + (arg % (m.width - 196)).to_f64() * m.span.to_f64() / px).to_u64())
+        }
+        2 => {
+            let distance = ((arg % 49).to_i64() - 24) * m.span.to_i64() / 24
+            let left = m.start.to_i64() - distance
+            m.start = if left < 0 { 0.0 } else if left + m.span.to_i64() >= 240 { (240 - m.span).to_f64() } else { m.start - distance.to_f64() }
+        }
+        3 => {
+            let span = (m.span * 5 + 3) / 6
+            m.start += (m.span - span).to_f64() * (arg % (m.width - 196)).to_f64() / (m.width - 196).to_f64()
+            m.span = span
+        }
+        5 => follow(mut m, if m.frame == 0 { 0u64 } else { m.frame - 1 })
+        6 => follow(mut m, std.num.min(239u64, m.frame + 1))
+        7 => follow(mut m, 0)
+        8 => follow(mut m, 120)
+        9 => { if !m.playing && m.frame == 239 { follow(mut m, 0) }; m.playing = !m.playing }
+        10 => { m.scene = !m.scene; m.tab = 0 }
+        11 => { m.tab = arg % 4 }
+        12 => { m.solo = m.solo ^ (1u64 << (arg % 4)) }
+        13 => { m.muted = m.muted ^ (1u64 << (arg % 4)) }
+        14 => { m.folded = m.folded ^ (1u64 << (arg % 4)) }
+        15 => { m.ab = !m.ab }
+        16 | 18 => {
+            let j = m.frame / 120
+            m.rev += 1
+            m.alt[j] = !m.alt[j]
+            m.last[j] = m.rev
+            m.start = m.start.floor()
+            m.ab = false
+            follow(mut m, m.frame)
+        }
+        17 => { m.pins.push(m.frame); m.pin_rev.push(m.rev); m.tab = 2; m.playing = false }
+        19 => { m.reviewed = m.rev }
+        20 => {
+            m.cancel = m.deadline > m.now
+            m.deadline = if m.cancel { 0u64 } else { m.now + 4000 }
+        }
+        21 => { m.now += arg; if m.now >= m.deadline { m.deadline = 0 } }
+        24 => { m.width = 1024 + arg % 1537; m.height = 680 + arg % 761 }
+        _ => ()
+    }
+}
+
+fn oracle(m: Director, s: Studio, w: ui.slab.Window<Msg>) -> str {
+    if s.frame != m.frame { return "playhead" }
+    if s.span != m.span || (origin(s) - m.start).abs() > 0.00001 { return "view" }
+    if s.scene != m.scene || s.tab != m.tab || s.ab != m.ab || s.playing != m.playing { return "mode" }
+    if s.solo != m.solo || s.muted != m.muted || s.folded != m.folded { return "track" }
+    if (s.event == "cancel") != m.cancel || arguments(s, "").contains("job.cancel") != m.cancel { return "cancel" }
+    if s.armed != m.deadline * 1000000 { return "armed" }
+    if s.project.revision != m.rev || s.reviewed != m.reviewed { return "revision" }
+    if w.slab.v.vw != m.width.to_f32() || w.slab.v.vh != m.height.to_f32() { return "resize" }
+    if w.slab.v.decl.len() >= node_budget(s.project) { return "reservation" }
+    for j in 0..2u64 {
+        let id = if j == 0 { "a" } else { "b" }
+        if s.project.clips[j].take != (if m.alt[j] { "q" } else { "p" }) { return "pick" }
+        if s.diff.shots.contains(id) != (m.last[j] > m.reviewed) { return "dots" }
+    }
+    if s.flags.len() != m.pins.len() { return "pin count" }
+    for i in 0..m.pins.len() {
+        let f = s.flags[i]
+        if f.frame != m.pins[i] || f.revision != m.pin_rev[i] { return "pin address" }
+        if (standing(s, f).role == Role.Warn) != (m.pin_rev[i] < m.last[m.pins[i] / 120]) { return "drift" }
+    }
+    check_frame(w, s, false)
+}
+
+fn replay(dir: str, actions: Vec<Action>, fault: u64, verbose: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !init_edit(dir) { return "init" }
+    let m = Director {}
+    let s = Studio { project: load(dir), live: Live { session: "director", job: "job-42" }, now: 1000000 }
+    seek(mut s, 0)
+    if !decode_plate(shown_path(s)).is_some() { return "decode" }
+    s.surface.image = ui.ImageId.external(ui.ExternalSlot { raw: 1 })
+    let sh = ui.slab.FakeShell {}
+    let w = ui.slab.Window.open<Msg>(node_budget(s.project), 1440.0, 900.0)
+    w.prefer(.Instant)
+    let text = ui.slab.OutlineText {}
+    let _ = w.step(s, mut sh, text)
+    let step = 0u64
+    for a in actions {
+        step += 1
+        s.event = ""
+        if s.surface.image.is_none() && decode_plate(shown_path(s)).is_some() {
+            s.surface.image = ui.ImageId.external(ui.ExternalSlot { raw: 1 })
+        }
+        let op = a.op
+        let arg = a.arg
+        let x = GUTTER + (arg % (m.width - 196)).to_f32()
+        let width = m.width.to_f32()
+        let shot = if m.frame < 120 { "a" } else { "b" }
+        let take = if m.alt[m.frame / 120] { "p" } else { "q" }
+        predict(mut m, a)
+        match op {
+            0 => {
+                s.project = load(dir)
+                s.armed = 0
+                s.ab = false
+                s.phase = 0.0
+                review_state(mut s)
+            }
+            1 => scrub(mut s, x, width)
+            2 | 3 => {
+                let dy = if op == 3 { 1.0f32 } else { (arg % 49).to_f32() - 24.0 }
+                wheel(mut s, x, width, dy, op == 3)
+                send(mut w, mut s, mut sh, .Wheel { x, y: m.height.to_f32() - 60.0, dy })
+            }
+            4 => {
+                send(mut w, mut s, mut sh, .Move { x, y: 25.0 })
+                s.kit.hot = w.eph.hover
+            }
+            5 | 6 | 7 | 8 | 9 | 15 => {
+                let key: ui.slab.KeyIn = match op { 5 => .Left, 6 => .Right, 7 => .Char { ch: 91 }, 8 => .Char { ch: 93 }, 9 => .Space, _ => .Char { ch: 96 } }
+                send(mut w, mut s, mut sh, .Key { key })
+            }
+            10 => { if !press(mut w, mut s, if s.scene { "baku.mode.Edit" } else { "baku.mode.Scene" }) { return "mode AX" } }
+            11 => {
+                let tab = ["Shot", "Audio", "Retakes", "Farm"][arg % 4]
+                if !press(mut w, mut s, "baku.inspector.$tab") { return "tab AX" }
+            }
+            12 | 13 | 14 => {
+                let i = arg % 4
+                let what = if op == 12 { "solo" } else if op == 13 { "mute" } else { "fold" }
+                if s.scene || (s.folded & (1u64 << i)) != 0 {
+                    let _ = ui.slab.App.on(mut s, if op == 12 { Msg.Solo { i } } else if op == 13 { Msg.Mute { i } } else { Msg.Fold { i } })
+                } else if !press(mut w, mut s, "baku.track.${ROLES[i]}.$what") { return "track AX" }
+            }
+            16 | 18 => {
+                if op == 16 {
+                    let _ = ui.slab.App.on(mut s, Msg.Pick { i: if take == "p" { 0u64 } else { 1u64 } })
+                    if !ba_run(arguments(s, "$step")) { return "ba pick" }
+                    s.pending = ""
+                } else if !apply_edit(dir, s.project.revision, pick_op(shot, take)) { return "agent" }
+                if !refresh(mut s) { return "refresh" }
+            }
+            17 => { if !press(mut w, mut s, "baku.action.flag_retake") { return "pin AX" } }
+            19 => { let _ = ui.slab.App.on(mut s, Msg.Reviewed) }
+            20 => { if !click_cancel(mut w, mut s, mut sh) { return "cancel AX" } }
+            21 => { let _ = expire(mut s, m.now * 1000000) }
+            22 => {
+                if (try std.sys.Fs.make_dir_all("$dir/farm")).is_err() || (try std.sys.Fs.write_atomic("$dir/farm/status.json", "{\"snapshot\":")).is_err() { return "farm write" }
+                s.live = live(dir, "$dir/farm/status.json", "director")
+                let _ = expire(mut s, s.now)
+                if s.live.job != "" || s.live.workers.len() != 0 { return "stale farm" }
+                w.invalidate()
+                let _ = w.step(s, mut sh, text)
+                if check_frame(w, s, false) != "" || !verify_ax(w, "baku.action.cancel", "Cancel Job", "no job") { return "offline" }
+                s.live.job = "job-42"
+            }
+            23 => {
+                let path = shown_path(s)
+                let .Ok(png) = try std.sys.Fs.read(path) else { return "no PNG" }
+                if (try std.sys.Fs.remove(path)).is_err() || decode_plate(shown_path(s)).is_some() { return "stale PNG" }
+                s.surface = ViewportSurface {}
+                if (try std.sys.Fs.write(path, png)).is_err() { return "restore" }
+            }
+            24 => send(mut w, mut s, mut sh, .Resize { width: m.width.to_f32(), height: m.height.to_f32() })
+            _ => {
+                let home = "$dir/hex"
+                let target = "$dir/fragment.json"
+                let absolute = std.sys.Fs.resolve(dir) ?? ""
+                s.project.dir = absolute
+                if (try publish(home, context(s, 1000))).is_err() { return "publish" }
+                if export_hex([dir.clone(), "--hex-start-ms", "1000", "--hex-end-ms", "1100"], home, target) != 0u8 { return "export" }
+                let mismatch = contract(s, w, read("$home/ui-context.json"), read(target))
+                if mismatch != "" { return mismatch }
+                s.project.dir = dir.clone()
+            }
+        }
+        // Test-only mutations at the SUT boundary, never in the predictor or the app.
+        if fault == 1 && op == 3 { s.frame += 1 }
+        if fault == 2 && op == 20 { s.event = "cancel" }
+        w.invalidate()
+        let _ = w.step(s, mut sh, text)
+        let issue = oracle(m, s, w)
+        if issue != "" {
+            if verbose {
+                dbg("M-UI-1 step=$step op=$op arg=$arg failure=$issue")
+                let _ = check_frame(w, s, true)
+            }
+            return issue
+        }
+    }
+    ""
+}
+
+fn trial(path: str, steps: Vec<Action>, fault: u64, verbose: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let issue = replay(path, steps, fault, verbose)
+    if (try std.sys.Fs.remove_tree(path)).is_err() { return "cleanup" }
+    issue
+}
+
+// Delta-debug to one-deletion minimality, preserving the failure category.
+fn shrink(path: str, steps: Vec<Action>, fault: u64, issue: str) -> Vec<Action> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let best = steps.clone()
+    let chunk = best.len() / 2
+    while chunk > 0 {
+        let at = 0u64
+        while at < best.len() {
+            let candidate: Vec<Action> = []
+            for i in 0..best.len() { if i < at || i >= at + chunk { candidate.push(best[i]) } }
+            if trial(path, candidate, fault, false) == issue { best = candidate; at = 0 }
+            else { at += chunk }
+        }
+        chunk /= 2
+    }
+    best
+}
+
+test "M-UI-1 100 seeded traces of 25 transitions on real ba stores" {
+    provide { std.sys.SystemFs, std.sys.SystemTime, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let path = "target/tear-state-${std.sys.Time.now().ns}"
+        for seed in 1..101u64 {
+            let steps = trace(seed)
+            assert steps.len() == 25
+            let issue = trial(path, steps, 0, true)
+            if issue != "" {
+                let minimal = shrink(path, steps, 0, issue)
+                dbg("M-UI-1 seed=$seed failure=$issue")
+                for a in minimal { dbg("${a.op}:${a.arg}") }
+                assert false
+            }
+        }
+    }
+}
+
+test "M-UI-1 both mutants shrink to a single causal action and pass without injection" {
+    provide { std.sys.SystemFs, std.sys.SystemTime, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let path = "target/tear-mutant-${std.sys.Time.now().ns}"
+        for fault in 1..3u64 {
+            let steps = trace(42)
+            let issue = trial(path, steps, fault, false)
+            assert issue == (if fault == 1 { "playhead" } else { "cancel" })
+            let minimal = shrink(path, steps, fault, issue)
+            assert minimal.len() == 1 && minimal[0].op == (if fault == 1 { 3u64 } else { 20u64 })
+            assert trial(path, minimal, 0, true) == ""
+        }
+    }
+}
+
+@budget(max_heap_allocs = 0)
+fn warm_frames(mut w: ui.slab.Window<Msg>, mut s: Studio, mut sh: ui.slab.FakeShell, at: ui.Rect) {
+    for i in 0..32u64 {
+        w.input(mut s, .Move { x: if i % 2 == 0 { at.x } else { 1.0 }, y: at.y })
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        w.input(mut s, .Tick { now_ns: i + 1 })
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+    }
+}
+
+test "M-UI-1 warm FakeShell paint and idle use zero heap; rebuild stays reserved" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        let sh = ui.slab.FakeShell {}
+        let budget = node_budget(s.project)
+        let w = ui.slab.Window.open<Msg>(budget, 1440.0, 900.0)
+        w.prefer(.Instant)
+        let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+        let at = centre(w, "baku.action.flag_retake")
+        let paints = sh.presented
+        let before = std.perf.heap_allocs()
+        warm_frames(mut w, mut s, mut sh, at)
+        assert std.perf.heap_allocs() == before && sh.presented == paints + 32
+        for i in 0..32u64 {
+            s.tab = i % 4
+            s.flags.push(pin(s))
+            w.invalidate()
+            let _ = w.step(s, mut sh, ui.slab.OutlineText {})
+            assert w.slab.v.decl.len() < budget && sh.runs > 0
+        }
+    }
+}

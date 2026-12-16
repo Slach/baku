@@ -1,0 +1,1 @@
+{"schema":"baku.take/1","rate":[24000,1001],"frame_origin":-1,"passes":{"plate":{"files":["a.png","b.png"]}},"audio":[{"role":"music","id":"bed","samples":4004,"path":"stem-0.wav"}]}

@@ -1,0 +1,205 @@
+namespace baku
+
+@derive(Clone)
+pub enum Msg {
+    Play, Previous, Next, Back, Forward, In, Out, Fit, Ruler, Flag, Copy, Build, Cancel, Disarm, Lint, Analyze
+    Confirm { deadline: u64 }, Compare, Reviewed, Reveal, Changes
+    Mode { scene: bool }, Tab { i: u64 }, ClipAt { i: u64 }, StemAt { i: u64 }, Pick { i: u64 }
+    Jump { i: u64 }, Select { i: u64 }, WorkerAt { i: u64 }, Session { i: u64 }, Note { change: ui.FieldChange }
+    Finding { i: u64 }, Solo { i: u64 }, Mute { i: u64 }, Fold { i: u64 }
+}
+
+pub const NONE: u64 = 18446744073709551615
+/// An armed Cancel Job waits this long for its second press (Rune's `ARMED_SECS`).
+pub const ARMED_NS: u64 = 4000000000
+
+/// The transport's readout: `MM:SS.CC` on six wheels, one per digit so a leading zero stays
+/// on screen, and the frame on one right-aligned counter as wide as the film's last frame.
+pub struct Clock {
+    digits: Vec<ui_kit.Odometer> = []
+    frame: ui_kit.Odometer = ui_kit.Odometer.new(0, 1, 0.24)
+}
+
+fn places(n: u64) -> u64 {
+    let count = 1u64
+    let q = n
+    while q >= 10 { q /= 10; count += 1 }
+    count
+}
+
+pub struct Studio {
+    project: Project, live: Live = Live {}, frame: u64 = 0, playing: bool = false
+    scene: bool = false, tab: u64 = 0, stem: u64 = 0, worker: u64 = 0, object: str = ""
+    span: u64 = 432, left: u64 = 0, phase: f64 = 0.0, dragging: bool = false
+    surface: ViewportSurface = ViewportSurface {}
+    flags: Vec<Flag> = [], note: ui.TextField = ui.TextField {}
+    event: str = "", pending: str = "", status: str = "", busy: str = ""
+    operation: str = "", subject: str = "", report_shot: str = ""
+    findings: Vec<str> = [], linted: bool = false
+    // Review state the director owns: none of it reaches `ba`.
+    kit: Kit = Kit {}, clock: Clock = Clock {}, animate: bool = false, typing: bool = false
+    diff: Diff = Diff {}, reviewed: u64 = 0
+    ab: bool = false, finding: u64 = NONE, details: Vec<str> = []
+    solo: u64 = 0, muted: u64 = 0, folded: u64 = 0
+    armed_job: str = "", armed_session: str = ""
+    now: u64 = 0, armed: u64 = 0, copied: u64 = 0, wall_ms: u64 = 0, gallery: bool = false
+}
+
+pub fn scene_index(s: Studio) -> u64 { clip_at(s.project, s.frame) }
+pub fn mode(s: Studio) -> str { if s.scene { "scene" } else { "edit" } }
+
+/// Rolls the readout to the playhead. Wheels only turn while a window is animating them, and
+/// never during playback or a scrub, where a blur of digits would hide the frame.
+pub fn sync_clock(mut s: Studio) {
+    let snap = !s.animate || s.playing || s.dragging
+    let t = (s.frame.to_f64() * 100.0 / s.project.fps + 0.5).to_u64()
+    let shown = [t / 60000 % 10, t / 6000 % 10, t / 1000 % 6, t / 100 % 10, t / 10 % 10, t % 10]
+    if s.clock.digits.len() != 6 {
+        s.clock.digits.clear()
+        for d in shown { s.clock.digits.push(ui_kit.Odometer.new(d, 1, 0.24)) }
+    }
+    for i in 0..6u64 { let _ = s.clock.digits[i].set(shown[i], snap) }
+    let width = places(s.project.total)
+    if s.clock.frame.wheels.len() != width { s.clock.frame = ui_kit.Odometer.new(s.frame, width, 0.24) }
+    let _ = s.clock.frame.set(s.frame, snap)
+}
+
+pub fn seek(mut s: Studio, frame: u64) {
+    if s.project.total == 0 { s.frame = 0; s.left = 0; s.span = 0; s.playing = false; return }
+    let old = scene_index(s)
+    s.frame = std.num.min(frame, s.project.total - 1)
+    if old != scene_index(s) { s.object = ""; s.ab = false; s.finding = NONE }
+    s.span = std.num.min(s.span, s.project.total)
+    // Following the playhead turns a page with it a third of the way in, so what plays next is
+    // already on screen; a scrub or a zoom never moves the view under the pointer.
+    if !visible(s, s.frame) {
+        s.phase = 0.0; s.left = std.num.min(s.project.total - s.span, std.num.max(s.frame, s.span / 3) - s.span / 3)
+    }
+    sync_clock(mut s)
+    s.event = "scrub"
+}
+
+/// Shows `span` frames with `anchor` kept where it is on screen: a zoom never loses its place.
+pub fn zoom_to(mut s: Studio, span: u64, anchor: u64) {
+    let old = s.span
+    let next = std.num.clamp(span, std.num.min(24u64, s.project.total), s.project.total)
+    let lead = ((anchor - s.left).to_f64() / old.to_f64() * next.to_f64() + 0.5).to_u64()
+    s.phase = 0.0
+    s.span = next
+    s.left = std.num.min(s.project.total - next, std.num.max(anchor, lead) - lead)
+    s.event = "zoom"
+}
+
+/// The keys and buttons zoom about the playhead; off screen, about the middle of the view.
+pub fn zoom(mut s: Studio, closer: bool) {
+    let anchor = if visible(s, s.frame) { s.frame } else { s.left + s.span / 2 }
+    zoom_to(mut s, if closer { s.span / 2 } else { s.span * 2 }, anchor)
+}
+
+/// Slides the view without touching the playhead or the selection.
+pub fn pan(mut s: Studio, frames: i64) {
+    let limit = (s.project.total - s.span).to_i64()
+    let next = s.left.to_i64() + frames
+    s.left = std.num.clamp(next, 0i64, limit).to_u64()
+    if next < 0 || next >= limit { s.phase = 0.0 }
+}
+
+pub fn note_change(move change: ui.FieldChange) -> Msg { Msg.Note { change } }
+
+fn flip(bits: u64, i: u64) -> u64 { bits ^ (1u64 << i) }
+
+impl ui.slab.App<Msg> for Studio {
+    fn draw(s: Studio, mut v: ui.slab.View<Msg>) { workspace(s, mut v) }
+    fn on(mut s: Studio, msg: Msg) -> ui.Cmd<Msg> {
+        if s.project.clips.len() == 0 { return ui.Cmd.none<Msg>() }
+        let ci = scene_index(s)
+        // Anything but its own second press relaxes an armed Cancel Job.
+        let armed = s.armed
+        s.armed = 0
+        match msg {
+            .Play => {
+                if !s.playing && s.frame + 1 == s.project.total { seek(mut s, 0) }
+                s.playing = !s.playing
+                s.event = if s.playing { "play" } else { "pause" }
+            }
+            .Previous => seek(mut s, s.project.clips[std.num.max(1u64, ci) - 1].start)
+            .Next => seek(mut s, s.project.clips[std.num.min(ci + 1, s.project.clips.len() - 1)].start)
+            .Back => seek(mut s, std.num.max(1u64, s.frame) - 1)
+            .Forward => seek(mut s, s.frame + 1)
+            .In => zoom(mut s, true)
+            .Out => zoom(mut s, false)
+            .Fit => { s.span = s.project.total; s.left = 0; s.phase = 0.0; s.event = "zoom" }
+            .Ruler => { s.event = "scrub" }
+            .Mode { scene } => { s.scene = scene; s.tab = 0; s.event = "mode" }
+            .Tab { i } => { s.tab = i; s.event = "inspector" }
+            .ClipAt { i } => { seek(mut s, s.project.clips[i].start); s.event = "select_clip"; s.tab = 0 }
+            .StemAt { i } => { s.stem = i; s.tab = 1; s.event = "select_stem" }
+            .Select { i } => { s.object = s.project.clips[ci].objects[i].clone(); s.event = "select_object" }
+            .Session { i } => {
+                s.live.session = s.live.sessions[i].clone()
+                s.live.job = ""
+                s.live.jobs.clear()
+                s.event = "session"
+            }
+            .WorkerAt { i } => { s.worker = i; s.tab = 3; s.event = "worker" }
+            .Jump { i } => { seek(mut s, s.flags[i].frame); s.playing = false }
+            .Flag => {
+                s.flags.push(pin(s))
+                s.note.set("")
+                s.playing = false
+                s.tab = 2
+                s.event = "flag_retake"
+            }
+            .Note { change } => { let _ = s.note.apply_change(change) }
+            .Pick { i } => { s.pending = s.project.clips[ci].takes[i].clone(); s.event = "take_pick" }
+            .Copy => { s.event = "copy" }
+            .Build => { s.event = "build" }
+            // The first press arms; only a second one inside the window reaches `ba job.cancel`.
+            .Cancel => {
+                if s.live.job == "" || s.live.session == "" { s.status = "No active job" }
+                else {
+                    s.armed = s.now + ARMED_NS
+                    s.armed_job = s.live.job.clone()
+                    s.armed_session = s.live.session.clone()
+                }
+            }
+            // Only a message from a frame that actually presented the question can confirm.
+            .Confirm { deadline } => {
+                if armed == deadline && armed > s.now && same_job(s) { s.event = "cancel" }
+            }
+            .Disarm => ()
+            .Lint => { s.event = "lint" }
+            .Analyze => { s.event = "analyze" }
+            // A/B is a look, never a pick: the other take's frame, until the playhead leaves the shot.
+            .Compare => { if rival(s.project.clips[ci]) != "" { s.ab = !s.ab; s.event = "compare" } }
+            .Reveal => { s.phase = 0.0; s.left = std.num.min(s.project.total - s.span, std.num.max(s.frame, s.span / 3) - s.span / 3) }
+            .Changes => { s.scene = false; s.tab = 0; s.event = "inspector" }
+            .Reviewed => { s.reviewed = s.project.revision; s.diff = Diff { base: s.reviewed }; s.event = "reviewed" }
+            // A finding names the objects at fault; choosing it selects the first in the scene.
+            .Finding { i } => {
+                s.finding = if s.finding == i { NONE } else { i }
+                if s.finding != NONE && i < s.findings.len() {
+                    let who = s.findings[i].split("  ·  ")
+                    let name = if who.len() > 2 { who[2].split(" / ")[0].clone() } else { "" }
+                    if s.project.clips[ci].objects.contains(name) { s.object = name }
+                }
+                s.event = "select_finding"
+            }
+            .Solo { i } => { s.solo = flip(s.solo, i) }
+            .Mute { i } => { s.muted = flip(s.muted, i) }
+            .Fold { i } => { s.folded = flip(s.folded, i) }
+        }
+        ui.Cmd.none<Msg>()
+    }
+}
+
+fn same_job(s: Studio) -> bool {
+    s.live.job != "" && s.live.job == s.armed_job && s.live.session == s.armed_session
+}
+
+fn expire(mut s: Studio, now: u64) -> bool {
+    s.now = now
+    if s.armed == 0 || (now < s.armed && same_job(s)) { return false }
+    s.armed = 0
+    true
+}

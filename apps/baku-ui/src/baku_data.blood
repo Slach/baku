@@ -1,0 +1,303 @@
+namespace baku
+
+pub fn parse(text: str) -> std.json.Value {
+    std.json.decode<std.json.Value>(text) ?? std.json.Value.Null
+}
+
+pub fn read(path: str) -> std.json.Value needs { std.sys.Fs } {
+    parse(std.sys.Fs.read_text(path) ?? "")
+}
+
+pub fn field(j: std.json.Value, key: str) -> std.json.Value {
+    j.get(key) ?? std.json.Value.Null
+}
+
+pub fn scalar(j: std.json.Value, fallback: str) -> str {
+    match j {
+        .Str { value } => value.clone()
+        .Number { value } => value.text.clone()
+        _ => fallback.clone()
+    }
+}
+
+pub fn get(j: std.json.Value, key: str) -> str { scalar(field(j, key), "") }
+pub fn num(j: std.json.Value, key: str) -> u64 { std.num.parse_u64(get(j, key)) ?? 0u64 }
+pub fn index(j: std.json.Value, n: u64) -> str { scalar(j.at(n) ?? std.json.Value.Null, "") }
+pub fn nth(j: std.json.Value, n: u64) -> u64 { std.num.parse_u64(index(j, n)) ?? 0u64 }
+
+pub fn values(j: std.json.Value) -> Vec<std.json.Value> {
+    let result: Vec<std.json.Value> = []
+    if j is .List { items } {
+        for i in 0..items.len() { result.push(items.get(i).clone()) }
+    }
+    result
+}
+
+pub fn keys_of(j: std.json.Value) -> Vec<str> {
+    let result: Vec<str> = []
+    if j is .Object { keys, .. } {
+        for i in 0..keys.len() { result.push(keys.get(i).clone()) }
+    }
+    result
+}
+
+pub fn first(a: str, b: str) -> str { if a == "" { b.clone() } else { a.clone() } }
+
+pub struct Clip {
+    changed: u64 = 0
+    id: str = "", shot: str = "", take: str = "", start: u64 = 0, end: u64 = 0
+    source: i64 = 0, blend: str = "", camera: str = "", lens: str = ""
+    takes: Vec<str> = [], objects: Vec<str> = [], reel: str = ""
+    ramp: Vec<std.json.Value> = [], still: str = "", directory: str = ""
+    // The reel behind each entry of `takes`, empty for a slug or a still: what A/B compare reads.
+    reels: Vec<str> = []
+}
+
+pub struct Stem {
+    id: str, role: str, start: f64, end: f64, gain: str, duck: str, fx: str, source: str
+    diagnostics: std.json.Value
+    // Everything audible about the cue except its media version, for telling a change from a re-apply.
+    sig: str = ""
+    // Where the cue starts in its source and how long it runs, in samples, and its measured
+    // envelope once read (`peaked` is set even when the source gave none).
+    source_in: u64 = 0, samples: u64 = 0, peaks: Vec<u8> = [], peaked: bool = false
+}
+
+pub struct Project {
+    dir: str, title: str, revision: u64, fps: f64, total: u64 = 0
+    clips: Vec<Clip> = [], stems: Vec<Stem> = [], plates: Vec<str> = []
+    lufs: str = "", peak: str = "", editable: bool = false
+    catalog: std.json.Value = std.json.Value.Null
+}
+
+pub fn clip_at(p: Project, frame: u64) -> u64 {
+    for i in 0..p.clips.len() {
+        if frame >= p.clips[i].start && frame < p.clips[i].end { return i }
+    }
+    0
+}
+
+pub fn source_frame(c: Clip, frame: u64) -> i64 {
+    let local = frame.to_i64() - c.start.to_i64()
+    for i in 1..c.ramp.len() {
+        let a = std.num.parse_i64(index(c.ramp[i - 1], 0)) ?? 0
+        let b = std.num.parse_i64(index(c.ramp[i], 0)) ?? 0
+        if b > a && (local < b || i + 1 == c.ramp.len()) {
+            let x = std.num.parse_i64(index(c.ramp[i - 1], 1)) ?? 0
+            let y = std.num.parse_i64(index(c.ramp[i], 1)) ?? 0
+            let q = (local - a) * (y - x)
+            return x + q / (b - a) - (if q % (b - a) < 0 { 1i64 } else { 0i64 })
+        }
+    }
+    c.source + local
+}
+
+fn reel_frame(p: Project, reel: str, n: i64) -> str needs { std.sys.Fs } {
+    if reel == "" { return "" }
+    let frames = field(read("${p.dir}/history/reels/$reel.json"), "frames")
+    let path = get(field(field(frames, "$n"), "blob"), "path")
+    if path != "" && (std.sys.Fs.exists("${p.dir}/$path") ?? false) { "${p.dir}/$path" } else { "" }
+}
+
+/// The other take a director most likely wants beside the pick: the nearest one with pictures.
+pub fn rival(c: Clip) -> str {
+    let at = c.takes.len()
+    for i in 0..c.takes.len() { if c.takes[i] == c.take { at = i } }
+    for d in 1..c.takes.len() + 1 {
+        if at >= d && at - d < c.reels.len() && c.reels[at - d] != "" { return c.takes[at - d].clone() }
+        if at + d < c.reels.len() && c.reels[at + d] != "" { return c.takes[at + d].clone() }
+    }
+    ""
+}
+
+/// The same timeline frame as another take of its shot rendered it, or "" when it has no picture.
+pub fn take_path(p: Project, frame: u64, take: str) -> str needs { std.sys.Fs } {
+    if p.clips.len() == 0 { return "" }
+    let c = p.clips[clip_at(p, frame)]
+    for i in 0..std.num.min(c.takes.len(), c.reels.len()) {
+        if c.takes[i] == take { return reel_frame(p, c.reels[i], source_frame(c, frame)) }
+    }
+    ""
+}
+
+pub fn frame_path(p: Project, frame: u64) -> str needs { std.sys.Fs } {
+    if frame < p.plates.len() { return "${p.dir}/${p.plates[frame]}" }
+    if p.clips.len() == 0 { return "" }
+    let c = p.clips[clip_at(p, frame)]
+    let n = source_frame(c, frame)
+    let rendered = reel_frame(p, c.reel, n)
+    if rendered != "" { return rendered }
+    if c.still != "" { return "${p.dir}/${c.still}" }
+    let code = "$n"
+    if n < 0 {
+        code = code[1..code.len].clone()
+        while code.len < 3 { code = "0$code" }
+        code = "-$code"
+    } else { while code.len < 4 { code = "0$code" } }
+    let dir = first(c.directory, "shots/${c.shot}/frames/${c.take}")
+    "${p.dir}/$dir/frame_$code.png"
+}
+
+pub fn stem_sig(s: std.json.Value) -> str {
+    "${get(s, "role")}|${first(get(s, "at"), get(s, "start_offset_samples"))}|${get(s, "samples")}|${get(s, "source_in")}|${get(s, "gain_db")}|${get(s, "sha256")}|${std.json.encode(field(s, "fx"))}|${std.json.encode(field(s, "duck"))}"
+}
+
+pub fn add_stems(mut p: Project, list: std.json.Value) {
+    for s in values(list) {
+        let id = get(s, "id")
+        let offset = std.num.parse_i64(first(get(s, "at"), get(s, "start_offset_samples"))) ?? 0
+        let start = offset.to_f64() * p.fps / 48000.0
+        let samples = num(s, "samples")
+        let end = if samples == 0 { p.total.to_f64() } else { start + samples.to_f64() * p.fps / 48000.0 }
+        let d = field(s, "duck")
+        let duck = if d is .Object { .. } { "${first(get(d, "key"), "dialogue")}  ${first(get(d, "duck_db"), "-6")} dB" } else { "" }
+        let chain: Vec<str> = []
+        for fx in values(field(s, "fx")) { chain.push(get(fx, "kind")) }
+        if id != "" && end > 0.0 && start < p.total.to_f64() {
+            p.stems.push(Stem {
+                id, role: first(get(s, "role"), "dialogue"), start, end
+                gain: first(get(s, "gain_db"), "0"), duck, fx: std.text.join(chain, "  /  ")
+                source: first(get(s, "source"), get(s, "path")), diagnostics: field(s, "diagnostics"), sig: stem_sig(s)
+                source_in: num(s, "source_in"), samples
+            })
+        }
+    }
+}
+
+fn listed_shot(dir: str, clip: std.json.Value, catalog: std.json.Value, picks: std.json.Value,
+               embedded: std.json.Value, exported: std.json.Value) -> Clip needs { std.sys.Fs } {
+    let shot = get(clip, "shot")
+    let hash = get(field(catalog, "shots"), shot)
+    let record = if hash == "" { field(embedded, shot) } else { read("$dir/history/shots/$hash.json") }
+    let takes = field(record, "takes")
+    let take = first(get(picks, shot), first(get(record, "pick"), get(exported, shot)))
+    let chosen = field(takes, take)
+    let src = field(chosen, "source")
+    let folder = "shots/$shot"
+    let asset = first(get(src, "asset_hash"), get(field(catalog, "media"), get(src, "media")))
+    let still = if asset != "" {
+        get(field(read("$dir/history/media/$asset.json"), "blob"), "path")
+    } else { get(src, "path") }
+    let pin = first(get(chosen, "scene_hash"), get(field(catalog, "scenes"), get(chosen, "scene")))
+    let scene = if pin != "" { read("$dir/history/scenes/$pin.json") } else { read("$dir/$folder/scene.json") }
+    let blend = first(get(scene, "blend_path"), first(get(chosen, "blend_path"), get(src, "blend_path")))
+    if blend == "" { blend = first(get(scene, "origin"), get(field(scene, "blend"), "path")) }
+    if blend == "" {
+        for path in ["$folder/scene-$take.blend", "$folder/scene.blend"] {
+            if std.sys.Fs.exists("$dir/$path") ?? false { blend = path.clone(); break }
+        }
+    }
+    let camera = field(scene, "camera")
+    let objects: Vec<str> = []
+    for o in values(field(scene, "objects")) {
+        let name = scalar(o, get(o, "name"))
+        if name != "" { objects.push(name) }
+    }
+    let at = field(clip, "at")
+    let reels: Vec<str> = []
+    for key in keys_of(takes) { reels.push(get(field(field(takes, key), "source"), "index")) }
+    Clip {
+        id: first(get(clip, "id"), shot), shot, take, start: nth(at, 0), end: nth(at, 1)
+        source: std.num.parse_i64(get(clip, "source_in")) ?? 0, ramp: values(field(clip, "ramp"))
+        blend, camera: scalar(camera, first(get(camera, "name"), first(get(chosen, "camera"), get(src, "camera"))))
+        lens: first(get(camera, "lens_mm"), get(scene, "lens_mm")), takes: keys_of(takes), objects
+        reel: get(src, "index"), still, directory: get(src, "directory"), reels
+    }
+}
+
+pub fn load(dir: str) -> Project needs { std.sys.Fs } {
+    let project = read("$dir/project.json")
+    let catalog = field(project, "catalog")
+    let timeline = get(field(catalog, "timelines"), get(catalog, "active"))
+    let edit = if timeline != "" { read("$dir/history/timelines/$timeline/timeline.json") }
+        else if get(project, "schema") == "baku.edit/1" { project.clone() }
+        else { read("$dir/take.json") }
+    let open_take = get(edit, "schema") == "baku.take/1"
+    let rate = field(edit, "rate")
+    let fps = nth(rate, 0).to_f64() / std.num.max(1u64, nth(rate, 1)).to_f64()
+    let master = field(edit, "mastering")
+    let shot_title = get(read("$dir/edit/shotlist.json"), "title")
+    let title = first(get(project, "title"), shot_title)
+    for part in dir.split("/") { if part != "" && shot_title == "" && get(project, "title") == "" { title = part.clone() } }
+    let p = Project {
+        dir: dir.clone(), title, revision: num(project, "revision"), editable: timeline != ""
+        fps: if fps > 0.0 { fps } else { 24.0 }
+        lufs: get(master, "loudness_lufs"), peak: get(master, "true_peak_dbtp"), catalog: catalog.clone()
+    }
+    let picks = field(edit, "picks")
+    let embedded = field(edit, "shots")
+    let sources = if open_take { read("$dir/sources.json") } else { std.json.Value.Null }
+    let exported = std.json.object()
+    let sources_by_id = field(sources, "shots")
+    for key in keys_of(sources_by_id) {
+        let shot = field(sources_by_id, key)
+        exported.add(get(shot, "shot"), field(shot, "pick"))
+    }
+    let mapping = exported.finish()
+    let clips = if open_take { field(sources, "clips") } else { field(edit, "clips") }
+    for item in values(clips) {
+        let c = listed_shot(dir, item, catalog, picks, embedded, mapping)
+        if c.end > c.start {
+            p.total = std.num.max(p.total, c.end)
+            p.clips.push(c)
+        }
+    }
+    if open_take {
+        for f in values(field(field(field(edit, "passes"), "plate"), "files")) { p.plates.push(scalar(f, "")) }
+        if p.clips.len() == 0 && p.plates.len() > 0 {
+            p.total = p.plates.len()
+            p.clips.push(Clip { id: "plate", shot: "plate", take: p.title.clone(), end: p.total, source: std.num.parse_i64(get(edit, "frame_origin")) ?? 0 })
+        }
+        add_stems(mut p, field(edit, "audio"))
+    } else { add_stems(mut p, field(edit, "stems")) }
+    p
+}
+
+pub struct Worker { id: str, name: str, cycles: str, state: str, rtt: str }
+pub struct Live {
+    workers: Vec<Worker> = [], jobs: Vec<str> = [], session: str = "", job: str = ""
+    sessions: Vec<str> = [], farm: std.json.Value = std.json.Value.Null
+    // The active job's verified frames of its total, and when the farm last published (Unix ms).
+    done: u64 = 0, total: u64 = 0, published_ms: u64 = 0
+}
+
+pub fn live(home: str, farm_path: str, session: str) -> Live needs { std.sys.Fs } {
+    let status = read(farm_path)
+    let snapshot = field(status, "snapshot")
+    let result = Live { session: session.clone(), published_ms: num(status, "published_at_ms") }
+    let names = read("$home/ui-workers.json")
+    for worker in values(field(snapshot, "workers")) {
+        let id = get(worker, "id")
+        let name = first(get(names, id), if id.len > 12 { short(id, 6) } else { id.clone() })
+        result.workers.push(Worker { id, name, cycles: get(worker, "cycles"), state: get(worker, "state"), rtt: get(worker, "rtt_ms") })
+    }
+    let sessions = std.sys.Fs.list("$home/sessions") ?? []
+    for entry in sessions {
+        if !entry.name.ends_with(".json") { continue }
+        let data = read("$home/sessions/${entry.name}")
+        let id = get(data, "session_id")
+        let socket = get(data, "socket_path")
+        if id == "" || (socket != "" && !(std.sys.Fs.exists(socket) ?? false)) { continue }
+        result.sessions.push(id.clone())
+        if result.session == "" { result.session = id.clone() }
+        if id != result.session { continue }
+        for job in values(field(data, "jobs")) {
+            let key = get(job, "job_id")
+            if get(job, "state") == "running" || get(job, "state") == "queued" { result.job = key.clone() }
+            result.jobs.push("$key  ${get(job, "state")}  ${get(job, "progress")}")
+        }
+    }
+    for job in values(field(snapshot, "jobs")) {
+        let id = first(get(job, "job"), first(get(job, "job_id"), get(job, "id")))
+        let stage = first(get(job, "stage"), get(job, "state"))
+        let progress = if num(job, "total") > 0 { "${num(job, "verified")}/${num(job, "total")} frames" } else { get(job, "progress") }
+        result.jobs.push("$id  $stage  $progress")
+        if stage == "render" && get(job, "session") == result.session && result.session != "" {
+            result.job = id.clone()
+            result.done = num(job, "verified")
+            result.total = num(job, "total")
+        }
+    }
+    result.farm = if snapshot is .Null { parse("{}") } else { snapshot }
+    result
+}

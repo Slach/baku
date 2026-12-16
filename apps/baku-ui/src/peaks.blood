@@ -1,0 +1,104 @@
+namespace baku
+
+// A cue's envelope, read from its own WAV: measured, never decoration. A cue whose source is
+// missing, compressed or floating point draws no waveform at all.
+
+pub const PEAKS: u64 = 192
+
+fn le16(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) }
+fn le32(b: [u8], at: u64) -> u64 { le16(b, at) | (le16(b, at + 2) << 16) }
+
+/// The loudest sample in each of `PEAKS` equal slices of `count` frames from `first` (the whole
+/// file when `count` is zero), as 0..255 on a compressive curve so a quiet cue keeps a visible
+/// shape. Empty unless the file is integer PCM of sixteen bits or more.
+pub fn envelope(path: str, first: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let out: Vec<u8> = []
+    let file = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return out } }
+    let b = file.view_of()
+    if b.len < 44 || le32(b, 0) != 0x46464952 || le32(b, 8) != 0x45564157 { return out }
+    let at = 12u64
+    let format = 0u64
+    let block = 0u64
+    let bits = 0u64
+    let data = 0u64
+    let size = 0u64
+    while at + 8 <= b.len {
+        let id = le32(b, at)
+        let len = le32(b, at + 4)
+        if id == 0x20746d66 && at + 24 <= b.len {
+            format = le16(b, at + 8)
+            block = le16(b, at + 20)
+            bits = le16(b, at + 22)
+            // WAVE_FORMAT_EXTENSIBLE names its real encoding in the sub-format.
+            if format == 0xfffe && len >= 26 && at + 34 <= b.len { format = le16(b, at + 32) }
+        }
+        if id == 0x61746164 { data = at + 8; size = std.num.min(len, b.len - data); break }
+        at += 8 + len + (len & 1)
+    }
+    if data == 0 || block == 0 || format != 1 || bits < 16 || bits % 8 != 0 { return out }
+    let frames = size / block
+    let from = std.num.min(first, frames)
+    let n = if count == 0 { frames - from } else { std.num.min(count, frames - from) }
+    if n == 0 { return out }
+    // The top two bytes of the first channel carry the level at any word length.
+    let top = data + bits / 8 - 2
+    for i in 0..PEAKS {
+        let a = from + n * i / PEAKS
+        let z = std.num.max(a + 1, from + n * (i + 1) / PEAKS)
+        let stride = std.num.max(1u64, (z - a) / 768)
+        let peak = 0u64
+        let f = a
+        while f < z && f < frames {
+            let v = le16(b, top + f * block)
+            let mag = if v >= 32768 { 65536 - v } else { v }
+            if mag > peak { peak = mag }
+            f += stride
+        }
+        out.push((std.f32.pow(std.num.min(1.0f32, peak.to_f32() / 32768.0), 0.4) * 255.0 + 0.5).to_u8())
+    }
+    out
+}
+
+/// Reads the envelope of up to `budget` cues in view that have none yet; true when one was read.
+pub fn warm(mut s: Studio, budget: u64) -> bool needs { std.sys.Fs } {
+    let done = 0u64
+    for i in 0..s.project.stems.len() {
+        if done >= budget { break }
+        if s.project.stems[i].peaked { continue }
+        if s.project.stems[i].start >= origin(s) + s.span.to_f64() || s.project.stems[i].end <= origin(s) { continue }
+        let path = "${s.project.dir}/${s.project.stems[i].source}"
+        let peaks = envelope(path, s.project.stems[i].source_in, s.project.stems[i].samples)
+        s.project.stems[i].peaks = peaks
+        s.project.stems[i].peaked = true
+        done += 1
+    }
+    done > 0
+}
+
+@derive(Copy)
+pub struct Wave { peaks: [u8; 192], w: f32, h: f32, ink: ui.Color }
+
+pub fn wave_of(peaks: Vec<u8>, w: f32, h: f32, ink: ui.Color) -> Wave {
+    let wave = Wave { peaks: [0u8; 192], w, h, ink }
+    for i in 0..std.num.min(PEAKS, peaks.len()) { wave.peaks[i] = peaks[i] }
+    wave
+}
+
+/// One upright stroke per three points, each as tall as the loudest slice it stands for.
+pub fn wave_paint(wave: Wave, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    let bars = std.num.clamp((wave.w / 2.0).to_u64(), 1u64, PEAKS)
+    let step = wave.w / bars.to_f32()
+    let mid = wave.h / 2.0
+    for j in 0..bars {
+        let a = j * PEAKS / bars
+        let z = std.num.max(a + 1, (j + 1) * PEAKS / bars)
+        let peak = 0u8
+        for i in a..z { if wave.peaks[i] > peak { peak = wave.peaks[i] } }
+        // Silence draws nothing: an empty stretch of a cue is information too.
+        if peak < 6u8 { continue }
+        let half = std.num.max(0.75f32, peak.to_f32() / 255.0 * (mid - 1.0))
+        let x = (j.to_f32() + 0.5) * step
+        c.line(ui.canvas.Pt.new(x, mid - half), ui.canvas.Pt.new(x, mid + half), ui.canvas.StrokeStyle { width: 1.0, ink: wave.ink })
+    }
+    c
+}

@@ -1,0 +1,129 @@
+namespace baku
+
+// What the agent changed since the director last looked. The baseline is the revision they
+// acknowledged (the revision pill), kept per project; the comparison is between two committed
+// timelines and shot records in `history/`, never an inference from file times.
+
+pub struct Diff {
+    base: u64 = 0
+    takes: u64 = 0, fresh: u64 = 0, recut: u64 = 0, cut: u64 = 0, renders: u64 = 0
+    stems_new: u64 = 0, stems_changed: u64 = 0, stems_cut: u64 = 0
+    picks: Vec<str> = [], shots: Vec<str> = [], stems: Vec<str> = []
+    summary: str = ""
+}
+
+pub fn Diff.any(d: Diff) -> bool { d.shots.len() > 0 || d.stems.len() > 0 || d.cut > 0 || d.stems_cut > 0 }
+
+fn count(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+fn summarize(d: Diff) -> str {
+    let parts: Vec<str> = []
+    if d.takes > 0 { parts.push("+${count(d.takes, "take", "takes")}") }
+    if d.picks.len() > 0 && d.picks.len() <= 2 { for p in d.picks { parts.push(p.clone()) } }
+    else if d.picks.len() > 2 { parts.push("${d.picks.len()} picks") }
+    if d.fresh > 0 { parts.push(count(d.fresh, "new cut", "new cuts")) }
+    if d.recut > 0 { parts.push("${d.recut} recut") }
+    if d.cut > 0 { parts.push("−${count(d.cut, "cut", "cuts")}") }
+    if d.renders > 0 { parts.push(count(d.renders, "re-render", "re-renders")) }
+    if d.stems_new > 0 { parts.push("+${count(d.stems_new, "stem", "stems")}") }
+    if d.stems_changed > 0 { parts.push("${count(d.stems_changed, "stem", "stems")} changed") }
+    if d.stems_cut > 0 { parts.push("−${count(d.stems_cut, "stem", "stems")}") }
+    if parts.len() == 0 { "no changes" } else { std.text.join(parts, "  ·  ") }
+}
+
+fn mark(mut list: Vec<str>, id: str) { if !list.contains(id) { list.push(id.clone()) } }
+
+/// Compares the open revision of `p` with revision `base` as `ba` committed it.
+pub fn review(p: Project, base: u64) -> Diff needs { std.sys.Fs } {
+    let d = Diff { base }
+    if !p.editable || base >= p.revision { return d }
+    let then_catalog = field(field(read("${p.dir}/history/revisions/$base.json"), "head"), "catalog")
+    let hash = get(field(then_catalog, "timelines"), get(then_catalog, "active"))
+    let then = read("${p.dir}/history/timelines/$hash/timeline.json")
+    if then is .Null { return d }
+    let picks = field(then, "picks")
+    let old_clips = values(field(then, "clips"))
+    for c in p.clips {
+        let was = std.json.Value.Null
+        for o in old_clips { if get(o, "id") == c.id { was = o.clone(); break } }
+        if was is .Null { d.fresh += 1; mark(mut d.shots, c.shot); continue }
+        let at = field(was, "at")
+        if nth(at, 0) != c.start || nth(at, 1) != c.end || get(was, "shot") != c.shot || (std.num.parse_i64(get(was, "source_in")) ?? 0) != c.source || std.json.encode(values(field(was, "ramp"))) != std.json.encode(c.ramp) { d.recut += 1; mark(mut d.shots, c.shot) }
+        let before = get(picks, c.shot)
+        if before != "" && before != c.take {
+            let line = "${std.text.upper(c.shot)} $before→${c.take}"
+            if !d.picks.contains(line) { d.picks.push(line) }
+            mark(mut d.shots, c.shot)
+        }
+    }
+    for o in old_clips {
+        let gone = true
+        for c in p.clips { if c.id == get(o, "id") { gone = false; break } }
+        if gone { d.cut += 1 }
+    }
+    // A shot record that hashes differently gained a take or had one rendered again.
+    let then_shots = field(then_catalog, "shots")
+    let now_shots = field(p.catalog, "shots")
+    let seen: Vec<str> = []
+    for c in p.clips {
+        if seen.contains(c.shot) { continue }
+        seen.push(c.shot.clone())
+        let a = get(then_shots, c.shot)
+        if a == get(now_shots, c.shot) { continue }
+        let had = if a == "" { 0u64 } else { keys_of(field(read("${p.dir}/history/shots/$a.json"), "takes")).len() }
+        if c.takes.len() > had { d.takes += c.takes.len() - had } else { d.renders += 1 }
+        mark(mut d.shots, c.shot)
+    }
+    let old_stems = values(field(then, "stems"))
+    for a in p.stems {
+        let was = ""
+        let found = false
+        for o in old_stems { if get(o, "id") == a.id { was = stem_sig(o); found = true; break } }
+        if !found { d.stems_new += 1; d.stems.push(a.id.clone()) }
+        else if was != a.sig { d.stems_changed += 1; d.stems.push(a.id.clone()) }
+    }
+    for o in old_stems {
+        let gone = true
+        for a in p.stems { if a.id == get(o, "id") { gone = false; break } }
+        if gone { d.stems_cut += 1 }
+    }
+    d.summary = summarize(d)
+    d
+}
+
+pub fn reviewed_path(p: Project, home: str) -> str { "$home/ui-reviewed-${ui.key(p.dir).bits}.json" }
+
+/// The revision the director last acknowledged for this project, or the one before the open
+/// revision the first time a project is seen: a fresh console shows the latest change.
+pub fn last_reviewed(p: Project, home: str) -> u64 needs { std.sys.Fs } {
+    let saved = read(reviewed_path(p, home))
+    if saved is .Null { return std.num.max(1u64, p.revision) - 1 }
+    std.num.min(p.revision, num(saved, "revision"))
+}
+
+// An acknowledgement resets the dots, not the history behind a pinned frame.
+// Compare historical snapshots to today's cut, newest first. The first difference
+// for a shot is its last change, even if a pick was undone and later restored.
+// Runs only at open/reload; never reads the filesystem while drawing a card.
+fn review_state(mut s: Studio) needs { std.sys.Fs } {
+    s.diff = review(s.project, s.reviewed)
+    if !s.project.editable { return }
+    let floor = s.reviewed
+    for f in s.flags { floor = std.num.min(floor, f.revision) }
+    let rev = s.project.revision
+    while rev > floor {
+        rev -= 1
+        // A pruned history has no evidence beyond the gap.
+        if !(std.sys.Fs.exists("${s.project.dir}/history/revisions/$rev.json") ?? false) { break }
+        let prior = if rev == s.reviewed { s.diff.shots.clone() } else { review(s.project, rev).shots }
+        for i in 0..s.project.clips.len() {
+            if s.project.clips[i].changed != 0 { continue }
+            let shot = s.project.clips[i].shot.clone()
+            if prior.contains(shot) {
+                s.project.clips[i].changed = rev + 1
+                if rev >= s.reviewed { mark(mut s.diff.shots, shot) }
+            }
+        }
+    }
+    if s.diff.shots.len() > 0 && s.diff.summary == "no changes" { s.diff.summary = "Changes reverted" }
+}

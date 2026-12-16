@@ -1,0 +1,97 @@
+# Baku UI under Tear
+
+Run `scripts/tear.sh` from `apps/baku-ui` after the [normal setup](README.md#build).
+The runner pins `~/.local/blood-0.0.4/blood`, uses `ba` on PATH and runs the
+studio and Tear tests together **once** (Blood also selects transitive tests).
+It builds `baku.main` and requires a real native offscreen PNG on the host.
+The properties use `ui.slab.FakeShell` and `OutlineText` so scheduling, font
+availability and GPU timing cannot change a trace.
+
+## Replay
+
+Each generated case starts a fresh Park–Miller stream from its numbered seed.
+Only disposable paths under `target/` use wall time. Every history and state
+trace creates a separate `ba edit init` store with two PNG-backed shots and
+a WAV. All edits are local. Cancel assertions inspect the actual argv at
+the dispatch boundary; no live job or session is needed. The normal path
+removes each disposable project after replay.
+
+```sh
+scripts/blood test src/tear_pbt_tests.blood -k P-UI-3 --timeout 900 --show-output
+scripts/blood test src/tear_mbt_tests.blood -k M-UI-1 --timeout 900 --show-output
+```
+
+For a single seed, narrow the numbered loop in the named test to `n..n+1`
+(using literal bounds). P-UI-1/3/4/5 report the shortest failing prefix
+with the same failure category. P-UI-2 reduces shots, cues, pins and viewport
+dimensions. M-UI-1 prints the seed and a deletion-minimal `op:arg` tape;
+`trial` can replay the printed `Action` values directly. Parameters are drawn
+before shrinking. A smaller explanation must fail for the same reason.
+
+## Contracts
+
+| ID | Default sample | Oracle |
+| --- | ---: | --- |
+| P-UI-1 | 512 × 24 operations | One to 50,000 frames; step/jump, pan, zoom and Fit. Project the original continuous pointer coordinate back through the new viewport (≤1 px). Check film bounds, unchanged frame, tick pitch and actual ruler text/badge boxes at 960–2560 pt. |
+| P-UI-2 | 320 resizes | Edit/Scene, all inspector tabs, A/B, 0–150 shots, 0–120 concurrent cues, solo/mute/fold masks over four roles, jobs, deadlines, farm and 0–40 pins. Resize from a presented frame to 1024×680 through 2560×1440. |
+| P-UI-3 | 300 histories × 6 revisions | Shuffle real `take.add`, `take.pick`, `clip.set`, `stem.set`, insert undo/redo. A separate shot clock predicts touched dots since review and drift since pin. Compare A and B against exact project bytes, pick and published context. |
+| P-UI-4 | 320 × 20 events | Pointer down/up, focus, tabs, job replacement, named keys and ASCII. An independent millisecond deadline model checks event, argv and target. Includes 3,999, 4,000 and 4,001 ms. |
+| P-UI-5 | 16 bursts × 16 frames | AX identity, monitor, atomic snapshot, complete append-only log and replayed Hex fields, including multiple writes per millisecond. Also checks every truncated prefix of project/farm fixtures, invalid input, empty cuts and missing PNGs. |
+| M-UI-1 | 100 trials × 25 transitions | A separate director model checks frame, viewport, playback, workspace, inspector, track masks, comparison, picks, revisions, pins, acknowledgement, deadlines, dispatch and dimensions after each step. Replay uses slab Tape, presented controls, Studio messages, the host's wheel and scrub functions, real `ba` commits, external edits, farm/PNG faults and file export. |
+
+Total: **1,708 generated property cases and 2,500 model transitions**,
+plus regressions and fault proofs. The fixed traces include 93 UI picks,
+95 external picks, 87 farm faults, 90 PNG removals, 89 file exports and
+44 complete cancellation sequences on each side of the deadline.
+
+The layout gate encodes `FrameBuffers`,
+measures each run, calls `ui.audit_frame` with the actual viewport, checks
+unique `baku.*` names and labels, and requires positive presented boxes.
+Scrollable descendants retain logical AX sizes; hit collisions use their
+visible intersections. Contrast uses WCAG relative luminance of the encoded
+run and composited fill at the run centre (minimum 4.5:1), not a palette
+allowlist. This is a text-ground check, not pixel sampling of antialiasing.
+The Metal/wgpu capture is a separate native smoke check.
+
+`warm_frames` uses a runtime zero-heap budget and `std.perf.heap_allocs` for
+32 alternating hover paints and idle ticks. Rebuilds that format new labels
+are checked against the window's node reservation, not claimed allocation-free.
+
+### Reading a reduced trace
+
+| Op | Action | Op | Action |
+| ---: | --- | ---: | --- |
+| 0 | reload | 13 | mute |
+| 1 | scrub | 14 | fold |
+| 2 | pan | 15 | compare |
+| 3 | pointer zoom | 16 | UI pick |
+| 4 | hover | 17 | pin |
+| 5/6 | step back/forward | 18 | external pick |
+| 7/8 | previous/next shot | 19 | review |
+| 9 | play/pause | 20 | cancel click |
+| 10 | change workspace | 21 | advance clock (ms) |
+| 11 | inspector | 22/23 | corrupt farm / remove PNG |
+| 12 | solo | 24/25 | resize / export Hex |
+
+## Permanent witnesses
+
+- **P-UI-1:** 25 frames → 24 at the midpoint of a 764 pt rail. An integral
+  left edge loses half a frame (~16 pt). Seed 3, three frames at 977 pt,
+  overran the steering bar before any input.
+- **P-UI-2:** seed 1, four shots and 15 cues at 1024×680 spilled a hit box
+  below the window. Seeds 1/4/5 retain the dim take/track, selected farm RTT
+  and retake placeholder contrast cases.
+- **P-UI-3:** seed 1, prefix 5. Pin shot a at f115 on q in r4; adding r
+  without changing the pick in r5 failed to warn.
+  A review acknowledges the whole displayed revision; older pins keep their
+  own history. Undoing a change can restore the same bytes without undoing
+  the fact that the shot was touched.
+- **P-UI-4:** click Cancel Job then press Enter. Also replay two pre-paint
+  presses, replacement of the armed job, focus and deadline boundaries.
+- **P-UI-5:** the studio fixture at f142 checks the full monitor address.
+  Rapid replay requires lossless active stems and complete flag records,
+  including quoted and non-ASCII notes.
+- **M-UI-1:** seed 42, mutate the real output after zoom (`op=3`) or dispatch
+  cancel on first click (`op=20`). Each mutant must fail its own oracle,
+  shrink to that single action and pass with the mutation removed. Faults
+  exist only in the test driver.

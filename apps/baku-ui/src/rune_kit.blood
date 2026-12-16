@@ -1,0 +1,360 @@
+namespace baku
+
+// Rune's widgets on `ui.slab`: one button mold in five materials, the two-step confirm, the
+// sliding segmented control, status pills, fact rows, cards and callouts. Geometry and colours
+// are `anomaly-rune-ui`'s; hover and press come from the window's ephemera through `Kit`.
+
+/// What a widget needs beyond the model: one device pixel in points, the control under the
+/// pointer, the one held down, and whether the host draws SF Symbols (macOS).
+@derive(Copy)
+pub struct Kit {
+    hair: f32 = 1.0
+    hot: ui.Id = ui.Id.none()
+    held: ui.Id = ui.Id.none()
+    symbols: bool = false
+}
+
+/// Rune's top-lit rim (`border_gradient`): one device pixel that takes the light along the top
+/// edge and settles toward the bottom. `ui.GlassRim` is that light with its glow switched off;
+/// the style's `border_color` is the rim's ink where the light lands.
+pub fn lit(k: Kit) -> Option<ui.GlassRim> {
+    .Some(ui.GlassRim { width: k.hair, glow_spread: 0.0, glow: 0.0, sheen: 0.6, corner: 0.3, wash: 0.02 })
+}
+
+/// What a button is for, and so what it is made of (`button.rs`, `ButtonTone`).
+@derive(Eq, Copy)
+pub enum Tone { Neutral, Primary, Ghost, Quiet, Danger }
+
+@derive(Copy)
+pub struct Material { fill: u32, hover: u32, pressed: u32, rim: u32, ink: u32, lit: u32 }
+
+/// `tone`'s surface over the opaque `ground` it sits on, at rest, hovered and pressed.
+pub fn material(tone: Tone, ground: u32) -> Material {
+    match tone {
+        .Primary => Material { fill: PRIMARY_FILL, hover: 0xefefef, pressed: 0xd6d6da, rim: mix(PRIMARY_FILL, WHITE, 0.5), ink: PRIMARY_INK, lit: PRIMARY_INK }
+        .Neutral => Material { fill: NEUTRAL_FILL, hover: 0x2f2f32, pressed: 0x212123, rim: mix(NEUTRAL_FILL, WHITE, 0.14), ink: TEXT, lit: TEXT }
+        .Danger => {
+            let signal = Role.Danger.signal()
+            let ink = mix(Role.Danger.ink(), WHITE, 0.25)
+            Material { fill: mix(ground, signal, 0.12), hover: mix(ground, signal, 0.18), pressed: mix(ground, signal, 0.22), rim: mix(ground, signal, 0.30), ink, lit: ink }
+        }
+        .Ghost => Material { fill: ground, hover: mix(ground, WHITE, HOVER), pressed: mix(ground, WHITE, PRESSED), rim: ground, ink: TEXT, lit: TEXT }
+        .Quiet => Material { fill: ground, hover: mix(ground, WHITE, HOVER), pressed: mix(ground, WHITE, PRESSED), rim: ground, ink: MUTED, lit: TEXT }
+    }
+}
+
+pub fn paint(mut v: ui.slab.View<Msg>, color: u32, radius: f32) {
+    v.style(ui.slab.Style { fill_color: .Some(rgb(color)), radius })
+}
+
+/// A painted box with no children: a rule, a pip, a swatch.
+pub fn block(mut v: ui.slab.View<Msg>, key: str, w: ui.slab.Len, h: ui.slab.Len, color: u32, radius: f32) {
+    let b = v.col(key, w, h, 0.0)
+    paint(mut v, color, radius)
+    v.decorative()
+    v.end(move b)
+}
+
+/// The hairline between two surfaces on `ground`.
+pub fn rule(mut v: ui.slab.View<Msg>, k: Kit, key: str, ground: u32) {
+    block(mut v, key, .Fill, .Fixed(k.hair), mix(ground, WHITE, EDGE_MUTED), 0.0)
+}
+
+/// A short upright rule between two groups of controls in a row.
+pub fn vrule_in(mut v: ui.slab.View<Msg>, k: Kit, key: str, height: f32) {
+    block(mut v, key, .Fixed(k.hair), .Fixed(height), mix(BASE, WHITE, EDGE), 0.0)
+}
+
+pub fn vrule(mut v: ui.slab.View<Msg>, k: Kit, key: str, ground: u32) {
+    block(mut v, key, .Fixed(k.hair), .Fill, mix(ground, WHITE, EDGE_MUTED), 0.0)
+}
+
+/// One line in a box `height` tall, centred on its line. A zero `width` fills.
+pub fn label(mut v: ui.slab.View<Msg>, key: str, t: str, width: f32, height: f32, size: f32, face: u8, color: u32) {
+    label_at(mut v, key, t, width, height, size, face, color, .Left)
+}
+
+pub fn label_at(mut v: ui.slab.View<Msg>, key: str, t: str, width: f32, height: f32, size: f32, face: u8, color: u32, align: ui.TextAlign) {
+    let group = v.col(key, if width == 0.0 { .Fill } else { .Fixed(width) }, .Fixed(height), 0.0)
+    v.pad(ui.slab.Insets.xy(0.0, std.num.max(0.0f32, (height - size * 1.28) / 2.0)))
+    v.text_box("label", t, .Fill, .Fill, ui.slab.Font.aligned(size, face, align))
+    v.style(ui.slab.Style { ink_color: .Some(rgb(color)) })
+    v.end(move group)
+}
+
+/// Text as wide as its words, for a centred row.
+pub fn word(mut v: ui.slab.View<Msg>, key: str, t: str, size: f32, face: u8, color: u32) {
+    v.text_box(key, t, .Hug, .Hug, ui.slab.Font.sized(size, face))
+    v.style(ui.slab.Style { ink_color: .Some(rgb(color)) })
+}
+
+/// An uppercase micro label over a section: Rune's 11-point caption in faint ink.
+pub fn micro(mut v: ui.slab.View<Msg>, key: str, t: str) {
+    label(mut v, key, t, 0.0, 16.0, 11.0, MEDIUM, FAINT)
+}
+
+/// A card: the page's surface a soft step up, on the large corner, under a whisper rim.
+pub fn card(mut v: ui.slab.View<Msg>, k: Kit) {
+    v.style(ui.slab.Style {
+        fill_color: .Some(rgb(CARD)), radius: R_LG, squircle: true
+        border_color: .Some(rgb(mix(CARD, WHITE, 0.075))), glass_rim: lit(k)
+    })
+}
+
+@derive(Copy)
+struct Glyph { shape: u8, size: f32, ink: ui.Color }
+
+fn stroke(c: Glyph, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink: c.ink, caps: ui.CAP_ROUND }
+}
+
+fn gp(g: Glyph, c: ui.canvas.Ctx, x: f32, y: f32) -> ui.canvas.Pt {
+    let o = (c.bounds.w - g.size) / 2.0
+    ui.canvas.Pt.new(o + x * g.size, o + y * g.size)
+}
+
+// A line icon for hosts without SF Symbols, drawn in a unit box scaled to `size`.
+fn glyph_paint(g: Glyph, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    let s = g.size
+    let st = stroke(g, std.num.max(1.25f32, s / 9.0))
+    match g.shape {
+        1 => { c.tri_solid(gp(g, c, 0.24, 0.14), gp(g, c, 0.24, 0.86), gp(g, c, 0.86, 0.5), g.ink, 0u32) }
+        2 => { c.line(gp(g, c, 0.32, 0.18), gp(g, c, 0.32, 0.82), stroke(g, s / 5.0)); c.line(gp(g, c, 0.68, 0.18), gp(g, c, 0.68, 0.82), stroke(g, s / 5.0)) }
+        3 => { c.line(gp(g, c, 0.62, 0.2), gp(g, c, 0.3, 0.5), st); c.line(gp(g, c, 0.3, 0.5), gp(g, c, 0.62, 0.8), st) }
+        4 => { c.line(gp(g, c, 0.38, 0.2), gp(g, c, 0.7, 0.5), st); c.line(gp(g, c, 0.7, 0.5), gp(g, c, 0.38, 0.8), st) }
+        5 => { c.line(gp(g, c, 0.7, 0.2), gp(g, c, 0.38, 0.5), st); c.line(gp(g, c, 0.38, 0.5), gp(g, c, 0.7, 0.8), st); c.line(gp(g, c, 0.24, 0.2), gp(g, c, 0.24, 0.8), st) }
+        6 => { c.line(gp(g, c, 0.3, 0.2), gp(g, c, 0.62, 0.5), st); c.line(gp(g, c, 0.62, 0.5), gp(g, c, 0.3, 0.8), st); c.line(gp(g, c, 0.76, 0.2), gp(g, c, 0.76, 0.8), st) }
+        7 => { c.line(gp(g, c, 0.26, 0.14), gp(g, c, 0.26, 0.9), st); c.line(gp(g, c, 0.26, 0.18), gp(g, c, 0.8, 0.18), st); c.line(gp(g, c, 0.8, 0.18), gp(g, c, 0.66, 0.36), st); c.line(gp(g, c, 0.66, 0.36), gp(g, c, 0.8, 0.54), st); c.line(gp(g, c, 0.8, 0.54), gp(g, c, 0.26, 0.54), st) }
+        8 => { c.line(gp(g, c, 0.2, 0.54), gp(g, c, 0.42, 0.76), st); c.line(gp(g, c, 0.42, 0.76), gp(g, c, 0.82, 0.26), st) }
+        9 => { c.line(gp(g, c, 0.24, 0.24), gp(g, c, 0.76, 0.76), st); c.line(gp(g, c, 0.76, 0.24), gp(g, c, 0.24, 0.76), st) }
+        10 => { c.line(gp(g, c, 0.5, 0.16), gp(g, c, 0.12, 0.84), st); c.line(gp(g, c, 0.12, 0.84), gp(g, c, 0.88, 0.84), st); c.line(gp(g, c, 0.88, 0.84), gp(g, c, 0.5, 0.16), st); c.line(gp(g, c, 0.5, 0.42), gp(g, c, 0.5, 0.62), st) }
+        11 => { c.line(gp(g, c, 0.5, 0.2), gp(g, c, 0.5, 0.8), st); c.line(gp(g, c, 0.2, 0.5), gp(g, c, 0.8, 0.5), st) }
+        12 => { c.line(gp(g, c, 0.2, 0.5), gp(g, c, 0.8, 0.5), st) }
+        13 => { c.line(gp(g, c, 0.2, 0.26), gp(g, c, 0.8, 0.26), st); c.line(gp(g, c, 0.8, 0.26), gp(g, c, 0.8, 0.74), st); c.line(gp(g, c, 0.8, 0.74), gp(g, c, 0.2, 0.74), st); c.line(gp(g, c, 0.2, 0.74), gp(g, c, 0.2, 0.26), st) }
+        14 => { for i in 0..5u64 { let x = 0.18 + i.to_f32() * 0.16; let h = [0.2f32, 0.34, 0.14, 0.3, 0.18][i]; c.line(gp(g, c, x, 0.5 - h), gp(g, c, x, 0.5 + h), st) } }
+        // A cube: its silhouette and the three edges that meet at the near corner.
+        15 => {
+            c.line(gp(g, c, 0.5, 0.12), gp(g, c, 0.84, 0.3), st); c.line(gp(g, c, 0.84, 0.3), gp(g, c, 0.84, 0.7), st); c.line(gp(g, c, 0.84, 0.7), gp(g, c, 0.5, 0.88), st)
+            c.line(gp(g, c, 0.5, 0.88), gp(g, c, 0.16, 0.7), st); c.line(gp(g, c, 0.16, 0.7), gp(g, c, 0.16, 0.3), st); c.line(gp(g, c, 0.16, 0.3), gp(g, c, 0.5, 0.12), st)
+            c.line(gp(g, c, 0.16, 0.3), gp(g, c, 0.5, 0.5), st); c.line(gp(g, c, 0.84, 0.3), gp(g, c, 0.5, 0.5), st); c.line(gp(g, c, 0.5, 0.5), gp(g, c, 0.5, 0.88), st)
+        }
+        // A camera: its body and the lens hood beside it.
+        16 => {
+            c.line(gp(g, c, 0.1, 0.3), gp(g, c, 0.62, 0.3), st); c.line(gp(g, c, 0.62, 0.3), gp(g, c, 0.62, 0.7), st); c.line(gp(g, c, 0.62, 0.7), gp(g, c, 0.1, 0.7), st); c.line(gp(g, c, 0.1, 0.7), gp(g, c, 0.1, 0.3), st)
+            c.line(gp(g, c, 0.62, 0.46), gp(g, c, 0.9, 0.3), st); c.line(gp(g, c, 0.9, 0.3), gp(g, c, 0.9, 0.7), st); c.line(gp(g, c, 0.9, 0.7), gp(g, c, 0.62, 0.54), st)
+        }
+        // A sun: a ring and four rays.
+        17 => {
+            c.arc(gp(g, c, 0.5, 0.5), g.size * 0.18, 0.0, 6.2832, st)
+            c.line(gp(g, c, 0.5, 0.08), gp(g, c, 0.5, 0.2), st); c.line(gp(g, c, 0.5, 0.8), gp(g, c, 0.5, 0.92), st)
+            c.line(gp(g, c, 0.08, 0.5), gp(g, c, 0.2, 0.5), st); c.line(gp(g, c, 0.8, 0.5), gp(g, c, 0.92, 0.5), st)
+        }
+        // A hammer: the handle and the head across it.
+        18 => { c.line(gp(g, c, 0.2, 0.84), gp(g, c, 0.62, 0.42), st); c.line(gp(g, c, 0.44, 0.24), gp(g, c, 0.8, 0.6), stroke(g, s / 4.5)) }
+        // A stop: a filled square.
+        19 => {
+            c.tri_solid(gp(g, c, 0.24, 0.24), gp(g, c, 0.76, 0.24), gp(g, c, 0.76, 0.76), g.ink, 0u32)
+            c.tri_solid(gp(g, c, 0.24, 0.24), gp(g, c, 0.76, 0.76), gp(g, c, 0.24, 0.76), g.ink, 0u32)
+        }
+        // Two sheets: a copy.
+        20 => {
+            c.line(gp(g, c, 0.36, 0.14), gp(g, c, 0.82, 0.14), st); c.line(gp(g, c, 0.82, 0.14), gp(g, c, 0.82, 0.68), st); c.line(gp(g, c, 0.82, 0.68), gp(g, c, 0.66, 0.68), st); c.line(gp(g, c, 0.36, 0.14), gp(g, c, 0.36, 0.3), st)
+            c.line(gp(g, c, 0.18, 0.32), gp(g, c, 0.64, 0.32), st); c.line(gp(g, c, 0.64, 0.32), gp(g, c, 0.64, 0.86), st); c.line(gp(g, c, 0.64, 0.86), gp(g, c, 0.18, 0.86), st); c.line(gp(g, c, 0.18, 0.86), gp(g, c, 0.18, 0.32), st)
+        }
+        _ => { c.arc(gp(g, c, 0.5, 0.5), s * 0.16, 0.0, 6.2832, stroke(g, s * 0.32)) }
+    }
+    c
+}
+
+fn shape_of(symbol: str) -> u8 {
+    match symbol {
+        "play.fill" => 1, "pause.fill" => 2, "chevron.left" | "backward.frame.fill" => 3, "chevron.right" | "forward.frame.fill" => 4
+        "backward.end.fill" => 5, "forward.end.fill" => 6, "flag.fill" | "flag" => 7, "checkmark" | "checkmark.circle" | "checkmark.seal" => 8
+        "xmark" | "xmark.circle" => 9, "exclamationmark.triangle" | "exclamationmark.triangle.fill" => 10
+        "plus" => 11, "minus" => 12, "cpu" => 13, "waveform" => 14, "cube" => 15, "video" => 16, "sun.max" => 17
+        "hammer" | "hammer.fill" => 18, "stop.fill" => 19, "doc.on.doc" => 20, _ => 0
+    }
+}
+
+/// An SF Symbol `size` points tall in a square `box`, or its line drawing where the host has none.
+pub fn icon(mut v: ui.slab.View<Msg>, k: Kit, key: str, symbol: str, box: f32, size: f32, color: u32) {
+    if k.symbols { v.sf_symbol(key, symbol, box, size, 1u8, .Color { color: rgb(color) }) }
+    else { v.canvas(key, ui.slab.Size { w: box, h: box }, Glyph { shape: shape_of(symbol), size, ink: rgb(color) }, glyph_paint) }
+    v.decorative()
+}
+
+/// A push button. `label` is what assistive technology and Haunt read, `shown` what is drawn
+/// (the label when empty), `symbol` an optional leading SF Symbol. A zero `width` hugs.
+pub struct Btn {
+    key: str, label: str, value: str = "", shown: str = "", symbol: str = ""
+    tone: Tone = Tone.Neutral, ground: u32 = BASE, width: f32 = 0.0, height: f32 = 28.0
+    fill: bool = false, round: bool = false, dim: bool = false, selected: bool = false
+    // No words, only the symbol; and a colour for the symbol other than the label's ink.
+    icon_only: bool = false, tint: u32 = 0
+    // A quieter second phrase after the label, such as what a revision changed.
+    note: str = ""
+}
+
+pub fn button(mut v: ui.slab.View<Msg>, k: Kit, move b: Btn, move msg: Msg) {
+    let m = material(b.tone, b.ground)
+    let small = b.height < 28.0
+    let px: f32 = if small { 8.0 } else { 12.0 }
+    let radius = if b.round { b.height / 2.0 } else if small { R_SM } else { R_MD }
+    let text = if b.icon_only { "" } else if b.shown == "" { b.label.clone() } else { b.shown.clone() }
+    let w: ui.slab.Len = if b.fill { .Fill } else if b.width > 0.0 { .Fixed(b.width) } else { .Hug }
+    let group = v.stack(b.key, w, .Fixed(b.height))
+    v.button_box("hit", "", .Fill, .Fill, ui.slab.Font.body(), move msg)
+    let id = v.last_id()
+    let hot = !b.dim && id == k.hot
+    let held = !b.dim && id == k.held
+    let bare = b.tone == Tone.Ghost || b.tone == Tone.Quiet
+    let fill = if b.dim { b.ground } else if held { m.pressed } else if hot || b.selected { m.hover } else { m.fill }
+    v.style(ui.slab.Style {
+        radius, squircle: true, fill_color: .Some(rgb(fill))
+        border_color: .Some(rgb(if bare { fill } else if b.selected { mix(fill, WHITE, 0.26) } else { m.rim }))
+        glass_rim: if bare { .None } else { lit(k) }
+    })
+    ax(mut v, b.key, b.label, b.value)
+    let ink = if b.dim { MUTED } else if hot || held || b.selected { m.lit } else { m.ink }
+    let content = v.aligned("content", if b.fill || b.width > 0.0 { .Fill } else { .Hug }, .Fill, 6.0, .Center)
+    v.decorative()
+    v.pad(ui.slab.Insets.xy(if b.icon_only { 0.0 } else { px }, 0.0))
+    if b.fill || b.width > 0.0 { v.spacer("lead", .Fill, .Fill) }
+    let dot = b.symbol == "circle.fill"
+    if b.symbol != "" { icon(mut v, k, "icon", b.symbol, if dot { 8.0 } else { 16.0 }, if dot { 6.5 } else if small { 11.0 } else { 12.5 }, if b.tint != 0 { b.tint } else { ink }) }
+    if text != "" { word(mut v, "label", text, if small { 12.0 } else { 13.0 }, MEDIUM, ink) }
+    if b.note != "" { word(mut v, "note", b.note, if small { 11.5 } else { 12.5 }, ui.FACE_REGULAR, MUTED) }
+    if b.fill || b.width > 0.0 { v.spacer("tail", .Fill, .Fill) }
+    v.end(move content)
+    v.end(move group)
+}
+
+/// Rune's confirm-in-place: a neutral button that, once armed, becomes a danger capsule asking
+/// its question. The model owns the deadline; the second press before it confirms.
+pub fn confirm(mut v: ui.slab.View<Msg>, k: Kit, move b: Btn, armed: bool, question: str, move msg: Msg) {
+    if armed { button(mut v, k, Btn { tone: Tone.Danger, round: true, shown: question.clone(), symbol: "", ..b }, move msg) }
+    else { button(mut v, k, move b, move msg) }
+}
+
+/// The `ui_kit.segments` mold in Rune's materials: a recessed groove, one selection plate that
+/// slides behind the labels on `ui.motion.SNAP`, and hit targets that never travel. Every
+/// segment keeps its own `baku.<key>.<label>` identity.
+pub fn segments(mut v: ui.slab.View<Msg>, k: Kit, key: str, labels: [str], values: [str], shown: [str], choice: u64, width: f32, ground: u32, pick: fn(u64) -> Msg) {
+    if labels.len == 0 { return }
+    // A zero width sizes every segment to the longest label, as Rune's fit mode does.
+    let longest = 0u64
+    for t in shown { if t.len > longest { longest = t.len } }
+    let w = if width > 4.0 { (width - 4.0) / labels.len.to_f32() } else { longest.to_f32() * 12.5 * 0.64 + 24.0 }
+    let groove = mix(ground, BLACK, 0.30)
+    let group = v.stack(key, .Fixed(w * labels.len.to_f32() + 4.0), .Fixed(26.0))
+    v.style(ui.slab.Style {
+        radius: R_MD, squircle: true, pad: ui.slab.Insets.all(2.0), fill_color: .Some(rgb(groove))
+        border_w: k.hair, border_color: .Some(rgb(mix(groove, WHITE, 0.07)))
+    })
+    let rail = v.row("rail", .Fill, .Fill, 0.0)
+    v.decorative()
+    if choice < labels.len {
+        v.spacer("left", .Fixed(choice.to_f32() * w), .Fill)
+        let plate = mix(groove, WHITE, 0.14)
+        let thumb = v.col("choice", .Fixed(w), .Fill, 0.0)
+        v.style(ui.slab.Style {
+            radius: R_SM, squircle: true, transition: .Some(ui.motion.SNAP.enter), fill_color: .Some(rgb(plate))
+            border_color: .Some(rgb(mix(plate, WHITE, 0.12))), glass_rim: lit(k)
+        })
+        v.end(move thumb)
+    }
+    v.end(move rail)
+    let items = v.row("items", .Fill, .Fill, 0.0)
+    for i in 0..labels.len {
+        v.button_box(labels[i], shown[i], .Fixed(w), .Fill, ui.slab.Font.aligned(12.5, if i == choice { MEDIUM } else { ui.FACE_REGULAR }, .Center), pick(i))
+        let id = v.last_id()
+        v.style(ui.slab.Style {
+            radius: R_SM, fill_color: .Some(ui.Color.clear()), focus_for: id
+            ink_color: .Some(rgb(if i == choice || id == k.hot { TEXT } else { MUTED }))
+        })
+        ax(mut v, "$key.${labels[i]}", shown[i], values[i])
+    }
+    v.end(move items)
+    v.end(move group)
+}
+
+/// A status pill: a few percent of the role's signal as its wash, a rim a step stronger, the
+/// role's ink for its words and an optional dot in the crisper signal (`status_pill.rs`).
+pub fn pill(mut v: ui.slab.View<Msg>, k: Kit, key: str, t: str, role: Role, dot: bool, ground: u32) {
+    let plain = role == Role.Muted || role == Role.Neutral
+    let fill = if plain { mix(ground, WHITE, if role == Role.Neutral { 0.06 } else { 0.045 }) } else { mix(ground, role.signal(), WASH) }
+    let rim = if plain { mix(ground, WHITE, 0.10) } else { mix(mix(ground, role.signal(), RIM), WHITE, 0.12) }
+    let group = v.aligned(key, .Hug, .Fixed(20.0), 5.0, .Center)
+    v.style(ui.slab.Style {
+        corners: .Capsule, fill_color: .Some(rgb(fill)), border_w: k.hair, border_color: .Some(rgb(rim))
+        pad: ui.slab.Insets { left: if dot { 7.0 } else { 8.0 }, top: 0.0, right: 8.0, bottom: 0.0 }
+    })
+    if dot { block(mut v, "dot", .Fixed(6.0), .Fixed(6.0), role.signal(), 3.0) }
+    word(mut v, "label", t, 11.0, MEDIUM, role.ink())
+    v.end(move group)
+}
+
+/// A fact: a muted name on the label rail and its value in tabular mono.
+pub fn fact(mut v: ui.slab.View<Msg>, key: str, name: str, value: str) {
+    let r = v.row(key, .Fill, .Fixed(22.0), 8.0)
+    label(mut v, "name", name, 92.0, 22.0, 12.0, ui.FACE_REGULAR, MUTED)
+    label(mut v, "value", short(if value == "" { "—" } else { value }, 30), 0.0, 22.0, 12.0, MONO, TEXT)
+    v.end(move r)
+}
+
+/// A field in Rune's control material: `ui_kit.field` for the binding, a faint wash and rim for the look.
+pub fn note_field(mut v: ui.slab.View<Msg>, k: Kit, key: str, label: str, f: ui.TextField, ground: u32, send: fn(move ui.FieldChange) -> Msg) {
+    ui_kit.field<Msg>(mut v, key, label, f, send)
+    let id = v.last_id()
+    let fill = mix(ground, WHITE, 0.04)
+    v.style(ui.slab.Style {
+        pad: ui.slab.Insets.xy(10.0, 7.0), radius: R_MD, squircle: true, focus_for: id
+        fill_color: .Some(rgb(fill)), border_w: k.hair, border_color: .Some(rgb(mix(ground, WHITE, 0.11)))
+        ink_color: .Some(rgb(if f.value == "" { MUTED } else { TEXT }))
+    })
+}
+/// A pill in miniature, for an address part or a count: sixteen points tall.
+pub fn chip(mut v: ui.slab.View<Msg>, k: Kit, key: str, t: str, role: Role, ground: u32) {
+    let plain = role == Role.Muted || role == Role.Neutral
+    let fill = if plain { mix(ground, WHITE, if role == Role.Neutral { 0.07 } else { 0.045 }) } else { mix(ground, role.signal(), 0.10) }
+    let group = v.aligned(key, .Hug, .Fixed(16.0), 0.0, .Center)
+    v.style(ui.slab.Style {
+        radius: 4.0, fill_color: .Some(rgb(fill)), pad: ui.slab.Insets.xy(5.0, 0.0)
+        border_w: k.hair, border_color: .Some(rgb(if plain { mix(ground, WHITE, 0.10) } else { mix(ground, role.signal(), 0.26) }))
+    })
+    word(mut v, "label", t, 10.5, MONO, if role == Role.Muted { MUTED } else { role.ink() })
+    v.end(move group)
+}
+
+/// The press target under a row or a card that draws its own content: the first child of the
+/// caller's stack. It carries the row's name for Haunt and lifts under the pointer.
+pub fn hit(mut v: ui.slab.View<Msg>, k: Kit, key: str, label: str, value: str, selected: bool, ground: u32, radius: f32, move msg: Msg) {
+    v.button_box("hit", "", .Fill, .Fill, ui.slab.Font.body(), move msg)
+    let id = v.last_id()
+    let fill = if selected { mix(ground, WHITE, 0.09) } else if id == k.held { mix(ground, WHITE, PRESSED) } else if id == k.hot { mix(ground, WHITE, HOVER) } else { ground }
+    // A row on the page is flat until chosen; a card is always a lit surface.
+    let raised = ground != BASE
+    v.style(ui.slab.Style {
+        radius, squircle: true, fill_color: .Some(rgb(fill))
+        border_w: if selected && !raised { k.hair } else { 0.0 }, border_color: .Some(rgb(mix(fill, WHITE, 0.08)))
+        glass_rim: if raised { lit(k) } else { .None }
+    })
+    ax(mut v, key, label, value)
+}
+
+/// A quiet status note: the role's wash and rim, its mark, a title and one line of muted copy.
+pub fn callout(mut v: ui.slab.View<Msg>, k: Kit, key: str, role: Role, title: str, copy: str) {
+    let box = v.row(key, .Fill, .Fixed(if copy == "" { 38.0 } else { 56.0 }), 10.0)
+    v.style(ui.slab.Style {
+        radius: R_LG, squircle: true, pad: ui.slab.Insets.xy(12.0, 10.0), fill_color: .Some(rgb(mix(BASE, role.signal(), WASH)))
+        border_w: k.hair, border_color: .Some(rgb(mix(mix(BASE, role.signal(), RIM), WHITE, 0.12)))
+    })
+    let lead = v.aligned("lead", .Fixed(16.0), .Fixed(18.0), 0.0, .Center)
+    icon(mut v, k, "mark", if role == Role.Ok { "checkmark.circle" } else { "exclamationmark.triangle.fill" }, 16.0, 12.5, role.signal())
+    v.end(move lead)
+    let words = v.col("copy", .Fill, .Fill, 2.0)
+    label(mut v, "title", title, 0.0, 18.0, 12.5, MEDIUM, TEXT)
+    if copy != "" { label(mut v, "detail", copy, 0.0, 16.0, 11.5, ui.FACE_REGULAR, MUTED) }
+    v.end(move words)
+    v.end(move box)
+}

@@ -1,0 +1,37 @@
+--- a/pkg/ui/mac/a11y_mac.m
++++ b/pkg/ui/mac/a11y_mac.m
+@@ -504,6 +504,19 @@
+             }
+             NSString *next_label = utf8_slice(text_bytes, text_len, n->label_at, n->label_len);
+             NSString *next_value = utf8_slice(text_bytes, text_len, n->value_at, n->value_len);
++            if (n->role != UI_A11Y_ROLE_TEXT_FIELD && [next_value hasPrefix:@"baku."]) {
++                NSArray<NSString *> *parts = [next_value componentsSeparatedByString:@"\t"];
++                if (parts.count == 3) {
++                    el.accessibilityIdentifier = parts[0];
++                    next_label = parts[1];
++                    next_value = parts[2];
++                }
++            } else if ([next_label hasPrefix:@"baku."] && n->role == UI_A11Y_ROLE_TEXT_FIELD) {
++                NSArray<NSString *> *parts = [next_label componentsSeparatedByString:@"\t"];
++                if (parts.count == 2) {
++                    el.accessibilityIdentifier = parts[0]; next_label = parts[1];
++                }
++            }
+             if (!is_new) {
+                 if (el.relX != n->x || el.relY != n->y || el.relW != n->w || el.relH != n->h ||
+                     el.roleRaw != n->role) {
+--- a/pkg/ui/view.blood
++++ b/pkg/ui/view.blood
+@@ -292,7 +292,11 @@
+     v.decl.has_routes = true
+     let id = scope_id(v).child(key)
+     // An empty editable field displays its label as placeholder text; read-only empties stay blank.
+-    let shown = if text.len == 0 && !read_only { label } else { text }
++    let shown = if text.len == 0 && !read_only {
++        if label.starts_with("baku.") && (try label.find("\t")) is .Ok(at) {
++            label[at + 1..label.len].clone()
++        } else { label.clone() }
++    } else { text.clone() }
+     let node = put_id(mut v, id, .Button, w, h, 0.0, .None, shown, font)
+     let at = v.decl.bytes.len().to_u32()
+     std.buf.push_str(mut v.decl.bytes.items, label)

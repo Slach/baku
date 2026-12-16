@@ -1,0 +1,8 @@
+{"schema":"baku.edit/1","rate":[24,1],"picks":{"S01":"a2","S09b":"p3"},
+ "clips":[{"shot":"S01","id":"S01","at":[0,120],"source_in":1},{"shot":"S09b","id":"S09b","at":[120,240],"source_in":3}],
+ "stems":[{"id":"voice","role":"dialogue","at":240000,"samples":96000,"gain_db":-2.5,"fx":[{"kind":"gate"}]},
+          {"id":"music","role":"music","at":0,"samples":480000,"duck":{"key":"voice","duck_db":-9}},
+          {"id":"rain","role":"ambience","at":0,"samples":480000},
+          {"id":"drop","role":"sfx","at":4000,"samples":162000},
+          {"id":"step","role":"sfx","at":60000,"samples":162000}],
+ "mastering":{"loudness_lufs":-16.0,"true_peak_dbtp":-1.5}}

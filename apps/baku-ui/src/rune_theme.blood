@@ -1,0 +1,93 @@
+namespace baku
+
+// Anomaly Rune's dark palette, ported token for token: the neutrals, borders and type scale are
+// OpenCode v2's (`rune/themes/opencode/assets/theme.json`), the status roles, accent, button
+// materials, radii and rims are `anomaly-rune-ui`'s (`theme.rs`, `color.rs`, `button.rs`,
+// `surface.rs`). Rune blends authored alphas in sRGB, so every tint here is resolved over its
+// ground with `mix` into one opaque colour: the same pixels on Metal and wgpu.
+
+pub const DEEP: u32 = 0x080808
+pub const PAGE: u32 = 0x121212
+pub const BASE: u32 = 0x161616
+pub const CARD: u32 = 0x1b1b1d
+pub const L1: u32 = 0x242424
+pub const L2: u32 = 0x2e2e2e
+pub const L3: u32 = 0x3a3a3a
+pub const TEXT: u32 = 0xfafafa
+pub const MUTED: u32 = 0xaeaeae
+pub const FAINT: u32 = 0x808080
+pub const GHOST: u32 = 0x5c5c5c
+pub const WHITE: u32 = 0xffffff
+pub const BLACK: u32 = 0x000000
+
+// One accent: the playhead, what the agent changed, and what is live.
+pub const ACCENT: u32 = 0x8cb8ff
+
+pub const PRIMARY_FILL: u32 = 0xe4e4e7
+pub const PRIMARY_INK: u32 = 0x111111
+pub const NEUTRAL_FILL: u32 = 0x262628
+
+// Border alphas over white: muted and base.
+pub const EDGE_MUTED: f32 = 0.08
+pub const EDGE: f32 = 0.10
+pub const HOVER: f32 = 0.06
+pub const PRESSED: f32 = 0.10
+// A status role tints its ground this much for a wash, and this much for its rim.
+pub const WASH: f32 = 0.08
+pub const RIM: f32 = 0.20
+pub const DISABLED: f32 = 0.45
+
+// The Vault density's concentric radii.
+pub const R_SM: f32 = 5.0
+pub const R_MD: f32 = 7.0
+pub const R_LG: f32 = 10.0
+
+pub const MONO: u8 = ui.FACE_TABULAR_MONO
+pub const MEDIUM: u8 = ui.FACE_MEDIUM
+pub const BOLD: u8 = ui.FACE_SEMIBOLD
+
+pub const SIDE: f32 = 352.0
+pub const HEADER: f32 = 48.0
+pub const FOOT: f32 = 318.0
+
+/// A status role: its ink is for words and line icons, its signal for dots under ten points.
+@derive(Eq, Copy)
+pub enum Role { Muted, Neutral, Accent, Ok, Warn, Danger }
+
+pub fn Role.ink(r: Role) -> u32 {
+    match r { .Muted => MUTED, .Neutral => TEXT, .Accent => ACCENT, .Ok => 0x8de8b8, .Warn => 0xfcbe54, .Danger => 0xfc9382 }
+}
+
+pub fn Role.signal(r: Role) -> u32 {
+    match r { .Muted => GHOST, .Neutral => 0xdbdbdb, .Accent => 0x5b8def, .Ok => 0x46c97f, .Warn => 0xf0b429, .Danger => 0xeb5a46 }
+}
+
+/// An audio role's hue: a pip in the track header and a stained wash under its cues.
+pub fn role_hue(role: str) -> u32 {
+    match role { "dialogue" => 0x6bd586, "music" => 0x9e99f7, "sfx" => 0xffa478, "ambience" => 0x65d9eb, _ => MUTED }
+}
+
+fn channel(a: u32, b: u32, shift: u32, t: f32) -> u32 {
+    let x = ((a >> shift) & 255u32).to_f32()
+    let y = ((b >> shift) & 255u32).to_f32()
+    (x + (y - x) * t + 0.5).to_u32() << shift
+}
+
+/// `t` of the way from `a` to `b` in gamma-encoded sRGB, as Rune composites a tint over a ground.
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    channel(a, b, 16u32, t) | channel(a, b, 8u32, t) | channel(a, b, 0u32, t)
+}
+
+pub fn rgb(hex: u32) -> ui.Color {
+    ui.Color.srgb(((hex >> 16) & 255u32).to_u8(), ((hex >> 8) & 255u32).to_u8(), (hex & 255u32).to_u8(), 1.0)
+}
+
+/// The hairline that separates two surfaces over `ground`.
+pub fn edge(ground: u32) -> u32 { mix(ground, WHITE, EDGE) }
+
+pub fn short(t: str, n: u64) -> str {
+    if t.len <= n { return t.clone() }
+    let i = n
+    while i > 0 && (t.byte(i) & 192u8) == 128u8 { i -= 1 }
+    "${t[0..i]}…"
+}

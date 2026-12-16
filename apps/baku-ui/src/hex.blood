@@ -1,0 +1,66 @@
+namespace baku
+
+// A ScrawlBundle fragment, not a replacement for the recording. Preserve full
+// values here; Hex can shorten individual values for its human-readable summary.
+@derive(std.Json)
+struct Change { t: u64, key: str, value: str }
+
+@derive(std.Json)
+struct Fragment { context: std.json.Value, contextChanges: Vec<Change> }
+
+fn flatten(doc: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for name in ["revision", "viewport_mode", "shot_id", "take_id", "clip_id", "blend_path", "source_frame", "frame",
+                 "timecode", "event", "requested_take", "selected_stem", "session", "job_id"] {
+        out.add("baku.$name", .Str { value: get(doc, name) })
+    }
+    for name in ["name", "lens_mm"] { out.add("baku.camera.$name", .Str { value: get(field(doc, "camera"), name) }) }
+    for name in ["selected_objects", "active_stems"] {
+        let entries: Vec<str> = []
+        for item in values(field(doc, name)) { entries.push(scalar(item, "")) }
+        out.add("baku.$name", .Str { value: std.text.join(entries, ", ") })
+    }
+    // Keep the display summary, plus lossless arrays for recording replay.
+    out.add("baku.active_stems_json", .Str { value: std.json.encode(field(doc, "active_stems")) })
+    out.add("baku.retake_flags", .Str { value: std.json.encode(field(doc, "retake_flags")) })
+    let flags = values(field(doc, "retake_flags"))
+    let last = if flags.len() == 0 { "" } else { get(flags[flags.len() - 1], "note") }
+    out.add("baku.note", .Str { value: last })
+    out.finish()
+}
+
+pub fn hex_fragment(log: str, dir: str, start: u64, end: u64) -> str {
+    let initial = parse("{}")
+    let previous = parse("{}")
+    let changes: Vec<Change> = []
+    for line in log.lines() {
+        let doc = parse(line)
+        if get(doc, "schema") != "baku.ui.context/1" || get(doc, "project_dir") != dir { continue }
+        let ts = num(doc, "ts_ms")
+        if ts == 0 || ts > end { continue }
+        let current = flatten(doc)
+        if ts <= start { initial = current.clone() }
+        else {
+            for key in keys_of(current) {
+                let next = get(current, key)
+                if next != get(previous, key) { changes.push(Change { t: ts - start, key: key.clone(), value: next }) }
+            }
+        }
+        previous = current
+    }
+    std.json.encode(Fragment { context: initial, contextChanges: changes })
+}
+
+pub fn export_hex(args: Vec<str>, home: str, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let start = std.num.parse_u64(option(args, "--hex-start-ms", "")) ?? 0
+    let end = std.num.parse_u64(option(args, "--hex-end-ms", "")) ?? 0
+    if start == 0 || end < start || (std.sys.Fs.exists(path) ?? true) {
+        std.sys.Stdio.eprintln("Specify --hex-start-ms and --hex-end-ms in Unix ms and a new --hex-out file.")
+        return 1
+    }
+    let log = std.sys.Fs.read_text("$home/ui-events.jsonl") ?? ""
+    if log == "" { std.sys.Stdio.eprintln("Empty or unreadable Baku event log"); return 2 }
+    let fragment = hex_fragment(log, std.sys.Fs.resolve(args[0]) ?? args[0].clone(), start, end)
+    if (try std.sys.Fs.write_atomic(path, fragment)).is_err() { return 3 }
+    0u8
+}
