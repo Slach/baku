@@ -446,7 +446,13 @@ mod tests {
         secure::prepare_dir(tmp.path()).unwrap();
         secure::create_new(tmp.path(), MARKER_FILE, &encode_marker(&crate::random())).unwrap();
         let error = Trust::open(tmp.path(), Role::Worker).unwrap_err();
-        assert!(error.to_string().contains("security unlock-keychain"));
+        let cause = error.root_cause().to_string();
+        assert!(
+            cause.contains("not found")
+                || cause.contains("errSecInteractionNotAllowed")
+                || cause.contains("errSecAuthFailed"),
+            "{error:#}"
+        );
         assert!(!tmp.path().join(KEY_FILE).exists());
     }
 

@@ -1377,10 +1377,14 @@ mod tests {
             return;
         }
 
-        let tmp = dir();
+        let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
         let root = tmp.path().join("config");
         let id = Trust::open(&root, Role::Worker).unwrap().id();
         let replacement = tmp.path().join("updated-broker");
+        // On Linux a concurrent fork can inherit a copy's writer until exec (ETXTBSY).
+        #[cfg(target_os = "linux")]
+        std::fs::hard_link(exe, &replacement).unwrap();
+        #[cfg(not(target_os = "linux"))]
         std::fs::copy(exe, &replacement).unwrap();
         let output = std::process::Command::new(replacement)
             .env(CHILD_ID, id.to_string())
