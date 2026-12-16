@@ -1012,6 +1012,7 @@ enum RefInv {
     Extension(Vec<String>),
     Fluid(Vec<String>),
     Update(Vec<String>),
+    Changelog(Vec<String>),
     Mcp,
     SubHelp,
     Run { cmd: String, args: Vec<String> },
@@ -1031,6 +1032,7 @@ fn inv_of(invocation: &Invocation) -> RefInv {
         Invocation::Extension(v) => RefInv::Extension(v.clone()),
         Invocation::Fluid(v) => RefInv::Fluid(v.clone()),
         Invocation::Update(v) => RefInv::Update(v.clone()),
+        Invocation::Changelog(v) => RefInv::Changelog(v.clone()),
         Invocation::Mcp(_) => RefInv::Mcp,
         Invocation::SubHelp(_) => RefInv::SubHelp,
         Invocation::Run { cmd, args } => RefInv::Run {
@@ -1230,7 +1232,7 @@ fn globals_case() -> Gen<GlobalsCase> {
         let flat = |units: &[Vec<String>], tail: &[String]| -> Vec<String> {
             units.iter().flatten().chain(tail).cloned().collect()
         };
-        let (units, tail, invocation) = match below(src, 8)? {
+        let (units, tail, invocation) = match below(src, 9)? {
             0 => {
                 let cmd = pick(src, &SPECS)?.name.clone();
                 let rest = command_units(src)?;
@@ -1313,6 +1315,15 @@ fn globals_case() -> Gen<GlobalsCase> {
                 ],
                 vec![],
                 RefInv::Update(vec!["--channel".into(), "dev".into(), "--check".into()]),
+            ),
+            7 => (
+                vec![
+                    vec!["changelog".into()],
+                    vec!["--json".into()],
+                    vec!["--list".into()],
+                ],
+                vec![],
+                RefInv::Changelog(vec!["--json".into(), "--list".into()]),
             ),
             _ => (vec![vec!["version".to_string()]], vec![], RefInv::Version),
         };
