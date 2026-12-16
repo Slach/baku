@@ -1012,6 +1012,7 @@ enum RefInv {
     Extension(Vec<String>),
     Fluid(Vec<String>),
     Update(Vec<String>),
+    Changelog(Vec<String>),
     Mcp,
     SubHelp,
     Run { cmd: String, args: Vec<String> },
@@ -1031,6 +1032,7 @@ fn inv_of(invocation: &Invocation) -> RefInv {
         Invocation::Extension(v) => RefInv::Extension(v.clone()),
         Invocation::Fluid(v) => RefInv::Fluid(v.clone()),
         Invocation::Update(v) => RefInv::Update(v.clone()),
+        Invocation::Changelog(v) => RefInv::Changelog(v.clone()),
         Invocation::Mcp(_) => RefInv::Mcp,
         Invocation::SubHelp(_) => RefInv::SubHelp,
         Invocation::Run { cmd, args } => RefInv::Run {
