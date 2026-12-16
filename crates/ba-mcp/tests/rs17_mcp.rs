@@ -1802,6 +1802,19 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                 );
                 continue;
             }
+            if spec.name == "script.run" && key == "typescript" {
+                // The default depends on the entry extension; the full
+                // schema documents it, and tools/list stays open to it.
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                assert_eq!(value["type"], "boolean");
+                assert!(value.get("default").is_none());
+                assert!(value["description"].as_str().unwrap().contains(".mts"));
+                let args = json!({"code":"const x: number = 1;", "typescript":true});
+                assert!(validate_params(&args, &schema).is_empty());
+                assert!(validate_params(&args, &spec.params_schema).is_empty());
+                continue;
+            }
             if spec.name == "render.sequence" && key == "farm_calibration" {
                 assert!(props.get(&key).is_none());
                 assert_ne!(schema["additionalProperties"], false);
