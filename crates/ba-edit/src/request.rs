@@ -285,12 +285,22 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
                 let Inspection { wav: path, analyze } = from_value(args)?;
                 let bytes = std::fs::read(p.media(&path)?)?;
                 let (pcm, channels) = crate::sound::decode_with_channels(&bytes)?;
-                let meter = crate::meter::measure(&pcm)?;
-                let mut result = if analyze {
-                    crate::diagnostics::inspect(&pcm, channels)
+                let (meter, mut result) = if analyze && pcm.len() >= 96_000 {
+                    std::thread::scope(|scope| {
+                        let stats = scope.spawn(|| crate::diagnostics::inspect(&pcm, channels));
+                        (crate::meter::measure(&pcm), stats.join().unwrap())
+                    })
                 } else {
-                    empty()
+                    (
+                        crate::meter::measure(&pcm),
+                        if analyze {
+                            crate::diagnostics::inspect(&pcm, channels)
+                        } else {
+                            empty()
+                        },
+                    )
                 };
+                let meter = meter?;
                 result["wav"] = json!(path);
                 result["samples"] = json!(meter.frames);
                 result["seconds"] = json!(meter.frames as f64 / 48_000.);

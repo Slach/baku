@@ -33,14 +33,33 @@ fn welch(pcm: &[f32], means: &[f64]) -> Vec<f64> {
     let span = frames - len;
     let steps = span.div_ceil(HOP);
     let norm = window.iter().map(|v| v * v).sum::<f64>() * ((steps + 1) * means.len()) as f64;
+    // An aligned cue may be a few seconds in a long padded file. After
+    // DC removal its empty windows are identical, but not necessarily zero.
+    // Reuse their spectrum and keep the original accumulation order.
+    let mut padding: [Option<Vec<f64>>; 2] = [None, None];
     for step in 0..=steps {
         let start = span * step / steps.max(1);
+        let silent = pcm[2 * start..2 * (start + len)].iter().all(|&v| v == 0.);
         for (c, mean) in means.iter().enumerate() {
+            if silent {
+                if *mean == 0. {
+                    continue;
+                }
+                if let Some(spectrum) = &padding[c] {
+                    for (p, x) in power.iter_mut().zip(spectrum) {
+                        *p += x;
+                    }
+                    continue;
+                }
+            }
             data.fill(Complex64::default());
             for (i, &w) in window.iter().enumerate() {
                 data[i].re = (f64::from(pcm[2 * (start + i) + c]) - mean) * w;
             }
             fft.process_with_scratch(&mut data, &mut scratch);
+            if silent {
+                padding[c] = Some(data[..power.len()].iter().map(|x| x.norm_sqr()).collect());
+            }
             for (p, x) in power.iter_mut().zip(&data) {
                 *p += x.norm_sqr();
             }

@@ -140,3 +140,101 @@ return doc;
             .is_file()
     );
 }
+
+#[test]
+fn audio_only_export_matches_take_and_is_inspectable_without_a_project_file() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut wav = hound::WavWriter::create(
+        root.join("in.wav"),
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for i in 0..48_000 {
+        wav.write_sample(((i * 7919) % 12001 - 6000) as i16)?;
+    }
+    wav.finalize()?;
+    let timeline = json!({"schema":"baku.edit/1","rate":[24,1],"canvas":[32,24],
+        "shots":{"shot":{"pick":"v","takes":{"v":{"available":[0,24],"source":{"kind":"solid","rgb":[40,80,120]}}}}},
+        "clips":[{"id":"c","shot":"shot","at":[0,24]}],
+        "stems":[{"id":"voice","source":"in.wav","at":1300,"samples":33000},
+                 {"id":"bed","source":"in.wav","role":"music","duck":{"key":"voice","duck_db":-9},
+                  "fx":[{"kind":"highpass","hz":80},{"kind":"denoise"}]}]});
+    let run = |args: &[&str]| -> anyhow::Result<Value> {
+        let r = Command::new(env!("CARGO_BIN_EXE_ba"))
+            .current_dir(root)
+            .arg("edit")
+            .args(args)
+            .output()?;
+        anyhow::ensure!(r.status.success(), "{r:?}");
+        Ok(serde_json::from_slice(&r.stdout)?)
+    };
+    run(&["init", "--timeline", &timeline.to_string()])?;
+    let audio = run(&["export", "--audio-only", "--out", "check"])?;
+    run(&["export", "--out", "all"])?;
+    let take: Value = serde_json::from_slice(&fs::read(root.join("all/take.json"))?)?;
+    assert_eq!(audio["audio"], take["audio"]);
+    let mut names = fs::read_dir(root.join("check"))?
+        .map(|e| e.unwrap().file_name())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["audio.json", "stem-0.wav", "stem-1.wav"]);
+    for name in ["stem-0.wav", "stem-1.wav"] {
+        assert_eq!(
+            fs::read(root.join("check").join(name))?,
+            fs::read(root.join("all").join(name))?
+        );
+    }
+    let selected = run(&[
+        "export",
+        "--out",
+        "one",
+        "--stem",
+        "bed",
+        "--audio-only",
+        "--rev",
+        "0",
+    ])?;
+    assert_eq!(selected["audio"], json!([take["audio"][0]]));
+    assert_eq!(fs::read_dir(root.join("one"))?.count(), 2);
+    let levels = run(&[
+        "get",
+        "--project",
+        "one",
+        "--args",
+        r#"{"wav":"stem-1.wav"}"#,
+    ])?;
+    assert_eq!(levels["samples"], 48000);
+    assert_eq!(levels["meter"]["sample_rate"], 48000);
+    assert!(levels["meter"]["sample_peak"].as_f64().unwrap() > 0.);
+    assert_eq!(
+        run(&[
+            "export",
+            "--out",
+            "two",
+            "--audio-only",
+            "--stems",
+            "voice,bed"
+        ])?["audio"],
+        take["audio"]
+    );
+    assert!(run(&["export", "--out", "bad", "--stem", "bed"]).is_err());
+    assert!(
+        run(&[
+            "export",
+            "--out",
+            "bad",
+            "--audio-only",
+            "--stem",
+            "missing"
+        ])
+        .is_err()
+    );
+    assert!(!root.join("bad").exists());
+    Ok(())
+}

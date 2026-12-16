@@ -170,6 +170,9 @@ ba edit conform --project reel --args '{"clips":[{"images":"frames/*.png","hold_
 
 Native film mix (ba edit help mix). Use ba edit alone, including inspection. No Python, ffprobe, external mixer or manual project-file edits.
 NEVER rm -rf an existing ba edit project between retakes. Keep project.json, history and caches.
+Check cleaned stems without pictures: ba edit export --project reel --out check --audio-only [--stem ID | --stems ID,ID]
+Only audio.json and aligned stereo 48 kHz PCM24 WAVs are written (post-FX and ducking, pre-master). Unselected keys still drive ducking.
+Use audio[].path from the receipt: ba edit get --project check --args '{"wav":"stem-0.wav"}'
 For WAV length and levels: ba edit get --project reel --args '{"wav":"music.wav"}'
 WAV get also reports clipped_samples (|x| ≥ .999), clipped_runs per channel, dc_offset (largest absolute channel mean, signed), noise_floor_p10_dbfs and estimated_snr_db (P90−P10 of 50 ms RMS, ignore a tail under 25 ms after a full frame; silence/undefined = null). Use "analyze":false for levels only.
 bands_dbfs edges: 40/160/300/3000/8000 Hz. hum_peaks: strongest 30–1000 Hz DC-removed Blackman-Harris Welch peaks (Hz, main-lobe RMS dBFS, prominence ≥8 dB over local median). warnings are advisory: speech and music can also produce peaks; compare before cutting.

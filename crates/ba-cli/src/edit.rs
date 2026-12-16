@@ -8,13 +8,18 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const EXPORT_HELP: &str =
-    "ba edit export --project DIR|project.json --out DIR [--format take] [--rev N]
+const EXPORT_HELP: &str = r#"ba edit export --project DIR|project.json --out DIR [--rev N] [--format take]
+ba edit export --project reel --out check --audio-only [--stem ID | --stems ID,ID] [--rev N]
+Audio-only writes audio.json and aligned 48 kHz stereo PCM24 WAVs, no pictures.
+Includes stem FX, fades, automation, pan and ducking (even from unselected keys), before mastering.
+Use audio[].path from the receipt, e.g. ba edit get --project check --args '{"wav":"stem-0.wav"}'
+
+Default full take:
 Write a new baku.take/1 directory with take.json and sources.json.
 Includes full selected takes, graded ZIP HALF plates, joins, holds and source events.
 Render scene handles to the shared store first.
 Stereo 48 kHz PCM24 stems include fades, automation and ducking before mastering.
-Each stem starts at record sample zero.";
+Each stem starts at record sample zero."#;
 const USAGE: &str = "Usage: ba edit <action> [flags]
 Actions: conform, init, summary, get (show), apply, undo, redo, snapshot.save, snapshot.restore,
   snapshot.diff, deltas, build, verify, sheet, index, export
@@ -24,6 +29,7 @@ Flags: --project DIR|project.json (.), --rev N, --id KEY, --ops JSON|@FILE|-, --
 Open take: ba edit export --project reel --out DIR [--format take] [--rev N]
   New self-contained directory. Selected takes with handles, picture-clock cuts,
   baked joins/retimes, events and post-duck pre-master stereo PCM24 WAVs. See ba edit help export.
+Audio only: ba edit export --project reel --out check --audio-only [--stem ID | --stems ID,ID]
 Native audio: ba edit help mix (stem.set + mastering.set; see below)
 Examples:
   ba edit conform --project reel --args '{\"clips\":[{\"images\":\"frames/*.png\",\"hold_frames\":12}],\"audio\":{\"path\":\"track.wav\",\"fade_out_ms\":25}}'
@@ -83,7 +89,12 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
             return Err(bad(format!("unexpected argument '{token}'")));
         };
         let (name, inline) = flag.split_once('=').unwrap_or((flag, ""));
-        let value = if inline.is_empty() {
+        let value = if action == "export" && name == "audio-only" {
+            if flag != name {
+                return Err(bad("--audio-only takes no value"));
+            }
+            Some("true".to_string())
+        } else if inline.is_empty() {
             i += 1;
             tokens.get(i).cloned()
         } else {
@@ -98,6 +109,9 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
         i += 1;
     }
     let destination = if action == "export" {
+        if flags.contains_key("audio-only") && flags.contains_key("format") {
+            return Err(bad("choose --audio-only or --format take"));
+        }
         if flags.remove("format").is_some_and(|f| f != "take") {
             return Err(bad("export supports --format take"));
         }
@@ -123,6 +137,20 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
         "other":flags.remove("other"),
         "step":flags.remove("step").map(|v|number(&v,"step")).transpose()?,
     });
+    if action == "export" {
+        if flags.remove("audio-only").is_some() {
+            args["audio_only"] = json!(true);
+        }
+        let ids = match (flags.remove("stem"), flags.remove("stems")) {
+            (Some(_), Some(_)) => return Err(bad("choose --stem or --stems")),
+            (Some(id), None) => Some(vec![id]),
+            (None, Some(list)) => Some(list.split(',').map(|id| id.trim().to_owned()).collect()),
+            (None, None) => None,
+        };
+        if let Some(ids) = ids {
+            args["stems"] = json!(ids);
+        }
+    }
     if let Some(raw) = flags.remove("args") {
         let Value::Object(map) = json_arg(&raw, "args")? else {
             return Err(bad("--args takes a JSON object"));
@@ -196,6 +224,34 @@ fn failure(error: impl std::fmt::Display) -> CliError {
     CliError::new("INVALID_STATE", format!("edit failed: {error:#}")).with_hint("See ba edit help.")
 }
 
+fn export(project: PathBuf, mut input: Value) -> Result<Value, CliError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Export {
+        out: PathBuf,
+        #[serde(default)]
+        audio_only: bool,
+        #[serde(default)]
+        stems: Vec<String>,
+    }
+    if input.get("id").is_some() {
+        return Err(bad("export does not accept --id"));
+    }
+    let args: Export = serde_json::from_value(input["args"].take())
+        .map_err(|e| bad(format!("export requires --out DIR: {e}")))?;
+    if !args.audio_only && !args.stems.is_empty() {
+        return Err(bad("--stem and --stems require --audio-only"));
+    }
+    let p = ba_edit::Project::open(project).map_err(failure)?;
+    let rev = input["rev"].as_u64();
+    if args.audio_only {
+        p.export_audio(&args.out, rev, &args.stems)
+    } else {
+        p.export_take(&args.out, rev)
+    }
+    .map_err(failure)
+}
+
 /// Run ba edit and return the exit status.
 pub(crate) fn run(globals: &Globals, tokens: &[String]) -> i32 {
     if let [help, topic] = tokens
@@ -205,9 +261,9 @@ pub(crate) fn run(globals: &Globals, tokens: &[String]) -> i32 {
         out::print_text(ba_edit::MIX_HELP);
         return 0;
     }
-    if let [help, topic] = tokens
-        && help == "help"
-        && topic == "export"
+    if matches!(tokens,[help,topic] if help=="help" && topic=="export")
+        || (tokens.first().is_some_and(|action| action == "export")
+            && tokens.iter().any(|t| matches!(t.as_str(), "-h" | "--help")))
     {
         out::print_text(EXPORT_HELP);
         return 0;
@@ -227,19 +283,7 @@ pub(crate) fn run(globals: &Globals, tokens: &[String]) -> i32 {
                 return err.exit;
             }
             if input["action"] == "export" {
-                match input["args"]["out"].as_str() {
-                    Some(path)
-                        if input["args"].as_object().is_some_and(|a| a.len() == 1)
-                            && input.get("id").is_none() =>
-                    {
-                        ba_edit::Project::open(project)
-                            .and_then(|p| p.export_take(Path::new(path), input["rev"].as_u64()))
-                            .map_err(failure)
-                    }
-                    _ => Err(bad(
-                        "export requires --out DIR [--format take] and accepts --project and --rev",
-                    )),
-                }
+                export(project, input)
             } else {
                 ba_edit::request(&project, input).map_err(failure)
             }
