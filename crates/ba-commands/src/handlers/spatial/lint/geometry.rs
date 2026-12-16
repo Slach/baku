@@ -1,7 +1,6 @@
 //! The shim reports crossing counts and bounds, not segments or distances.
 //! Index the same evaluated triangles lazily for those measurements.
 use glam::DVec3 as Point;
-use std::collections::HashMap;
 
 pub(super) type Tri = [Point; 3];
 
@@ -33,7 +32,7 @@ struct Node {
 }
 
 impl Node {
-    fn build(tris: &mut [Tri], start: usize) -> Self {
+    fn build(tris: &mut [Tri], start: usize, depth: usize) -> Self {
         let bounds = Bounds::of(tris.as_flattened());
         let range = start..start + tris.len();
         let children = (tris.len() > 8).then(|| {
@@ -42,7 +41,19 @@ impl Node {
             let key = |t: &Tri| t[0][axis] + t[1][axis] + t[2][axis];
             tris.select_nth_unstable_by(mid, |a, b| key(a).total_cmp(&key(b)));
             let (left, right) = tris.split_at_mut(mid);
-            Box::new([Self::build(left, start), Self::build(right, start + mid)])
+            // Partition first: the traversal order determines both the sample
+            // stride and the order of floating-point outline additions.
+            let mut build = || Self::build(left, start, depth + 1);
+            let mut right = || Self::build(right, start + mid, depth + 1);
+            Box::new(if mid >= 32768 && depth < 2 {
+                std::thread::scope(|s| {
+                    let left = s.spawn(build);
+                    let right = right();
+                    [left.join().unwrap(), right]
+                })
+            } else {
+                [build(), right()]
+            })
         });
         Self {
             bounds,
@@ -150,21 +161,28 @@ pub(super) struct Surface {
 
 impl Surface {
     pub fn new(points: &[Point], faces: &[[usize; 3]]) -> Self {
-        let mut counts = HashMap::new();
-        let mut tris: Vec<_> = faces
-            .iter()
-            .map(|&[a, b, c]| {
+        let mut tris: Vec<_> = faces.iter().map(|face| face.map(|i| points[i])).collect();
+        // Blender indices are non-negative i32s. Pack each undirected edge
+        // into one word and check exact multiplicity without a hash table.
+        let closed = || {
+            let mut edges = Vec::with_capacity(3 * faces.len());
+            for &[a, b, c] in faces {
                 for (u, v) in [(a, b), (b, c), (c, a)] {
-                    *counts.entry((u.min(v), u.max(v))).or_insert(0u32) += 1;
+                    edges.push(((u.min(v) as u64) << 32) | u.max(v) as u64);
                 }
-                [points[a], points[b], points[c]]
+            }
+            edges.sort_unstable();
+            edges.chunk_by(|a, b| a == b).all(|group| group.len() == 2)
+        };
+        let (root, closed) = if faces.len() >= 32768 {
+            std::thread::scope(|s| {
+                let check = s.spawn(closed);
+                (Node::build(&mut tris, 0, 0), check.join().unwrap())
             })
-            .collect();
-        Self {
-            closed: counts.values().all(|&n| n == 2),
-            root: Node::build(&mut tris, 0),
-            tris,
-        }
+        } else {
+            (Node::build(&mut tris, 0, 0), closed())
+        };
+        Self { root, closed, tris }
     }
 
     // Signed exits minus entries: an inward shell subtracts a cavity rather
@@ -273,15 +291,21 @@ impl Surface {
                     });
             }
         }
-        depths.sort_unstable_by(f64::total_cmp);
         let p95 = depths.len().saturating_sub(1) * 95 / 100;
+        let (max, p95) = if depths.is_empty() {
+            (None, None)
+        } else {
+            let (_, value, above) = depths.select_nth_unstable_by(p95, f64::total_cmp);
+            let largest = above.iter().copied().fold(*value, f64::max);
+            (Some(largest * mm), Some(*value * mm))
+        };
         Some(Measurement {
             contacts,
             a_in_b,
             b_in_a,
             outline_mm: outline * mm,
-            max: depths.last().map(|d| d * mm),
-            p95: depths.get(p95).map(|d| d * mm),
+            max,
+            p95,
         })
     }
 }

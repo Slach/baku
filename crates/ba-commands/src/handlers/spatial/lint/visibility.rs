@@ -1,6 +1,6 @@
 //! Cast from the camera's near plane to actual points on the defect.
 //! The native query includes renderable instances and unselected occluders.
-use super::super::{Camera, gather_err, parse_shim, transform_point};
+use super::super::{Camera, gather_err, transform_point};
 use super::{CommandError, Hit, json};
 use blender_sys::BlenderEngine;
 use glam::DVec3;
@@ -47,24 +47,38 @@ pub(super) fn check(
     if rays.is_empty() {
         return Ok(());
     }
+    #[derive(serde::Serialize)]
+    struct Request {
+        rays: Vec<[f64; 6]>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Sample {
+        object: String,
+        distance: Option<f64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Response {
+        hits: Vec<Option<Sample>>,
+    }
+
+    let request = serde_json::to_string(&Request { rays }).unwrap();
     let raw = engine
-        .inspect_op_json("spatial_raycast", &json!({"rays":rays}).to_string())
+        .inspect_op_json("spatial_raycast", &request)
         .map_err(gather_err)?;
-    let result = parse_shim(&raw, "spatial_raycast")?;
-    for ((i, distance), sample) in tests
-        .into_iter()
-        .zip(result["hits"].as_array().into_iter().flatten())
-    {
+    let response: Response = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ba_protocol::ErrorCode::InternalError,
+            format!("Invalid spatial_raycast JSON: {e}"),
+        )
+    })?;
+    for ((i, distance), sample) in tests.into_iter().zip(response.hits) {
+        let Some(sample) = sample else { continue };
         // A nearer face of the very same object is also an occluder.
         let tolerance = 16. * f64::from(f32::EPSILON) * distance.max(1.);
-        if sample["distance"]
-            .as_f64()
+        if sample
+            .distance
             .is_some_and(|d| (d - distance).abs() <= tolerance)
-            && hits[i]
-                .key
-                .objects
-                .iter()
-                .any(|name| sample["object"] == *name)
+            && hits[i].key.objects.contains(&sample.object)
         {
             hits[i].details["visible"] = json!(true);
         }

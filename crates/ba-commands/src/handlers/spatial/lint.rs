@@ -18,6 +18,7 @@ use geometry::Bounds;
 use mesh::Mesh;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 fn frames(params: &Value) -> Result<Option<Vec<i64>>, CommandError> {
     let bad = || {
@@ -60,7 +61,35 @@ fn frames(params: &Value) -> Result<Option<Vec<i64>>, CommandError> {
     Ok(Some(list))
 }
 
+// Fixed output slots preserve input order, including floating-point ties.
+// Keep small scans on the caller and never send a Blender handle to a worker.
+fn parallel_mut<T: Send>(items: &mut [T], grain: usize, f: impl Fn(usize, &mut T) + Sync) {
+    let run = |start: usize, chunk: &mut [T]| {
+        for (i, item) in chunk.iter_mut().enumerate() {
+            f(start + i, item);
+        }
+    };
+    if items.len() <= grain {
+        return run(0, items);
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    let size = items.len().div_ceil(workers).max(grain);
+    std::thread::scope(|s| {
+        let mut chunks = items.chunks_mut(size);
+        let first = chunks.next().unwrap();
+        for (i, chunk) in chunks.enumerate() {
+            let run = &run;
+            s.spawn(move || run((i + 1) * size, chunk));
+        }
+        run(0, first);
+    });
+}
+
+#[derive(Clone)]
 struct Hit {
+    samples: usize,
     key: Key,
     value: f64,
     error: bool,
@@ -91,25 +120,44 @@ struct Scan {
     tracks: BTreeMap<(Vec<String>, String), Track>,
     signatures: HashMap<String, blake3::Hash>,
     moving: HashSet<String>,
-    allowed: HashSet<(String, String)>,
+    allowed: HashMap<String, HashSet<String>>,
+    contacts: HashMap<(usize, usize), (u64, Option<Hit>)>,
     include_static: bool,
     samples: Vec<i64>,
 }
 
+fn unchanged(before: Option<(f64, bool)>, value: f64, error: bool) -> bool {
+    before.is_some_and(|(old, was_error)| (was_error || !error) && value <= old + 1e-5)
+}
+
 impl Scan {
+    fn snapshot(
+        &mut self,
+        key: &mut Key,
+        value: f64,
+        error: bool,
+        triangle: Option<(&Mesh, usize)>,
+    ) -> Result<Option<(f64, bool)>, CommandError> {
+        if let Some(save) = &mut self.save {
+            save.push(key, value, error)?;
+        }
+        Ok(self.old.as_ref().and_then(|old| old.get(key, triangle)))
+    }
+
     fn observe(
         &mut self,
         mut hit: Hit,
-        mesh: Option<&Mesh>,
+        before: Option<(f64, bool)>,
         engine: &blender_sys::BlenderEngine,
         frame: &Frame,
         size: [i64; 2],
         visible: &HashSet<&str>,
     ) -> Result<(), CommandError> {
-        if let Some(save) = &mut self.save {
-            save.push(&hit)?;
-        }
-        let before = self.old.as_ref().and_then(|old| old.get(&mut hit, mesh));
+        let before = if hit.key.triangle.is_none() {
+            self.snapshot(&mut hit.key, hit.value, hit.error, None)?
+        } else {
+            before
+        };
         let key = &hit.key;
         let track = self
             .tracks
@@ -124,10 +172,10 @@ impl Scan {
             track.changed = true;
         }
         if self.old.is_some() {
-            if let Some((before, error)) = before {
-                if (error || !hit.error) && hit.value <= before + 1e-5 {
-                    return Ok(());
-                }
+            if unchanged(before, hit.value, hit.error) {
+                return Ok(());
+            }
+            if let Some((before, _)) = before {
                 hit.details["previous_value"] = json!(before);
                 hit.details["change"] = json!("increased");
             } else {
@@ -137,13 +185,12 @@ impl Scan {
         if track.frames.last() != Some(&key.frame) {
             track.frames.push(key.frame);
         }
-        track.count += 1;
+        track.count += hit.samples;
         // Avoid projecting every affected triangle of a dense UV island.
         if key.triangle.is_some()
-            && track
-                .peak
-                .as_ref()
-                .is_some_and(|p| p.value >= hit.value && p.details["visible"] != false)
+            && track.peak.as_ref().is_some_and(|p| {
+                p.value > hit.value || (p.value == hit.value && p.details["visible"] != false)
+            })
         {
             return Ok(());
         }
@@ -170,8 +217,24 @@ impl Scan {
             // Preserve the existing whole-object filter for static kitbashes.
             // Only depth-tested visibility is exposed to callers and crops.
             track.visible |= shown;
+            // Such a row cannot pass the static filter in findings(). Its
+            // baseline entry has already been emitted above.
+            if !shown
+                && self.samples.len() == 1
+                && key.objects.len() == 2
+                && !key.objects.iter().any(|n| self.moving.contains(n))
+            {
+                return Ok(());
+            }
         } else {
             track.visible = true;
+        }
+        // Whole-object visibility above can admit a static pair, but only a
+        // stronger or newly visible tied contact can change the reported pose.
+        if track.peak.as_ref().is_some_and(|p| {
+            p.value > hit.value || (p.value == hit.value && p.details["visible"] == true)
+        }) {
+            return Ok(());
         }
         self.pending.push(hit);
         if self.pending.len() >= 128 {
@@ -209,6 +272,92 @@ impl Scan {
         Ok(())
     }
 
+    fn contacts(
+        &mut self,
+        engine: &blender_sys::BlenderEngine,
+        hierarchy: &Hierarchy,
+        meshes: &[Arc<Mesh>],
+        frame: i64,
+        mm: f64,
+    ) -> Result<Vec<Hit>, CommandError> {
+        let skip_fixed = !self.include_static
+            && self.old.is_none()
+            && self.save.is_none()
+            && self.samples.len() == 1;
+        let ancestors = (!self.include_static).then(|| {
+            meshes
+                .iter()
+                .map(|m| hierarchy.chain(&m.name))
+                .collect::<Vec<_>>()
+        });
+        let mut order: Vec<_> = (0..meshes.len()).collect();
+        order.sort_unstable_by(|&i, &j| meshes[i].bounds.0.x.total_cmp(&meshes[j].bounds.0.x));
+        let mut candidates = Vec::new();
+        let mut hits = Vec::new();
+        for (k, &i) in order.iter().enumerate() {
+            for &j in &order[k + 1..] {
+                if meshes[j].bounds.0.x > meshes[i].bounds.1.x {
+                    break;
+                }
+                let ids = (i.min(j), i.max(j));
+                let (a, b) = (&meshes[ids.0], &meshes[ids.1]);
+                if (skip_fixed && !a.animated && !b.animated)
+                    || !a.bounds.overlaps(b.bounds)
+                    || self
+                        .allowed
+                        .get(&a.name)
+                        .is_some_and(|names| names.contains(&b.name))
+                    || ancestors.as_ref().is_some_and(|chains| {
+                        chains[ids.0].contains(&b.name.as_str())
+                            || chains[ids.1].contains(&a.name.as_str())
+                    })
+                {
+                    continue;
+                }
+                let key = a.static_id.zip(b.static_id);
+                if let Some((scale, cached)) = key.and_then(|key| self.contacts.get(&key))
+                    && *scale == mm.to_bits()
+                {
+                    if let Some(mut hit) = cached.clone() {
+                        hit.key.frame = frame;
+                        hits.push((ids, hit));
+                    }
+                    continue;
+                }
+                candidates.push((ids, key));
+            }
+        }
+        if !candidates.is_empty() {
+            // One native BVH batch, at the pose already selected by the sweep.
+            let names = candidates
+                .iter()
+                .map(|&((i, j), _)| [meshes[i].name.as_str(), meshes[j].name.as_str()])
+                .collect();
+            let rows = exact_pairs(engine, names, None)?;
+            let mut results: Vec<_> = (0..rows.len()).map(|_| None).collect();
+            let grain = if meshes.iter().any(|m| m.faces.len() > 4096) {
+                1
+            } else {
+                8
+            };
+            parallel_mut(&mut results, grain, |n, result| {
+                let (i, j) = candidates[n].0;
+                *result = pair(&meshes[i], &meshes[j], frame, mm, &rows[n]);
+            });
+            for ((ids, key), hit) in candidates.into_iter().zip(results) {
+                if let Some(key) = key {
+                    self.contacts.insert(key, (mm.to_bits(), hit.clone()));
+                }
+                if let Some(hit) = hit {
+                    hits.push((ids, hit));
+                }
+            }
+        }
+        // Match the original name-major baseline order, including cache hits.
+        hits.sort_unstable_by_key(|(ids, _)| *ids);
+        Ok(hits.into_iter().map(|(_, hit)| hit).collect())
+    }
+
     fn frame(
         &mut self,
         ctx: &CommandContext<'_>,
@@ -216,83 +365,54 @@ impl Scan {
         hierarchy: &Hierarchy,
         frame: &Frame,
         size: [i64; 2],
-        (meshes, mm): (Vec<Mesh>, f64),
+        (meshes, mm): (Vec<Arc<Mesh>>, f64),
     ) -> Result<(), CommandError> {
-        let mut hits = vec![];
         let mut targets = vec![];
         for m in &meshes {
             let first = self.signatures.entry(m.name.clone()).or_insert(m.signature);
             if (self.samples.len() == 1 && m.animated) || *first != m.signature {
                 self.moving.insert(m.name.clone());
             }
-            if m.missing || !m.issues.is_empty() {
+            if m.missing {
                 targets.push(vec![m.name.clone()]);
             }
         }
-        let mut candidates = vec![];
-        for (i, a) in meshes.iter().enumerate() {
-            for b in &meshes[i + 1..] {
-                if !a.bounds.overlaps(b.bounds)
-                    || self.allowed.contains(&(a.name.clone(), b.name.clone()))
-                {
-                    continue;
-                }
-                if !self.include_static
-                    && (hierarchy.chain(&a.name).contains(&b.name.as_str())
-                        || hierarchy.chain(&b.name).contains(&a.name.as_str()))
-                {
-                    continue;
-                }
-                if !self.include_static
-                    && self.old.is_none()
-                    && self.save.is_none()
-                    && self.samples.len() == 1
-                    && !a.animated
-                    && !b.animated
-                {
-                    continue;
-                }
-                candidates.push((a, b));
-            }
-        }
-        if !candidates.is_empty() {
-            let pairs = candidates
-                .iter()
-                .map(|(a, b)| json!([a.name, b.name]))
-                .collect();
-            let exact = exact_pairs(ctx.engine, pairs, Some(frame.frame))?;
-            for ((a, b), row) in candidates.into_iter().zip(exact) {
-                if let Some(hit) = pair(a, b, frame.frame, mm, &row) {
-                    hits.push(hit);
-                }
-            }
-        }
-        if hits.is_empty() && targets.is_empty() {
-            return Ok(());
-        }
+        let hits = self.contacts(ctx.engine, hierarchy, &meshes, frame.frame, mm)?;
+        // The whole-object buffer is needed only for missing maps and
+        // admitting static pairs. Local UV and contact visibility uses rays.
         let mut visible = HashSet::new();
         if frame
             .camera
             .as_ref()
             .is_some_and(|c| matches!(c.kind.as_str(), "PERSP" | "ORTHO"))
         {
-            targets.extend(
-                hits.iter()
-                    .flat_map(|h| h.key.objects.iter().map(|name| vec![name.clone()])),
-            );
+            let mut names = HashSet::new();
+            for h in &hits {
+                if h.key.objects.iter().any(|n| self.moving.contains(n))
+                    || self
+                        .tracks
+                        .get(&(h.key.objects.clone(), h.key.kind.clone()))
+                        .is_some_and(|t| t.visible || t.changed)
+                {
+                    continue;
+                }
+                names.extend(h.key.objects.iter());
+            }
+            targets.extend(names.into_iter().map(|n| vec![n.clone()]));
             targets.sort_unstable();
             targets.dedup();
-            let occ = occlusion(ctx.engine, params, &targets, &[frame.frame])?;
-            let rows = occ.frames.get(&frame.frame).ok_or_else(|| {
-                CommandError::new(ErrorCode::BlenderError, "Missing occlusion frame")
-            })?;
-            for (name, row) in targets.iter().zip(rows) {
-                if row.whole.visible > 0 || row.whole.pixels == 0 {
-                    visible.insert(name[0].clone());
+            if !targets.is_empty() {
+                let occ = occlusion(ctx.engine, params, &targets, &[frame.frame])?;
+                let rows = occ.frames.get(&frame.frame).ok_or_else(|| {
+                    CommandError::new(ErrorCode::BlenderError, "Missing occlusion frame")
+                })?;
+                for (name, row) in targets.iter().zip(rows) {
+                    if row.whole.visible > 0 || row.whole.pixels == 0 {
+                        visible.insert(name[0].as_str());
+                    }
                 }
             }
         }
-        let visible = visible.iter().map(String::as_str).collect();
         for m in &meshes {
             let key = |kind: &str, triangle| Key {
                 frame: frame.frame,
@@ -304,6 +424,7 @@ impl Scan {
             if m.missing {
                 self.observe(
                     Hit {
+                        samples: 1,
                         key: key("uv_missing", None),
                         value: 1.,
                         error: true,
@@ -311,7 +432,7 @@ impl Scan {
                         probes: vec![],
                         details: json!({}),
                     },
-                    Some(m),
+                    None,
                     ctx.engine,
                     frame,
                     size,
@@ -319,13 +440,23 @@ impl Scan {
                 )?;
             }
             for (layer, issues) in &m.issues {
+                // Reuse the owned strings across this layer, including
+                // baseline comparisons that discard every triangle.
+                let mut key = key("", None);
+                key.layer = layer.clone();
                 for i in issues {
-                    let tri = m.triangle(i.triangle);
-                    let center = (tri[0] + tri[1] + tri[2]) / 3.;
                     let mut face = m.faces[i.triangle];
                     face.sort_unstable();
-                    let mut key = key(i.kind, Some(Triangle::Face(face)));
-                    key.layer = layer.clone();
+                    i.kind.clone_into(&mut key.kind);
+                    key.triangle = Some(Triangle::Face(face));
+                    let before =
+                        self.snapshot(&mut key, i.value, i.error, Some((m, i.triangle)))?;
+                    // Contact history is only used for pairs.
+                    if unchanged(before, i.value, i.error) {
+                        continue;
+                    }
+                    let tri = m.triangle(i.triangle);
+                    let center = (tri[0] + tri[1] + tri[2]) / 3.;
                     let mut details = json!({"triangle":i.triangle});
                     if let Some(name) = layer {
                         details["uv_map"] = json!(name);
@@ -335,7 +466,8 @@ impl Scan {
                     }
                     self.observe(
                         Hit {
-                            key,
+                            samples: i.samples,
+                            key: key.clone(),
                             value: i.value,
                             error: i.error,
                             bounds: Bounds::of(&tri),
@@ -347,7 +479,7 @@ impl Scan {
                             ],
                             details,
                         },
-                        Some(m),
+                        before,
                         ctx.engine,
                         frame,
                         size,
@@ -422,6 +554,7 @@ fn pair(a: &Mesh, b: &Mesh, frame: i64, mm: f64, row: &Value) -> Option<Hit> {
         "clipping"
     };
     Some(Hit {
+        samples: 1,
         key: Key {
             frame,
             objects: vec![a.name.clone(), b.name.clone()],
@@ -460,7 +593,10 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
                 "Allowlist entries require two distinct names and a reason",
             ));
         }
-        scan.allowed.insert((a.min(b).into(), a.max(b).into()));
+        scan.allowed
+            .entry(a.min(b).into())
+            .or_default()
+            .insert(a.max(b).into());
     }
     if let Some(path) = params["baseline"].as_str() {
         scan.old = Some(Baseline::load(path)?);
@@ -475,14 +611,66 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         }
     }
     let hierarchy = Hierarchy::gather(ctx.engine)?;
-    let gathered = gather_frames(ctx.engine, params, payload, frames(params)?)?;
-    scan.samples = gathered.frames.iter().map(|f| f.frame).collect();
-    // Unhide before seeking: hidden parents and rigs otherwise miss animation
-    // evaluation, even if re-enabled immediately before copying the mesh.
+    let requested = frames(params)?;
+    // The native gather changes only the integer frame, leaving the original
+    // subframe in effect for camera optics. Retain that path for fractional
+    // playheads. Normally gather the selection once and sample only the
+    // camera after each seek, alongside mesh, overlap and depth queries.
+    let streaming = requested.is_some()
+        && crate::shots::rna_value(ctx.engine, "scene.frame_subframe").and_then(|v| v.as_f64())
+            == Some(0.);
+    let gathered = if streaming {
+        super::gather(ctx.engine, Value::Object(payload))?
+    } else {
+        gather_frames(ctx.engine, params, payload, requested.clone())?
+    };
+    scan.samples = requested.unwrap_or_else(|| gathered.frames.iter().map(|f| f.frame).collect());
+    let cameras = if streaming {
+        super::marker_cameras(ctx.engine, params, &scan.samples)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|(cam, fs)| fs.into_iter().map(move |f| (f, cam.clone())))
+            .collect::<HashMap<_, _>>()
+    } else {
+        HashMap::new()
+    };
     let names = hierarchy.nodes.keys().cloned().collect::<Vec<_>>();
     crate::handlers::scene::with_viewport_enabled(ctx.engine, &names, || {
-        for frame in &gathered.frames {
-            mesh::with_frame(frame, scan.old.is_some(), |geometry| {
+        mesh::with_sweep(|sweep| {
+            let selection = gathered
+                .frames
+                .first()
+                .ok_or_else(|| validation("no frames to evaluate"))?;
+            sweep
+                .select(selection, scan.samples.len() > 1)
+                .map_err(mesh::failed)?;
+            for i in 0..scan.samples.len() {
+                if crate::handlers::jobs::is_cancelled() {
+                    return Err(CommandError::new(
+                        ErrorCode::JobCancelled,
+                        "Lint was cancelled",
+                    ));
+                }
+                let number = scan.samples[i];
+                sweep.seek(number).map_err(mesh::failed)?;
+                let current;
+                let frame = if streaming {
+                    let camera = cameras.get(&number).or(gathered.camera.as_ref());
+                    let mut p = json!({"objects":[]});
+                    if let Some(name) = camera {
+                        p["camera"] = json!(name);
+                    }
+                    current = super::gather(ctx.engine, p)?;
+                    &current.frames[0]
+                } else {
+                    &gathered.frames[i]
+                };
+                let geometry = sweep
+                    .read(
+                        scan.old.is_some(),
+                        scan.old.is_none() && scan.save.is_none(),
+                    )
+                    .map_err(mesh::failed)?;
                 scan.frame(
                     ctx,
                     params,
@@ -490,10 +678,10 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
                     frame,
                     [gathered.width, gathered.height],
                     geometry,
-                )
-            })?;
-        }
-        Ok(())
+                )?;
+            }
+            Ok(())
+        })
     })?;
     let snapshot = scan.save.take();
     let frames = scan.samples.clone();

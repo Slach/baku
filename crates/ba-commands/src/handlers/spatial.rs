@@ -2979,15 +2979,22 @@ fn aabb_row(objs: &[Obj], c: &Candidate) -> Map<String, Value> {
 
 fn exact_pairs(
     engine: &BlenderEngine,
-    pairs: Vec<Value>,
+    pairs: Vec<[&str; 2]>,
     frame: Option<i64>,
 ) -> Result<Vec<Value>, CommandError> {
-    let mut req = json!({"pairs": pairs});
-    if let Some(frame) = frame {
-        req["frame"] = json!(frame);
+    #[derive(serde::Serialize)]
+    struct Request<'a> {
+        pairs: &'a [[&'a str; 2]],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        frame: Option<i64>,
     }
+    let req = serde_json::to_string(&Request {
+        pairs: &pairs,
+        frame,
+    })
+    .unwrap();
     let raw = engine
-        .inspect_op_json("spatial_overlap", &req.to_string())
+        .inspect_op_json("spatial_overlap", &req)
         .map_err(shim_err)?;
     let mut v = parse_shim(&raw, "spatial_overlap")?;
     match v["pairs"].take() {
@@ -3110,9 +3117,9 @@ pub fn handle_overlaps(
             .map(|c| Value::Object(aabb_row(objs, c)))
             .collect();
     } else if !candidates.is_empty() {
-        let pairs: Vec<Value> = candidates
+        let pairs = candidates
             .iter()
-            .map(|c| json!([objs[c.a].name, objs[c.b].name]))
+            .map(|c| [objs[c.a].name.as_str(), objs[c.b].name.as_str()])
             .collect();
         let results = exact_pairs(ctx.engine, pairs, frame)?;
         for (c, res) in candidates.iter().zip(results.iter()) {

@@ -1,6 +1,6 @@
 //! Serialize each finding before peak suppression. Keep a bounded byte buffer,
 //! never an additional owned key (and its strings) per triangle per frame.
-use super::{CommandError, Hit, validation};
+use super::{CommandError, validation};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -17,7 +17,7 @@ fn limit() -> CommandError {
     )
 }
 
-#[derive(Serialize, Deserialize, Hash, Eq, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Hash, Eq, PartialEq)]
 #[serde(untagged)]
 pub(super) enum Triangle {
     // Vertex membership survives polygon/loop permutations and UV edits.
@@ -25,7 +25,7 @@ pub(super) enum Triangle {
     Ordinal(usize), // v1
 }
 
-#[derive(Serialize, Deserialize, Hash, Eq, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Hash, Eq, PartialEq)]
 pub(super) struct Key {
     pub frame: i64,
     pub objects: Vec<String>,
@@ -61,14 +61,14 @@ impl Writer {
         Ok(())
     }
 
-    pub fn push(&mut self, hit: &Hit) -> Result<(), CommandError> {
+    pub fn push(&mut self, key: &Key, value: f64, error: bool) -> Result<(), CommandError> {
         if self.count >= MAX_ENTRIES {
             return Err(limit());
         }
         if self.count > 0 {
             self.buffer.push(b',');
         }
-        serde_json::to_writer(&mut self.buffer, &(&hit.key, hit.value, hit.error))
+        serde_json::to_writer(&mut self.buffer, &(key, value, error))
             .map_err(|e| validation(e.to_string()))?;
         if self.written + self.buffer.len() + 2 > MAX_BYTES {
             return Err(limit());
@@ -137,28 +137,35 @@ impl Baseline {
         })
     }
 
-    pub fn get(&self, hit: &mut Hit, mesh: Option<&super::Mesh>) -> Option<(f64, bool)> {
+    pub fn get(
+        &self,
+        key: &mut Key,
+        triangle: Option<(&super::Mesh, usize)>,
+    ) -> Option<(f64, bool)> {
         if self.legacy
-            && let Some(i) = hit.details["triangle"].as_u64()
+            && let Some((_, i)) = triangle
         {
-            hit.key.triangle = Some(Triangle::Ordinal(i as usize));
+            let face = key.triangle.replace(Triangle::Ordinal(i));
+            let old = self.entries.get(key).copied();
+            key.triangle = face;
+            return old;
         }
-        let exact = self.entries.get(&hit.key).copied();
+        let exact = self.entries.get(key).copied();
         if exact.is_some() || self.legacy {
             return exact;
         }
         // A quad can be tessellated on either diagonal. Only give credit for
         // an issue present on BOTH old halves, up to the lesser measurement
         // and severity. Keep the actual triangle in any newly saved snapshot.
-        let i = hit.details["triangle"].as_u64()? as usize;
-        let alternate = mesh?.other_diagonal(i)?;
-        let original = hit.key.triangle.take();
+        let (mesh, i) = triangle?;
+        let alternate = mesh.other_diagonal(i)?;
+        let original = key.triangle.take();
         let [a, b] = alternate.map(|mut face| {
             face.sort_unstable();
-            hit.key.triangle = Some(Triangle::Face(face));
-            self.entries.get(&hit.key).copied()
+            key.triangle = Some(Triangle::Face(face));
+            self.entries.get(key).copied()
         });
-        hit.key.triangle = original;
+        key.triangle = original;
         let ((x, e), (y, f)) = (a?, b?);
         Some((x.min(y), e && f))
     }

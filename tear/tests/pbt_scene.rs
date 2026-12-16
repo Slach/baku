@@ -1053,6 +1053,7 @@ fn lint_baseline_budget() {
             bulk.mesh_upload({object:'Grid',positions:new Float32Array(p),face_vertices:new Int32Array(f),
                 face_sizes:new Int32Array(sizes),uvs:new Float32Array(uv)});
             D.objects['Grid'].hide_viewport=true;
+            C.scene.frame_set(9,{subframe:0.25});
         "#);
         let result = s.call(
             "scene.lint",
@@ -1060,10 +1061,62 @@ fn lint_baseline_budget() {
         );
         assert!(result.unwrap_err().message.contains("baseline limit"));
         assert_eq!(
-            s.js("return [D.objects['Grid'].hide_viewport,C.scene.frame_current]"),
-            json!([true, 1])
+            s.js("return [D.objects['Grid'].hide_viewport,C.scene.frame_current,C.scene.frame_subframe]"),
+            json!([true, 9, 0.25])
         );
         assert_eq!(fs::read_to_string(path).unwrap(), "prior");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    });
+}
+
+#[test]
+fn lint_sweep_reprojects_cached_contacts_and_uv_ties() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sweep.json");
+        s.js(LINT_CAMERA);
+        s.js(r#"
+            const away=D.objects.new("Away",D.cameras.new("Away"));
+            C.scene.collection.objects.link(away); away.location=[50,0,10];
+            C.scene.timeline_markers.new("Start",{frame:1}).camera=away;
+            C.scene.timeline_markers.new("End",{frame:2}).camera=D.objects["Cam"];
+            for(const [name,z] of [["A",1],["B",-1]]) {
+                const me=D.meshes.new(name); me.from_pydata([[-1,-1,z],[1,-1,-z],[1,1,-z],[-1,1,z]],[],[[0,1,2,3]]);
+                C.scene.collection.objects.link(D.objects.new(name,me));
+            }
+            C.scene.collection.objects.link(D.objects.new("U",D.meshes.new("U")));
+            bulk.mesh_upload({object:"U",
+                positions:new Float32Array([0,2,0,1,2,0,0,3,0,10,2,0,11,2,0,10,3,0,2,2,0,3,2,0,2,3,0]),
+                face_vertices:new Int32Array([0,1,2,3,4,5,6,7,8]),face_sizes:new Int32Array([3,3,3]),
+                uvs:new Float32Array([0,0,2,0,0,1,0,0,3,0,0,1,0,0,3,0,0,1])});
+            C.scene.frame_set(7); C.scene.camera=away;
+        "#);
+        let mut query = json!({"frames":"1:2","include_static":true});
+        let report = s.ok("scene.lint", query.clone());
+        let rows = report["findings"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{report}");
+        for row in rows {
+            assert_eq!(row["frame"], 2, "{row}");
+            assert_eq!(row["frames_affected"], 2);
+            assert_eq!(row["camera"], "Cam");
+            assert_eq!(row["visible"], true);
+        }
+        let uv = rows.iter().find(|r| r["kind"] == "uv_anisotropy").unwrap();
+        assert_eq!(uv["triangle_samples"], 6);
+        assert_eq!(uv["triangle"], 2);
+        query["save_baseline"] = json!(path);
+        assert_eq!(s.ok("scene.lint", query), report);
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["entries"].as_array().unwrap().len(), 8);
+        let diff = s.ok(
+            "scene.lint",
+            json!({"frames":"1:2","include_static":true,"baseline":path}),
+        );
+        assert_eq!(diff["findings"], json!([]));
+        assert_eq!(
+            s.js("return [C.scene.frame_current,C.scene.camera.name]"),
+            json!([7, "Away"])
+        );
     });
 }

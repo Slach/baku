@@ -33,31 +33,67 @@ fn metric([p, q, r]: Tri, [u, v, w]: [DVec2; 3]) -> Option<Metric> {
 }
 
 pub(super) struct Issue {
+    pub samples: usize,
     pub kind: &'static str,
     pub triangle: usize,
     pub value: f64,
     pub error: bool,
 }
 
-pub(super) fn analyze(tris: impl Iterator<Item = (Tri, [DVec2; 3])>, mut emit: impl FnMut(Issue)) {
-    let metrics: Vec<_> = tris.map(|(t, uv)| metric(t, uv)).collect();
+// Preserve every entry for snapshot I/O. In an ordinary scan, only maxima
+// and their ties can ever become visible peaks; fold the other samples into
+// the first winner of each kind. Keep the original loop order for ties.
+pub(super) fn compact(issues: &mut Vec<Issue>) {
+    for kind in ["uv_anisotropy", "uv_density", "uv_flipped", "uv_collapsed"] {
+        let Some(peak) = issues
+            .iter()
+            .filter(|i| i.kind == kind)
+            .map(|i| i.value)
+            .reduce(f64::max)
+        else {
+            continue;
+        };
+        let len = issues.len();
+        issues.retain(|i| i.kind != kind || i.value >= peak);
+        let discarded = len - issues.len();
+        let first = issues.iter_mut().find(|i| i.kind == kind).unwrap();
+        first.samples += discarded;
+    }
+}
+
+pub(super) fn analyze(
+    len: usize,
+    get: impl Fn(usize) -> (Tri, [DVec2; 3]) + Sync,
+    mut emit: impl FnMut(Issue),
+) {
+    let mut metrics = vec![None; len];
+    super::parallel_mut(&mut metrics, 16384, |i, slot| {
+        let (t, uv) = get(i);
+        *slot = metric(t, uv);
+    });
     let mut densities: Vec<_> = metrics
         .iter()
         .flatten()
         .map(|m| m.density)
         .filter(|d| *d > 0.)
         .collect();
-    densities.sort_unstable_by(f64::total_cmp);
     let n = densities.len();
     let median = if n == 0 {
         0.
     } else {
-        (densities[(n - 1) / 2] + densities[n / 2]) * 0.5
+        let (lower, mid, _) = densities.select_nth_unstable_by(n / 2, f64::total_cmp);
+        let left = if n.is_multiple_of(2) {
+            *lower.iter().max_by(|a, b| a.total_cmp(b)).unwrap()
+        } else {
+            *mid
+        };
+        (left + *mid) * 0.5
     };
     for (triangle, m) in metrics.into_iter().enumerate() {
         let Some(m) = m else { continue };
         let mut report = |kind, value, error| {
             emit(Issue {
+                samples: 1,
                 kind,
                 triangle,
                 value,
@@ -116,9 +152,7 @@ mod tests {
                 t.rotate_left(i);
                 u.rotate_left(i);
                 let mut severity = None;
-                analyze(std::iter::once((t, u)), |issue| {
-                    severity = Some(issue.error)
-                });
+                analyze(1, |_| (t, u), |issue| severity = Some(issue.error));
                 assert_eq!(severity, expected);
             }
         }
@@ -129,9 +163,11 @@ mod tests {
         let tri = [DVec3::ZERO, DVec3::X, DVec3::Y];
         let mut out = vec![];
         analyze(
-            [1., 1., 1., 2., 3.]
-                .into_iter()
-                .map(|s| (tri, [DVec2::ZERO, DVec2::X * s, DVec2::Y * s])),
+            5,
+            |i| {
+                let s = [1., 1., 1., 2., 3.][i];
+                (tri, [DVec2::ZERO, DVec2::X * s, DVec2::Y * s])
+            },
             |i| out.push((i.kind, i.triangle, i.error)),
         );
         assert_eq!(out, vec![("uv_density", 3, false), ("uv_density", 4, true)]);
