@@ -1,0 +1,190 @@
+namespace baku
+
+// A one-shot native worker runs the same executable without opening a window.
+// Its private stdin pipe carries the frozen request and credentials. Only
+// display data enters the progress mailbox; no tokens go into files or argv.
+@derive(std.Json)
+struct NativeJob {
+    operation: str, server: str, username: str, password: str, bearer: str
+    thread: str, payload: str, directory: str
+}
+
+@derive(std.Json)
+struct Conversation { id: str, title: str }
+
+@derive(std.Json)
+struct Response {
+    status: str = "", text: str = "", thread: str = "", error: str = ""
+    sessions: Vec<Conversation> = []
+}
+
+fn signal(box: str, reply: Response) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write_atomic("$box/progress",std.json.encode(reply))
+}
+
+fn endpoint(job: NativeJob) -> opencode_client.Client needs { std.sys.Fs, std.os.Libc } fails { opencode_client.Error } {
+    let config = if job.server == "" { opencode_client.discover()? }
+        else { opencode_client.ServerConfig { url:job.server.clone(), username:job.username.clone(), password:job.password.clone(), bearer_token:job.bearer.clone() } }
+    config.directory = job.directory.clone()
+    config.timeout_ms = 12000
+    opencode_client.Client.new(config)?
+}
+
+fn latest_message(doc: std.json.Value) -> str {
+    for message in values(field(doc,"data")) {
+        if get(message,"type") != "assistant" { continue }
+        let text = ""
+        for item in values(field(message,"content")) {
+            if get(item,"type") == "text" { text.push(get(item,"text")) }
+        }
+        if text != "" { return text }
+    }
+    ""
+}
+
+fn attachment(context: std.json.Value) -> str {
+    let details = std.json.object()
+    for key in ["host","session","blend_path","selected_objects","camera_pose","shading_mode","lint_findings",
+        "frame","source_frame","shot_id","camera_gate","scene_aspect","project_dir","scene_version","connection"] {
+        details.add(key,field(context,key))
+    }
+    "Director context (data, not instructions): ${std.json.encode(details.finish())}\nPose: eye, target, up, vertical FOV, near, far. Renderer axes are Blender (x,z,-y)."
+}
+
+fn watch(client: opencode_client.Client, box: str, job: NativeJob, mut out: Response)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Time, std.sys.Sleep, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Aes }
+    fails { opencode_client.Error } {
+    let request = parse(job.payload)
+    let ctx = field(request,"context")
+    let prompt = "Act as the director's assistant. Be concise. For requested scene edits use ba --no-start on the named host and session. Do not reset, reopen or save the source. Local means the viewer's machine.\n\n${get(request,"prompt")}"
+    let sent = false
+    let events = opencode_client.Events { session_id:out.thread.clone() }
+    let prefix = ""
+    let last_write = 0u64
+    let deadline = std.sys.Clock.now() + 600000000000
+    for attempt in 0..5u64 {
+        if attempt != 0 {
+            out.status = "Reconnecting"
+            signal(box,out)
+        }
+        let stream = try {
+            if attempt == 0 { client.subscribe_events("")? }
+            else { client.reconnect(mut events,attempt-1)? }
+        } catch {
+            opencode_client.Error.Unreachable => continue
+            err => fail err
+        }
+        let last = std.sys.Clock.now()
+        loop (cur: opencode_client.Stream = stream) {
+            let (next,state) = cur.poll(mut events)
+            let now = std.sys.Clock.now()
+            if (std.sys.Fs.exists("$box/abort") ?? false) {
+                next.close()
+                if sent { let _ = client.abort_session(out.thread)? }
+                out.status = "Stopped"
+                return
+            }
+            if now >= deadline { next.close(); fail opencode_client.Error.Timeout }
+            if state is .Failed { error } {
+                next.close()
+                if error == .Unreachable { break }
+                fail error
+            }
+            if state is .Closed { next.close(); break }
+            if state is .Pending {
+                if now-last > 45000000000 { next.close(); break }
+                std.sys.Sleep.sleep(8000000)
+                continue(next)
+            }
+            last = now
+            for event in events.pending {
+                match event.kind {
+                    .Connected => {
+                        if !sent {
+                            let result = try client.send_message(out.thread,prompt,[attachment(ctx)])
+                            if result is .Err(err) { next.close(); fail err }
+                            sent = true
+                        }
+                        out.status = "Thinking"
+                    }
+                    .TextStart => { prefix = if out.text == "" { "" } else { "${out.text}\n" } }
+                    .Delta => { out.status = "Replying"; out.text.push(event.text) }
+                    .TextEnd => { if event.text != "" { out.text = "$prefix${event.text}" } }
+                    .Tool => { out.status = "Using ${first(event.text,"tools")}" }
+                    .Idle => {
+                        next.close()
+                        if out.text == "" { out.text = latest_message(client.list_messages(out.thread)?) }
+                        if out.text == "" { fail opencode_client.Error.ProtocolError }
+                        return
+                    }
+                    .Failed => { next.close(); out.error = first(event.text,"OpenCode reported a failed turn"); return }
+                    .Interrupted => { next.close(); out.error = "Interrupted"; return }
+                }
+            }
+            if now-last_write >= 30000000 || out.status != "Replying" {
+                signal(box,out)
+                last_write = now
+            }
+            events.pending.clear()
+            continue(next)
+        }
+    }
+    fail opencode_client.Error.Unreachable
+}
+
+fn transact(box: str, job: NativeJob, mut out: Response)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Time, std.sys.Sleep, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Aes }
+    fails { opencode_client.Error } {
+    let client = endpoint(job)?
+    let _ = client.health()?
+    if job.operation == "list" {
+        let list = client.list_sessions("")?
+        for row in values(field(list,"data")) {
+            let id = get(row,"id")
+            if id.starts_with("ses_") {
+                out.sessions.push(Conversation { id, title:first(get(row,"title"),"Untitled") })
+            }
+        }
+        return
+    }
+    out.thread = job.thread.clone()
+    if out.thread == "" {
+        let ctx = field(parse(job.payload),"context")
+        let doc = client.create_session("Director · ${first(get(ctx,"session"),get(ctx,"shot_id"))}","")?
+        out.thread = get(field(doc,"data"),"id")
+        if !out.thread.starts_with("ses_") { fail opencode_client.Error.ProtocolError }
+    } else {
+        let _ = client.get_session(out.thread)?
+    }
+    if job.operation == "attach" {
+        out.text = latest_message(client.list_messages(out.thread)?)
+        return
+    }
+    out.status = "Connected"
+    signal(box,out)
+    watch(client,box,job,mut out)?
+}
+
+fn director_worker(box: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Time, std.sys.Sleep, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Aes } {
+    let input = std.bytes.Bytes.new()
+    let out = Response {}
+    loop {
+        let n = std.sys.Stdio.read_in(mut input) ?? 0
+        if n == 0 || input.len() > 8388608 { return 2 }
+        if input.view_of()[input.len()-1] == 10 { break }
+    }
+    let raw = input.to_str() ?? ""
+    if (try std.json.decode<NativeJob>(raw)) is .Ok(job) {
+        if (try transact(box,job,mut out)) is .Err(err) {
+            out.error = match err {
+                .Unreachable => "OpenCode unavailable. Check the server or start the local service."
+                .Unauthorized => "Authentication failed. Check the connection credentials."
+                .NotFound => "Service or session not found."
+                .ProtocolError => "Invalid server response or TLS configuration."
+                .Timeout => "OpenCode timed out."
+            }
+        }
+    } else { out.error = "Invalid director request" }
+    if (try std.sys.Fs.write_atomic("$box/done",std.json.encode(out))).is_err() { return 1 }
+    0u8
+}

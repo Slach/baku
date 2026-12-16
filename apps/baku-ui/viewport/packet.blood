@@ -3,7 +3,7 @@ namespace engine
 // The worker publishes world-space triangles in metres, +Y up, -Z forward.
 // Bounds are min xyz, max xyz. Each part is one object/material batch.
 @derive(std.Json)
-pub struct Part { name: str, color: Vec<f32>, bounds: Vec<f32>, count: u64 }
+pub struct Part { name: str, color: Vec<f32>, bounds: Vec<f32>, count: u64, reuse: bool = false }
 @derive(std.Json)
 pub struct Packet {
     parts: Vec<Part> = [], bounds: Vec<f32> = [], objects: Vec<str> = []
@@ -15,7 +15,11 @@ pub struct Packet {
 pub struct Rig {
     x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0
     yaw: f32 = 0.46, pitch: f32 = 0.32, distance: f32 = 8.0, radius: f32 = 1.0
-    gate: bool = false, fov: f32 = 0.76
+    gate: bool = false, fov: f32 = 0.76, canvas: f32 = 0.0
+}
+
+pub fn Rig.aspect(c: Rig, p: Packet) -> f32 {
+    if c.gate || c.canvas <= 0.0 { p.aspect } else { c.canvas }
 }
 
 pub fn Rig.fit(mut c: Rig, bounds: Vec<f32>, aspect: f32) {

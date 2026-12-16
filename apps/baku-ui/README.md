@@ -34,6 +34,7 @@ target/baku-ui /absolute/path/to/film --session my-session
 See [PROPERTIES.md](PROPERTIES.md) for the seeded Tear suite, fault proofs,
 replay instructions and native smoke check. The suite needs `ba` on PATH.
 
+Sync also stages the native HTTP/TLS dependencies with `scripts/sync-client.sh`.
 Sync exports `pkg/ui` from a local Blood checkout at `$BLOOD_REPO` (default
 `~/work/blood`). It replaces ignored `pkg/`
 and applies `scripts/haunt.diff` there. The small adapter separates native
@@ -60,9 +61,10 @@ target/baku-ui --session my-session
 target/baku-ui /absolute/path/to/film --scene --session my-session
 ```
 
-Start or open the named `ba` session first. The viewer uses `--no-start`;
-it does not reset, open or save a scene. From a different directory pass
-`--stream /absolute/path/to/apps/baku-ui/scripts/scene-stream.py`.
+Connecting by name uses `--no-start` and never replaces an existing scene.
+To choose a file or a running session instead, launch `target/baku-ui` without
+arguments. When running outside the app directory, supply absolute paths to
+both `--stream .../scripts/scene-stream.py` and `--studio .../scripts/studio.py`.
 The default UI-only setup uses `scripts/sync-blood-gpu.sh --portable`
 when no engine has been staged. That build retains the film monitor and
 project inventory on Linux and macOS.
@@ -72,18 +74,21 @@ project inventory on Linux and macOS.
   **A** fits the scene and **0** resets the orbit. **C** switches between
   the orbit and the active perspective camera with safe area and thirds.
 - **Clay** uses studio illumination, screen-space AO and contact shadows.
-  **Shaded + Wire** reads material base colors. Both wire modes mask out
+  **Shaded** reads material base colors. Both wire modes mask out
   triangulation diagonals using original polygon loops. **Lint** marks
   offending objects, triangle crossings and individual UV triangles when
   reported. Select a finding or an outliner row to follow it in the view.
-- **Cycles Check** requests a four-sample PNG from the session camera.
+- **Cycles** requests a four-sample PNG from the session camera.
   **Back to 3D** restores the interactive view. The preview is a still.
 - `scripts/scene-stream.py` checks the daemon PID and command counter every
   250 ms when idle. Changes trigger an evaluated mesh read, including corner
-  normals, world transforms and material slots. The worker stages binary
-  triangles before atomically publishing the manifest. A fingerprint skips
-  identical frames. Lint runs afterward; results belong to the corresponding
-  geometry digest. **Refresh** requests another sample. The worker log lives
+  normals, world transforms and material slots. The extractor walks the
+  active view layer, requiring a visible, render-enabled collection path.
+  Hidden, render-disabled, wire and bounds helpers are omitted. Meshes use
+  the evaluated pose and modifiers. The worker stages changed binary triangles
+  before atomically publishing the manifest. Unchanged slots retain their
+  picking geometry and GPU buffers. Lint runs afterward; results belong to the corresponding
+  geometry digest. The worker log lives
   under `~/.baku/viewport-<pid>-<clock>/log` while connected.
 - On Metal, Dawn renders directly into a new IOSurface for each update.
   `take_iosurface()` waits for the producer queue. `bind_external` retains
@@ -102,12 +107,84 @@ project inventory on Linux and macOS.
   These timers measure submission, not when the display scans out a frame.
   Expect `IOSurface` and `readback_bytes=0` on a sharing-capable device.
 - Haunt exposes `baku.viewport.3d`, `baku.viewport.shading.*`, and
-  `baku.viewport.{gate,cycles,orbit,frame,all,reset,refresh}`. The Hex
+  `baku.viewport.{gate,cycles}` on the floating HUD. Orbit by dragging;
+  use F, A and 0 for frame, fit and reset. The Hex
   fragment includes `shading_mode`, `camera_gate`, `camera_pose`, scene
   inventory and bounds, selection and findings. Pose is `[eye.xyz,
   target.xyz, up.xyz, vertical_fov_radians, near, far]` in renderer space
   (Blender `(x,y,z)` maps to `(x,z,-y)`). Use the same `--session NAME`
   in place of the film path when exporting a standalone recording.
+
+## Workspaces and steering
+
+Click the **BAKU** breadcrumb or press **⌘O / ⌘K**. Choose an existing
+session, a `.blend` or a film's `project.json`. **Open file…** invokes the
+macOS chooser. File opens and session discovery run in a worker. The
+switcher checks local and configured remote session registries with
+`session.ping` and remembers the last 16 opened files under the UI home.
+A `.blend` gets a new dedicated `ba` session. A film starts in Edit at
+frame zero with its own flags and review state. Pick a session to monitor
+in Scene. Switching does not shut down any daemon.
+
+```sh
+target/baku-ui --assets "$HOME/films:$HOME/models" --hosts studio,render
+target/baku-ui --session render:layout
+target/baku-ui --host render --session layout
+```
+
+`BAKU_ASSETS` is a colon-separated search path. `BAKU_HOSTS` is a
+comma-separated list of SSH aliases. The current project is also searched.
+Remote hosts need noninteractive SSH access, Python 3 and `ba` on PATH
+or in `~/.local/bin`. The viewer uses `BatchMode=yes`, `ControlMaster=auto`
+and `ControlPersist=10m` with a private control directory. The helper
+runs over the SSH channel; it needs neither the renderer nor NumPy remotely.
+It sends compressed object-local arrays by digest, updates only changed
+matrix, material and camera fields, and suppresses identical lint reports.
+The local viewer handles camera gestures without a network round trip.
+On disconnect the last frame is marked offline. Reconnecting rebuilds the
+cache from a fresh snapshot. **Cycles** alone requests a remote PNG.
+
+**Director (⌘L)** opens the right drawer and focuses the prompt. Return
+sends, Shift+Return splits a line, Up/Down revisit lines, and Escape
+restores viewport shortcuts. The [native HTTP/SSE package](packages/opencode_client/)
+runs on a dedicated invocation of the app's own executable, without a CLI
+client. A private stdin pipe carries the request, while the window consumes
+progress snapshots without blocking on the network. **Stop** interrupts the
+active turn. The scene stays interactive while tools run and text arrives.
+
+The compact connection row shows **Local** or the server host and the
+current conversation. Click to edit the endpoint, Basic credentials or
+bearer token. **Browse sessions** lists recent conversations; choosing one
+attaches it and shows its latest reply. **New session** clears the conversation
+ID and **Use Local** restores automatic discovery. **Apply** commits edits.
+The session created on the first send is reused for follow-ups.
+
+```sh
+# Discover the local service and use an existing scene:
+target/baku-ui --session layout
+# Remote OpenCode server and remote scene (independent settings):
+target/baku-ui --session render:layout --opencode-server https://studio.example
+# Continue an existing conversation:
+target/baku-ui --session layout --opencode-session ses_example
+```
+
+`--opencode-server` overrides `OPENCODE_SERVER`. For explicit servers,
+`OPENCODE_USERNAME`, `OPENCODE_PASSWORD` and `OPENCODE_BEARER_TOKEN` can
+supply starting credentials. `--opencode-directory` selects a directory
+on the OpenCode server. For local discovery the client reads the service
+registration. Credentials are not included in the transcript or scene
+context. Scene edits require the server to have access to the named daemon.
+
+Every send snapshots the host, session, blend, selection, camera, shading,
+findings, frame and shot, so subsequent clicks do not retarget a pending turn.
+
+Haunt exposes `baku.workspace`, `baku.workspace.session.<address>`,
+`baku.workspace.{blend,film}.<index>`, `baku.director`, `baku.director.prompt`,
+`baku.director.send`, `baku.director.transcript` and `baku.director.connection`.
+The connection form exposes `baku.director.server`, `baku.director.session`,
+`baku.director.credential`, `baku.director.list`, `baku.director.attach.<id>`,
+`baku.director.local`, `baku.director.new` and `baku.director.apply`. Hex records `host`,
+`session`, `connection`, drawer and director status with the scene context.
 
 ## Review
 

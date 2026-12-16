@@ -21,3 +21,6 @@ scripts/blood build baku.main -o "$out/studio"
     --frame 142 --since 6 --screenshot "$out/frame.png"
 test -s "$out/frame.png"
 echo "Native offscreen capture passed"
+python3 scripts/test-visibility.py
+python3 packages/opencode_client/mock.py scripts/blood test packages/opencode_client/client_tests.blood \
+    --engine native --timeout 100 --show-output

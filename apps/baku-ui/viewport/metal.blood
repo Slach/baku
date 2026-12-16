@@ -88,31 +88,55 @@ pub fn Monitor.fallback(mut m: Monitor, w: u64, h: u64) -> bool needs { engine.g
 fn replace_bank(mut m: Monitor, p: Packet, bytes: [u8]) needs { engine.gpu.Dawn } fails { GpuError } {
     if m.apps.len() == 0 { open_monitor(mut m)? }
     let total = 0u64
-    for part in p.parts {
-        if part.count % 3 != 0 || part.count > bytes.len / 32 || part.color.len() != 3 || part.bounds.len() != 6 { fail GpuError { stage: .Buffer } }
-        total += part.count
+    for i in 0..p.parts.len() {
+        let part = p.parts[i]
+        if part.count % 3 != 0 || part.color.len() != 3 || part.bounds.len() != 6 { fail GpuError { stage: .Buffer } }
+        if part.reuse {
+            if i >= m.bank.len() || m.bank[i].vertex_count() != part.count { fail GpuError { stage: .Buffer } }
+        } else {
+            if part.count > bytes.len/32 { fail GpuError { stage: .Buffer } }
+            total += part.count
+        }
     }
     if total * 32 != bytes.len { fail GpuError { stage: .Buffer } }
     let start = 0u64
     let old = m.apps[0].renderer.meshes.len()
-    let bank: Vec<Mesh> = []
-    for part in p.parts {
+    let changed: Vec<Mesh> = []
+    let next: Vec<GpuMesh> = []
+    errdefer {
+        while m.apps[0].renderer.meshes.len() > old {
+            if (try m.apps[0].renderer.meshes.pop()) is .Ok(g) {
+                engine.gpu.Dawn.buffer_release(g.vertex)
+                engine.gpu.Dawn.buffer_release(g.index)
+            }
+        }
+    }
+    for i in 0..p.parts.len() {
+        let part = p.parts[i]
+        if part.reuse { next.push(m.apps[0].renderer.meshes[i]); continue }
         let mesh = Mesh.empty()
         for i in 0..part.count {
             mesh.indices.push(i.to_u32())
             for j in 0..8u64 { mesh.vertices.push(scalar32(bytes, start + j*4)) }
             start += 32
         }
-        let _ = m.apps[0].renderer.add_mesh(mesh)?
-        bank.push(move mesh)
+        let id = m.apps[0].renderer.add_mesh(mesh)?
+        next.push(m.apps[0].renderer.meshes[id.index()])
+        changed.push(move mesh)
     }
     for i in 0..old {
+        if i < p.parts.len() && p.parts[i].reuse { continue }
         let g = m.apps[0].renderer.meshes[i]
         engine.gpu.Dawn.buffer_release(g.vertex)
         engine.gpu.Dawn.buffer_release(g.index)
     }
-    let next: Vec<GpuMesh> = []
-    for i in old..m.apps[0].renderer.meshes.len() { next.push(m.apps[0].renderer.meshes[i]) }
+    let bank: Vec<Mesh> = []
+    for i in 0..p.parts.len() {
+        if i < old {
+            if (try m.bank.remove(0)) is .Ok(mesh) && p.parts[i].reuse { bank.push(move mesh) }
+        }
+        if !p.parts[i].reuse && (try changed.remove(0)) is .Ok(mesh) { bank.push(move mesh) }
+    }
     m.apps[0].renderer.meshes = move next
     m.bank = move bank
 }
@@ -185,7 +209,7 @@ fn triangle(ray: Ray, a: Vec3, b: Vec3, c: Vec3) -> f32 {
 }
 
 pub fn Monitor.pick(m: Monitor, p: Packet, c: Rig, u: f32, v: f32) -> str {
-    let .Some(view) = c.resolved(p, p.aspect*1000.0,1000.0) else { return "" }
+    let .Some(view) = c.resolved(p, c.aspect(p)*1000.0,1000.0) else { return "" }
     let ray = view.ray(u*view.viewport.width,v*view.viewport.height)
     let nearest = view.lens.far / ray.dir.dot(view.pose.forward)
     let name = ""
@@ -220,8 +244,8 @@ pub fn Rig.frame(mut c: Rig, p: Packet, name: str) {
         hi = vec3(std.f32.max(hi.x,b.x),std.f32.max(hi.y,b.y),std.f32.max(hi.z,b.z))
         found = true
     }
-    if !found { c.fit(p.bounds,p.aspect); return }
-    c.fit([lo.x,lo.y,lo.z,hi.x,hi.y,hi.z],p.aspect)
+    if !found { c.fit(p.bounds,c.aspect(p)); return }
+    c.fit([lo.x,lo.y,lo.z,hi.x,hi.y,hi.z],c.aspect(p))
     let cam = c.orbiter()
     let .Some(v) = cam.resolve(1.0,1.0) else { return }
     let scale = 1.08 / std.f32.tan(c.fov*0.5)
@@ -231,7 +255,7 @@ pub fn Rig.frame(mut c: Rig, p: Packet, name: str) {
         for i in 0..8u64 {
             let b = part.bounds
             let point = vec3(b[(i%2)*3],b[1+((i/2)%2)*3],b[2+(i/4)*3]).sub(cam.target)
-            let x = std.f32.abs(point.dot(v.pose.right)) / p.aspect
+            let x = std.f32.abs(point.dot(v.pose.right)) / c.aspect(p)
             let y = std.f32.abs(point.dot(v.pose.up))
             distance = std.f32.max(distance,std.f32.max(x,y)*scale - point.dot(v.pose.forward))
         }

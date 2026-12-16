@@ -5,14 +5,16 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
+import zlib
+
+from session_link import Session
 
 import numpy as np
 
 # Right-handed Blender Z up -> renderer Y up
 BASIS = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]])
-EVALUATE = Path(__file__).with_name("evaluate.js").resolve()
+
 
 
 def bounds(points):
@@ -68,19 +70,32 @@ def crossings(a, b):
             yield np.stack((p[row, np.nanargmin(values, 1)], p[row, np.nanargmax(values, 1)]), 1)
 
 
-def convert(root, output):
-    meta = json.loads((root/"scene.json").read_text())
+def convert(meta, raw, output, cache):
     pose = []
     if "frustum" in meta:
         matrix = BASIS @ np.asarray(meta["transform"])[:3]
         eye = matrix[:, 3]
         pose = [*eye, *(eye-matrix[:, 2]), *matrix[:, 1], *meta["frustum"]]
     packet = {k: meta[k] for k in ("aspect", "camera", "lens", "blend", "frame")}
-    parts, geometry = [], {}
-    raw = b"".join((root/f"part{i}").read_bytes() for i in range(meta["chunks"]))
+    parts, geometry, fresh = [], {}, {}
     offset = 0
     with output.open("wb") as fd:
         for obj in meta["meshes"]:
+            # Only reuse a slot with identical evaluated geometry and world transform.
+            # Its CPU picking mesh and Metal buffers stay resident across revisions.
+            first = len(parts)
+            end = offset + 4*sum(obj["sizes"])
+            signature = hashlib.sha256(memoryview(raw)[offset:end]).digest()
+            key = (signature, obj["matrix"], obj["sizes"], first)
+            entry = cache.get(obj["name"])
+            if entry and key == entry[0]:
+                offset = end
+                for slot, part in entry[1]:
+                    color = obj["colors"][slot] if 0 <= slot < len(obj["colors"]) else [.55]*3
+                    parts.append(dict(part, color=color, reuse=True))
+                geometry[obj["name"]] = entry[2]
+                fresh[obj["name"]] = entry
+                continue
             arrays = []
             for i, size in enumerate(obj["sizes"]):
                 arrays.append(np.frombuffer(raw, "<f4" if i in (0, 6) else "<i4", size, offset))
@@ -103,15 +118,18 @@ def convert(root, output):
             stream[:, :, 7] = mask[:, None]*2
             stream[:, 1, 7] += 1
             geometry[obj["name"]] = xyz[vertices]
+            batches = []
             for slot in np.unique(mats[polygons]):
                 group = stream[mats[polygons] == slot]
                 color = obj["colors"][slot] if 0 <= slot < len(obj["colors"]) else [.55]*3
                 parts.append(dict(name=obj["name"], bounds=bounds(group[:, :, :3]),
-                                  color=color, count=len(group)*3))
+                                  color=color, count=len(group)*3, reuse=False))
+                batches.append((int(slot), parts[-1]))
                 group.tofile(fd)
+            fresh[obj["name"]] = (key, batches, geometry[obj["name"]])
     boxes = [p["bounds"] for p in parts]
     return dict(**packet, pose=pose, parts=parts, objects=list(geometry), zones=[],
-                bounds=bounds(np.asarray(boxes)) if boxes else []), geometry
+                bounds=bounds(np.asarray(boxes)) if boxes else []), geometry, fresh
 
 
 def evidence(geometry, report):
@@ -130,12 +148,11 @@ def evidence(geometry, report):
 
 
 def serve(session, mailbox, parent):
-    def ba(*args):
-        proc = subprocess.run(["ba", "--no-start", "--session", session, *args],
-                              capture_output=True, text=True, timeout=120)
-        if proc.returncode:
-            raise RuntimeError(proc.stderr or proc.stdout)
-        return json.loads(proc.stdout)
+    try:
+        link = Session(session)
+    except ValueError as exc:
+        (mailbox/"error").write_text(str(exc))
+        return
 
     def publish(name, value):
         tmp = mailbox/(name+".tmp")
@@ -143,6 +160,8 @@ def serve(session, mailbox, parent):
         tmp.replace(mailbox/name)
 
     expected, digest, aspect = None, None, 1.5
+    cache = {}
+    lint_due = None
     while mailbox.is_dir() and not (mailbox/"stop").exists():
         try:
             os.kill(parent, 0)
@@ -153,43 +172,47 @@ def serve(session, mailbox, parent):
                 token = (mailbox/"cycles").read_text()
                 (mailbox/"cycles").unlink()
                 path = mailbox/f"{int(token)}.png"
-                ba("render.frame", "--json", json.dumps(dict(
+                link.cycles(path, dict(
                     engine="CYCLES", width=960, height=min(1440, max(4, round(960/aspect))),
-                    percentage=100, samples=4, path=str(path), file_format="PNG", attach="none")))
+                    percentage=100, samples=4, file_format="PNG", attach="none"))
                 publish("preview", dict(token=token, path=str(path)))
             if not (mailbox/"ready").exists():
-                info = ba("session.info")
-                serial = info["pid"], info["command_count"]
+                serial = link.info()
                 force = (mailbox/"refresh").exists()
                 if serial != expected or force:
                     (mailbox/"refresh").unlink(missing_ok=True)
-                    with tempfile.TemporaryDirectory(dir=mailbox) as tmp:
-                        ba("script", str(EVALUATE), "--root", tmp)
-                        output = mailbox/"vertices"
-                        packet, geometry = convert(Path(tmp), output)
+                    output = mailbox/"vertices"
+                    meta, raw = link.mesh()
+                    fingerprint = hashlib.sha256(raw)
+                    fingerprint.update(json.dumps(meta).encode())
+                    key = fingerprint.hexdigest()
+                    if force or digest != key:
+                        packet, geometry, cache = convert(meta, raw, output, {} if force else cache)
                         aspect = packet["aspect"]
-                        fingerprint = hashlib.sha256(output.read_bytes())
-                        fingerprint.update(json.dumps(packet).encode())
-                        key = fingerprint.hexdigest()
-                        if force or digest != key:
-                            # Never hold an interactive update hostage to a BVH lint sweep.
-                            publish("ready", dict(packet=packet, key=key))
-                            digest = key
-                    report = ba("lint", "--include-static")
+                        publish("ready", dict(packet=packet, key=key, base="" if force else digest or ""))
+                        digest = key
+                    # On dense sets lint can monopolize Blender for seconds.
+                    # Coalesce bursts; the next agent command takes priority.
+                    lint_due = time.monotonic() + (1.25 if len(raw) > 16*1024*1024 else 0)
+                    del raw
+                    expected = serial[0], serial[1]+2
+                    continue
+                expected = serial[0], serial[1]+1
+                if lint_due is not None and time.monotonic() >= lint_due:
+                    report = link.lint()
                     report["findings"].sort(key=lambda h: h.get("kind") != "clipping")
-                    after = ba("session.info")
-                    # A command concurrent with evaluation invalidates the evidence.
-                    # Re-evaluate immediately rather than acknowledging the other editor.
-                    if (after["pid"], after["command_count"]) != (serial[0], serial[1]+3):
+                    if link.info() != (serial[0], serial[1]+2):
+                        # An intervening command invalidates this lint sweep.
                         expected = None
                         continue
-                    publish("evidence", dict(key=key, lint=report, zones=evidence(geometry, report)))
-                    expected = serial[0], serial[1]+4
-                    del geometry
-                    continue
-                else:
-                    expected = serial[0], serial[1]+1
-        except (OSError, RuntimeError, ValueError, IndexError, KeyError, subprocess.TimeoutExpired) as error:
+                    publish("evidence", dict(key=digest, lint=report, zones=evidence(geometry, report)))
+                    expected = serial[0], serial[1]+3
+                    lint_due = None
+        except (OSError, RuntimeError, ValueError, IndexError, KeyError, zlib.error, subprocess.TimeoutExpired) as error:
+            link.close()
+            lint_due = None
+            cache = {}
+            digest = None
             print(error, file=sys.stderr, flush=True)
             if mailbox.exists():
                 publish("error", str(error)[:512])
@@ -201,6 +224,7 @@ def serve(session, mailbox, parent):
             if any((mailbox/name).exists() for name in ("cycles", "refresh", "stop")):
                 break
             time.sleep(min(.05, max(0, deadline-time.monotonic())))
+    link.close()
     for name in ("vertices", "ready", "evidence", "preview", "stop", "error", "cycles", "refresh"):
         (mailbox/name).unlink(missing_ok=True)
     log = mailbox/"log"

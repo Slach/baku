@@ -2,6 +2,7 @@ namespace baku
 
 pub struct SceneView {
     packet: engine.Packet = engine.Packet {}, rig: engine.Rig = engine.Rig {}
+    offline: bool = false
     max_width: u64 = 1280, presented: u64 = 0
     shading: u64 = 0, version: u64 = 0, dirty: bool = false
     surface: ViewportSurface = ViewportSurface {}, preview: ViewportSurface = ViewportSurface {}
@@ -12,6 +13,13 @@ pub struct SceneView {
 }
 
 fn live_view(s: Studio) -> bool { s.scene && s.vp.session != "" && s.vp.session == s.live.session }
+
+fn connection(s: Studio) -> str {
+    if !live_view(s) { return "detached" }
+    if s.vp.offline { return "offline" }
+    if s.vp.version == 0 { return "connecting" }
+    "live"
+}
 
 fn shading(vp: SceneView) -> str {
     if vp.cycles && !vp.preview.image.is_none() { return "cycles" }
@@ -56,23 +64,41 @@ fn scene_action(mut s: Studio, action: str) {
         "orbit" => s.vp.rig.drag(0.08,0.0,false)
         "frame" => frame_scene(mut s,true)
         "all" => frame_scene(mut s,false)
-        "reset" => { s.vp.rig = engine.Rig {}; frame_scene(mut s,false) }
+        "reset" => { s.vp.rig = engine.Rig { canvas:s.vp.rig.canvas }; frame_scene(mut s,false) }
         "refresh" => { s.vp.refresh = true }
         _ => ()
     }
 }
 
-fn scene_input(mut s: Studio, gpu: engine.Monitor, input: ui.slab.Input, mods: u32, width: f32, height: f32) -> bool {
+// The HUD shares the viewport's bounds, but owns only its actual controls.
+fn over_hud(w: ui.slab.Window<Msg>, x: f32, y: f32) -> bool {
+    for n in w.a11y.curr.nodes {
+        if !(n.role is .Button) { continue }
+        let .Some(ix) = w.slab.v.decl.find(n.id) else { continue }
+        if !w.slab.shown.style[ix.to_u64()].overlay { continue }
+        let r = w.slab.shown.presented[ix.to_u64()]
+        if x >= r.x && x < r.right() && y >= r.y && y < r.bottom() { return true }
+    }
+    false
+}
+
+fn canvas_rect(w: f32, h: f32, aspect: f32, fit: bool) -> ui.Rect {
+    if !fit { return ui.Rect.new(0.0,0.0,w,h) }
+    let iw = std.num.min(w,h*aspect).floor()
+    let ih = (iw/aspect).floor()
+    ui.Rect.new(((w-iw)*0.5).floor(),((h-ih)*0.5).floor(),iw,ih)
+}
+
+fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, input: ui.slab.Input, mods: u32, width: f32, height: f32) -> bool {
     if !live_view(s) || s.vp.cycles || s.vp.version == 0 { return false }
-    let w = width - SIDE - 1.0
-    let h = height - HEADER - 1.0 - MONITOR_HEAD - TRANSPORT
-    let iw = std.num.min(w - 2.0*MATTE,(h - 2.0*MATTE)*s.vp.surface.aspect).floor()
-    let ih = (iw / s.vp.surface.aspect).floor()
-    let left = ((w-iw)*0.5).floor()
-    let top = HEADER + 1.0 + MONITOR_HEAD + ((h-ih)*0.5).floor()
+    let area = canvas_rect(width-SIDE-s.kit.hair,height-HEADER-s.kit.hair,s.vp.surface.aspect,s.vp.rig.gate)
+    let iw = area.w
+    let ih = area.h
+    let left = area.x
+    let top = HEADER+s.kit.hair+area.y
     match input {
         .Down { x,y } => {
-            s.vp.held = x >= left && x < left+iw && y >= top && y < top+ih
+            s.vp.held = !over_hud(window,x,y) && x >= left && x < left+iw && y >= top && y < top+ih
             s.vp.pan = (mods & 2u32) != 0
             s.vp.moved = false
             s.vp.x = x; s.vp.y = y
@@ -99,7 +125,7 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, input: ui.slab.Input, mods: u
         }
         .Cancel => { s.vp.held = false; return false }
         .Wheel { x,y,dy } | .Pan { x,y,dy } => {
-            if x < left || x >= left+iw || y < top || y >= top+ih { return false }
+            if over_hud(window,x,y) || x < left || x >= left+iw || y < top || y >= top+ih { return false }
             s.vp.rig.dolly(dy / 40.0)
         }
         _ => return false
@@ -110,34 +136,45 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, input: ui.slab.Input, mods: u
 
 fn switch_shade(i: u64) -> Msg { Msg.Shade { i } }
 
-fn scene_head(s: Studio, mut v: ui.slab.View<Msg>) {
-    let row = v.aligned("studio",.Fill,.Fixed(MONITOR_HEAD),8.0,.Center)
-    v.pad(ui.slab.Insets.xy(12.0,0.0))
-    let labels = ["Clay","Shaded + Wire","Wireframe","Lint"]
+fn scene_canvas(s: Studio, mut v: ui.slab.View<Msg>, width: f32, height: f32) {
+    let k = s.kit
+    let preview = s.vp.cycles && !s.vp.preview.image.is_none()
+    let picture = if preview { s.vp.preview } else { s.vp.surface }
+    let frame = canvas_rect(width,height,picture.aspect,preview || s.vp.rig.gate)
+    let stack = v.stack("canvas",.Fill,.Fill)
+    paint(mut v,DEEP,0.0)
+    ax(mut v,"viewport.3d","3D scene","3d session=${s.live.session} connection=${connection(s)} mode=${shading(s.vp)} selected=${s.object} objects=${s.vp.packet.objects.len()} revision=${s.vp.version} pose=${std.json.encode(scene_pose(s.vp))} findings=${std.json.encode(s.findings)}")
+    let image = v.col("monitor",.Fill,.Fill,0.0)
+    if !picture.image.is_none() {
+        v.pad(ui.slab.Insets { left:frame.x,top:frame.y,right:0.0,bottom:0.0 })
+        v.image("picture",ui.slab.Size { w:frame.w,h:frame.h },picture.image)
+        v.decorative()
+    } else {
+        v.spacer("above",.Fill,.Fill)
+        label_at(mut v,"waiting",if s.vp.offline { "Reconnecting…" } else { "Connecting…" },0.0,22.0,13.0,MEDIUM,MUTED,.Center)
+        v.spacer("below",.Fill,.Fill)
+    }
+    v.end(move image)
+
+    let hud = v.col("hud",.Fill,.Fill,0.0)
+    v.style(ui.slab.Style { overlay:true,pad:ui.slab.Insets.all(14.0) })
+    let row = v.aligned("tools",.Fill,.Fixed(30.0),7.0,.Center)
     let values: Vec<str> = []
     for i in 0..4u64 { values.push("selected=${s.vp.shading == i}") }
-    segments(mut v,s.kit,"viewport.shading",["clay","shaded_wire","wireframe","lint"],values,labels,s.vp.shading,416.0,BASE,switch_shade)
+    segments(mut v,k,"viewport.shading",["clay","shaded_wire","wireframe","lint"],values,["Clay","Shaded","Wire","Lint"],s.vp.shading,292.0,BASE,switch_shade)
     v.spacer("space",.Fill,.Fill)
-    button(mut v,s.kit,Btn { key: "viewport.gate", label: "Camera  C", symbol: "video", selected: s.vp.rig.gate, value: "gate=${s.vp.rig.gate}" },.View { action: "gate" })
-    button(mut v,s.kit,Btn { key: "viewport.cycles", label: if s.vp.cycles { "Back to 3D" } else { "Cycles Check" }, symbol: "sparkles", tone: Tone.Primary },.View { action: "cycles" })
+    button(mut v,k,Btn { key:"viewport.gate", label:"Camera", symbol:"video", selected:s.vp.rig.gate, value:"C · gate=${s.vp.rig.gate}", round:true,glass:true },.View { action:"gate" })
+    button(mut v,k,Btn { key:"viewport.cycles", label:if s.vp.cycles { "Back to 3D" } else { "Cycles" }, value:"Lighting and material check", symbol:"sparkles",round:true,glass:true },.View { action:"cycles" })
     v.end(move row)
-}
-
-fn scene_foot(s: Studio, mut v: ui.slab.View<Msg>) {
-    let row = v.aligned("navigation",.Fill,.Fixed(TRANSPORT),8.0,.Center)
-    v.pad(ui.slab.Insets.xy(12.0,0.0))
-    let labels = ["Orbit","Frame  F","All  A","Reset  0","Refresh"]
-    let actions = ["orbit","frame","all","reset","refresh"]
-    for i in 0..actions.len() {
-        button(mut v,s.kit,Btn { key: "viewport.${actions[i]}", label: labels[i].clone(), height: 26.0 }, .View { action: actions[i].clone() })
+    v.spacer("clear",.Fill,.Fill)
+    if (s.vp.cycles && !preview) || s.status != "" {
+        let note = v.aligned("notice",.Hug,.Fixed(26.0),0.0,.Center)
+        v.style(ui.slab.Style { fill_color:.Some(ui.Color.srgb(18,18,20,0.94)),corners:.Capsule,pad:ui.slab.Insets.xy(12.0,0.0) })
+        word(mut v,"message",if s.vp.cycles && !preview { "Rendering Cycles…" } else { short(s.status,42) },11.5,MEDIUM,TEXT)
+        v.end(move note)
     }
-    v.spacer("gap",.Fill,.Fill)
-    let status = if s.vp.cycles && s.vp.preview.image.is_none() { "Rendering Cycles…" }
-        else if s.status != "" { short(s.status,34) }
-        else if s.vp.version == 0 { "Connecting…" }
-        else { "Drag to orbit   ·   Shift to pan   ·   Scroll to zoom" }
-    word(mut v,"hint",status,11.5,MEDIUM,MUTED)
-    v.end(move row)
+    v.end(move hud)
+    v.end(move stack)
 }
 
 fn stop_stream(vp: SceneView) needs { std.sys.Fs } {
@@ -146,7 +183,7 @@ fn stop_stream(vp: SceneView) needs { std.sys.Fs } {
 
 fn connect(mut s: Studio, home: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     stop_stream(s.vp)
-    if s.vp.session != "" {
+    if s.vp.session != "" && !s.desk.detached {
         s.object = ""
         s.finding = NONE
         s.linted = false
@@ -180,6 +217,7 @@ fn adopt_scene(mut s: Studio, move p: engine.Packet, lint: std.json.Value) {
     s.vp.packet = move p
     if first { frame_scene(mut s,false) }
     if s.vp.packet.pose.len() != 12 { s.vp.rig.gate = false }
+    s.vp.offline = false
     s.vp.version += 1
     s.vp.dirty = true
     lint_report(mut s,lint)
@@ -224,16 +262,19 @@ fn update_scene(mut s: Studio, mut gpu: engine.Monitor, mut sh: ui.WindowShell) 
     if std.sys.Fs.exists("$box/error") ?? false {
         let _ = try std.sys.Fs.remove("$box/error")
         s.vp.cycles = false
+        s.vp.offline = true
+        s.event = "scene_disconnect"
         s.status = "Session unavailable · retrying"
         changed = true
     }
     if std.sys.Fs.exists("$box/ready") ?? false {
         let doc = read("$box/ready")
-        if (try std.json.decode<engine.Packet>(std.json.encode(field(doc,"packet")))) is .Ok(p) &&
+        let base = get(doc,"base")
+        if (base == "" || base == s.vp.key) && (try std.json.decode<engine.Packet>(std.json.encode(field(doc,"packet")))) is .Ok(p) &&
             (try std.sys.Fs.read("$box/vertices")) is .Ok(data) && gpu.upload(p,data.view_of()) {
             s.vp.key = get(doc,"key")
             adopt_scene(mut s,move p,.Null)
-        } else { s.status = "Invalid scene update" }
+        } else { s.status = "Invalid scene update"; s.vp.refresh = true }
         let _ = try std.sys.Fs.remove("$box/ready")
         changed = true
     }
@@ -263,8 +304,9 @@ fn update_scene(mut s: Studio, mut gpu: engine.Monitor, mut sh: ui.WindowShell) 
         let _ = try std.sys.Fs.remove("$box/preview")
     }
     if s.vp.dirty && s.vp.version > 0 {
-        let w = std.num.clamp((960.0*s.vp.packet.aspect).to_u64(),1u64,s.vp.max_width)
-        let h = std.num.clamp((w.to_f32()/s.vp.packet.aspect + 0.5).to_u64(),1u64,960u64)
+        let aspect = s.vp.rig.aspect(s.vp.packet)
+        let w = std.num.clamp((960.0*aspect).to_u64(),1u64,s.vp.max_width)
+        let h = std.num.clamp((w.to_f32()/aspect + 0.5).to_u64(),1u64,960u64)
         if present_scene(s,mut gpu,mut sh,w,h) {
             s.vp.presented += 1
             s.vp.surface = ViewportSurface { image: ui.ImageId.external(SCENE_SLOT), aspect: w.to_f32()/h.to_f32() }

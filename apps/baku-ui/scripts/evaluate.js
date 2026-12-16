@@ -43,8 +43,20 @@ function append(array) {
     }
   }
 }
-for (const source of scene.objects) {
-  if (source.type !== 'MESH' || source.hide_viewport || source.hide_get()) continue
+// Intersect the active view layer with renderable collection paths. A mesh
+// linked into multiple collections survives if at least one path is visible.
+const visible = new Set()
+function visit(layer) {
+  const collection = layer.collection
+  if (layer.exclude || layer.hide_viewport || collection.hide_viewport || collection.hide_render) return
+  for (const object of collection.objects) visible.add(object.name)
+  for (const child of layer.children) visit(child)
+}
+visit(C.view_layer.layer_collection)
+for (const source of C.view_layer.objects) {
+  if (source.type !== 'MESH' || !visible.has(source.name) ||
+      source.hide_viewport || source.hide_render || !source.visible_get() ||
+      source.display_type === 'WIRE' || source.display_type === 'BOUNDS') continue
   const o = source.evaluated_get(graph), mesh = o.data
   const raw = await ba.bulk.mesh_read({object:source.name, evaluated:true})
   const t = mesh.loop_triangles

@@ -2,6 +2,9 @@ namespace baku
 
 @derive(Clone)
 pub enum Msg {
+    Attach { id: str }, SecretEdit { change: ui.FieldChange }, UserEdit { change: ui.FieldChange }, AbortTurn
+    Connection { action: str }, ServerEdit { change: ui.FieldChange }, ThreadEdit { change: ui.FieldChange }
+    Drawer { panel: u64 }, Destination { kind: str, path: str }, Prompt { change: ui.FieldChange }, Send
     View { action: str }, Shade { i: u64 }
     Play, Previous, Next, Back, Forward, In, Out, Fit, Ruler, Flag, Copy, Build, Cancel, Disarm, Lint, Analyze
     Confirm { deadline: u64 }, Compare, Reviewed, Reveal, Changes
@@ -32,6 +35,7 @@ pub struct Studio {
     project: Project, live: Live = Live {}, frame: u64 = 0, playing: bool = false
     scene: bool = false, tab: u64 = 0, stem: u64 = 0, worker: u64 = 0, object: str = ""
     span: u64 = 432, left: u64 = 0, phase: f64 = 0.0, dragging: bool = false
+    desk: Workspace = Workspace {}, chat: Chat = Chat {}
     vp: SceneView = SceneView {}
     surface: ViewportSurface = ViewportSurface {}
     flags: Vec<Flag> = [], note: ui.TextField = ui.TextField {}
@@ -119,6 +123,31 @@ impl ui.slab.App<Msg> for Studio {
         let armed = s.armed
         s.armed = 0
         match msg {
+            .Connection { action } => change_connection(mut s,action)
+            .ServerEdit { change } => {
+                if s.chat.url.apply_change(change) is .Changed {
+                    s.chat.secret.set("")
+                    s.chat.listing.clear()
+                }
+            }
+            .UserEdit { change } => { let _ = s.chat.user.apply_change(change) }
+            .SecretEdit { change } => { let _ = s.chat.secret.apply_change(change) }
+            .AbortTurn => { if s.chat.operation == "send" { s.chat.abort = true; s.chat.phase = "Stopping" } }
+            .Attach { id } => {
+                if s.chat.job == "" && s.chat.queue == "" {
+                    s.chat.resume.set(id)
+                    change_connection(mut s,"apply")
+                    if !s.chat.editing {
+                        s.chat.operation = "attach"
+                        s.chat.queue = "{}"
+                    }
+                }
+            }
+            .ThreadEdit { change } => { let _ = s.chat.resume.apply_change(change) }
+            .Drawer { panel } => panel_toggle(mut s,panel)
+            .Destination { kind,path } => choose_workspace(mut s,kind,path)
+            .Prompt { change } => { let _ = s.chat.field.apply_change(change) }
+            .Send => send_chat(mut s)
             .View { action } => scene_action(mut s,action)
             .Shade { i } => { if i < 4 { s.vp.shading = i; scene_action(mut s,"shade") } }
             .Play => {
@@ -148,6 +177,7 @@ impl ui.slab.App<Msg> for Studio {
                 } else { s.object = s.project.clips[ci].objects[i].clone(); s.event = "select_object" }
             }
             .Session { i } => {
+                s.desk.detached = false
                 s.live.session = s.live.sessions[i].clone()
                 s.live.job = ""
                 s.live.jobs.clear()

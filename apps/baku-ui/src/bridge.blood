@@ -45,6 +45,7 @@ struct Context {
     fps: f64, timecode: str, shot_id: str, take_id: str, blend_path: str, camera: Camera
     viewport_mode: str, selected_objects: Vec<str>, active_stems: Vec<str>, retake_flags: Vec<Flag>
     farm: std.json.Value, clip_id: str, source_frame: i64, selected_stem: str, requested_take: str
+    host: str, connection: str, drawer: u64, director_status: str
     session: str, job_id: str, inspector: u64, playing: bool, clip_in: u64, clip_out: u64
     lint_findings: Vec<str>, worker_id: str
     shading_mode: str, camera_pose: Vec<f32>, camera_gate: bool, scene_bounds: Vec<f32>
@@ -61,8 +62,8 @@ pub fn context(s: Studio, ts: i64) -> str {
         shading_mode: if scene { shading(s.vp) } else { "" }
         camera_pose: if scene { scene_pose(s.vp) } else { [] }
         camera_gate: scene && (s.vp.rig.gate || shading(s.vp) == "cycles")
-        scene_bounds: s.vp.packet.bounds.clone(), scene_objects: s.vp.packet.objects.clone()
-        scene_version: s.vp.version, scene_aspect: s.vp.packet.aspect
+        scene_bounds: if scene { s.vp.packet.bounds.clone() } else { [] }, scene_objects: if scene { s.vp.packet.objects.clone() } else { [] }
+        scene_version: if scene { s.vp.version } else { 0u64 }, scene_aspect: if scene { if s.vp.cycles { s.vp.packet.aspect } else { s.vp.rig.aspect(s.vp.packet) } } else { 0.0 }
         schema: "baku.ui.context/1", ts_ms: ts, event: s.event.clone(), project_dir: s.project.dir.clone()
         revision: s.project.revision, frame: s.frame, total_frames: s.project.total, fps: s.project.fps
         timecode: tc(s.frame, s.project.fps), shot_id: c.shot.clone(), take_id: c.take.clone()
@@ -72,7 +73,8 @@ pub fn context(s: Studio, ts: i64) -> str {
         viewport_mode: mode(s), selected_objects: objects, active_stems: active, retake_flags: s.flags.clone()
         farm: s.live.farm.clone(), clip_id: c.id.clone(), source_frame: if scene { s.vp.packet.frame } else { source_frame(c, s.frame) }
         selected_stem: if s.stem < s.project.stems.len() { s.project.stems[s.stem].id.clone() } else { "" }
-        requested_take: s.pending.clone(), session: s.live.session.clone(), job_id: s.live.job.clone(), inspector: s.tab
+        host:machine_of(s.live.session), connection:connection(s), drawer:s.desk.panel, director_status:s.chat.phase.clone()
+        requested_take: s.pending.clone(), session: session_of(s.live.session), job_id: s.live.job.clone(), inspector: s.tab
         playing: s.playing, clip_in: c.start, clip_out: c.end
         lint_findings: if lint_here(s) { s.findings.clone() } else { [] }
         worker_id: if s.worker < s.live.workers.len() { s.live.workers[s.worker].id.clone() } else { "" }

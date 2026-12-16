@@ -13,7 +13,7 @@ Each generated case starts a fresh Park–Miller stream from its numbered seed.
 Only disposable paths under `target/` use wall time. Every history and state
 trace creates a separate `ba edit init` store with two PNG-backed shots and
 a WAV. All edits are local. Cancel assertions inspect the actual argv at
-the dispatch boundary; no live job or session is needed. The normal path
+the dispatch boundary. The visibility regression uses its own temporary session. The normal path
 removes each disposable project after replay.
 
 ```sh
@@ -38,9 +38,10 @@ before shrinking. A smaller explanation must fail for the same reason.
 | P-UI-4 | 320 × 20 events | Pointer down/up, focus, tabs, job replacement, named keys and ASCII. An independent millisecond deadline model checks event, argv and target. Includes 3,999, 4,000 and 4,001 ms. |
 | P-UI-5 | 16 bursts × 16 frames | AX identity, monitor, atomic snapshot, complete append-only log and replayed Hex fields, including multiple writes per millisecond. Also checks every truncated prefix of project/farm fixtures, invalid input, empty cuts and missing PNGs. |
 | P-UI-6 | 128 revisions + 40 layouts; Metal adds 400 rigs and 201 picks | Reconcile selection, bounds, lint and context across deltas. Cycle every display state and audit frames. Check frustum containment, orbit limits, pan orthogonality, zoom inversion, projected hit/miss rays and nearest-face choice. |
+| P-UI-7 | 64 drawer layouts, 256 switches, a 60-key burst and one daemon fixture | Audit Workspace and Director, validate host and session identity across reconnects, isolate editing and Escape, verify queued context does not follow subsequent selections, and check active-layer visibility against evaluated geometry. |
 | M-UI-1 | 100 trials × 25 transitions | A separate director model checks frame, viewport, playback, workspace, inspector, track masks, comparison, picks, revisions, pins, acknowledgement, deadlines, dispatch and dimensions after each step. Replay uses slab Tape, presented controls, Studio messages, the host's wheel and scrub functions, real `ba` commits, external edits, farm/PNG faults and file export. |
 
-Total: **1,876 portable property cases, 601 additional Metal cases and 2,500 model transitions**,
+P-UI-1 through P-UI-6 and M-UI-1: **1,876 portable property cases, 601 additional Metal cases and 2,500 model transitions**,
 plus regressions and fault proofs. The fixed traces include 93 UI picks,
 95 external picks, 87 farm faults, 90 PNG removals, 89 file exports and
 44 complete cancellation sequences on each side of the deadline.
@@ -108,3 +109,27 @@ world bounds and inventory, captures that PID's WindowServer image, and
 compares changed pixels on each side of the viewport, excluding the UI.
 Latency is measured to the context write following the external-slot upload.
 The test shuts down its own session in a `finally` block.
+
+## Workspace, visibility and remote checks
+
+`scripts/tear.sh` also runs `scripts/test-visibility.py` on a disposable
+daemon. The fixture has a posed mesh linked through visible and hidden
+collection paths, two disabled parents, object viewport/render flags,
+local hide, WIRE and BOUNDS helpers. Both the surviving inventory and the
+evaluated vertex position are checked.
+
+For a real remote pixel and reconnect test, run
+`BAKU_TEST_HOST=render python3 scripts/test-scene.py` on macOS using a
+configured SSH alias. It creates a unique session on that host and checks
+the local Metal window. It also shuts down the test daemon, verifies the
+offline state, restarts the same name with new geometry and verifies recovery.
+
+The Director connection property checks editor layout, masked credentials,
+endpoint validation and the immutable target of an in-flight turn. The HUD
+test uses the actual compositor layers for hit-overlap auditing and verifies
+that floating controls cannot initiate camera drags. The canvas reaches the
+bottom of the window.
+
+The runner also executes the [standalone client tests](packages/opencode_client/)
+against loopback HTTP and HTTPS servers. Set `OC_TEST_LIVE=1` for the real
+local service test. The TLS fixture requires `openssl` on PATH.

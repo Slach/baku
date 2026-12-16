@@ -1,0 +1,440 @@
+namespace baku
+
+struct Chat {
+    auth: str = "", bearer: bool = false, username: str = "opencode", directory: str = ""
+    secret: ui.TextField = ui.TextField {}, user: ui.TextField = ui.TextField {}, token_mode: bool = false
+    started: u64 = 0
+    listing: Vec<Conversation> = [], operation: str = "", abort: bool = false
+    server: str = "", editing: bool = false, invalid: str = ""
+    url: ui.TextField = ui.TextField {}, resume: ui.TextField = ui.TextField {}
+    field: ui.TextField = ui.TextField {}, before: Vec<str> = [], after: Vec<str> = []
+    focus: bool = false, queue: str = "", job: str = "", thread: str = "", scope: str = ""
+    prompt: str = "", reply: str = "", phase: str = "", error: str = ""
+    history: Vec<str> = []
+}
+
+fn secret_edit(move change: ui.FieldChange) -> Msg { .SecretEdit { change:move change } }
+fn user_edit(move change: ui.FieldChange) -> Msg { .UserEdit { change:move change } }
+
+fn server_edit(move change: ui.FieldChange) -> Msg { .ServerEdit { change:move change } }
+fn thread_edit(move change: ui.FieldChange) -> Msg { .ThreadEdit { change:move change } }
+
+fn server_label(server: str) -> str {
+    if server == "" { return "Local" }
+    let parts = server.split("/")
+    if parts.len() > 2 { parts[2].clone() } else { "Invalid server" }
+}
+
+// Only an endpoint and an opaque session ID belong in the request. The
+// native worker receives auth separately over its stdin pipe.
+fn set_connection(mut c: Chat, server: str, thread: str) -> bool {
+    if server != "" && (!(server.starts_with("http://") || server.starts_with("https://")) ||
+        server_label(server) == "" || server.contains("@") || server.contains("?") || server.contains("#") || server.contains(" ")) {
+        c.invalid = "Use HTTP(S) without credentials or query"
+        return false
+    }
+    if thread != "" && (!thread.starts_with("ses_") || thread.len <= 4 || thread.contains(" ")) {
+        c.invalid = "Expected a ses_ session ID"
+        return false
+    }
+    if server != c.server || thread != c.thread {
+        c.scope = ""; c.prompt = ""; c.reply = ""; c.history.clear(); c.error = ""
+    }
+    c.invalid = ""
+    c.server = server.clone()
+    c.thread = thread.clone()
+    true
+}
+
+fn change_connection(mut s: Studio, action: str) {
+    if s.chat.job != "" || s.chat.queue != "" { return }
+    if action == "edit" {
+        s.chat.user.set(s.chat.username)
+        s.chat.secret.set("")
+        s.chat.token_mode = s.chat.bearer
+        s.chat.listing.clear()
+        s.chat.url.set(s.chat.server)
+        s.chat.resume.set(s.chat.thread)
+        s.chat.editing = true
+    } else if action == "auth" {
+        s.chat.token_mode = !s.chat.token_mode
+        s.chat.secret.set("")
+        return
+    } else if action == "list" {
+        let check = Chat {}
+        if !set_connection(mut check,s.chat.url.value.trim(),"") { s.chat.invalid = check.invalid.clone(); return }
+        s.chat.listing.clear()
+        s.chat.invalid = "Loading sessions…"
+        s.chat.operation = "list"
+        s.chat.queue = "{}"
+        return
+    } else if action == "local" {
+        s.chat.secret.set("")
+        s.chat.user.set("opencode")
+        s.chat.token_mode = false
+        s.chat.listing.clear()
+        s.chat.url.set(""); s.chat.resume.set("")
+    } else if action == "new" {
+        s.chat.resume.set("")
+    } else {
+        if action == "apply" {
+            let url = s.chat.url.value.trim().clone()
+            let thread = s.chat.resume.value.trim().clone()
+            // A conversation ID only has meaning on its original server.
+            if url != s.chat.server && thread == s.chat.thread { thread = "" }
+            let secret = connection_secret(s.chat,url)
+            if !set_connection(mut s.chat,url,thread) { return }
+            s.chat.auth = secret
+            s.chat.bearer = s.chat.token_mode
+            s.chat.username = s.chat.user.value.clone()
+        }
+        s.chat.secret.set("")
+        s.chat.editing = false
+    }
+    s.chat.invalid = ""
+    s.chat.focus = true
+    s.typing = true
+    s.event = "director.connection"
+}
+
+fn connection_secret(c: Chat, url: str) -> str {
+    if url == "" { return "" }
+    if c.secret.value != "" { return c.secret.value.clone() }
+    if url == c.server && c.token_mode == c.bearer && c.user.value == c.username { return c.auth.clone() }
+    ""
+}
+
+fn connection_row(c: Chat, k: Kit, mut v: ui.slab.View<Msg>) {
+    let host = server_label(c.server)
+    let row = v.stack("endpoint",.Fill,.Fixed(28.0))
+    hit(mut v,k,"director.connection","OpenCode connection","$host ${c.thread}",c.editing,BASE,R_MD,.Connection { action:"edit" })
+    let content = v.aligned("target",.Fill,.Fill,8.0,.Center)
+    v.decorative()
+    v.pad(ui.slab.Insets.xy(8.0,0.0))
+    word(mut v,"server",short(host,16),12.0,MEDIUM,TEXT)
+    v.spacer("gap",.Fill,.Fill)
+    let limit = if host.len > 9 { 22u64 } else { 32u64 }
+    word(mut v,"thread",if c.thread == "" { "New session" } else { short(c.thread,limit) },10.5,MONO,MUTED)
+    icon(mut v,k,"edit","slider.horizontal.3",18.0,13.0,MUTED)
+    v.end(move content)
+    v.end(move row)
+}
+
+fn connection_form(c: Chat, k: Kit, mut v: ui.slab.View<Msg>) {
+    section(mut v,"url","OPENCODE SERVER","")
+    note_field(mut v,k,"endpoint-url","baku.director.server\tLocal service or https://host:port",c.url,BASE,server_edit)
+    if c.url.value != "" {
+        let options = v.aligned("auth",.Fill,.Fixed(28.0),10.0,.Center)
+        word(mut v,"kind",if c.token_mode { "Bearer token" } else { "Basic authentication" },12.0,MEDIUM,MUTED)
+        v.spacer("gap",.Fill,.Fill)
+        button(mut v,k,Btn { key:"director.auth",label:if c.token_mode { "Use Basic" } else { "Use Bearer" },height:26.0 },.Connection { action:"auth" })
+        v.end(move options)
+        if !c.token_mode { note_field(mut v,k,"user","baku.director.username\tUsername",c.user,BASE,user_edit) }
+        let mask = ""
+        for i in 0..c.secret.value.len { mask.push("*") }
+        let masked = ui.TextField { value:mask, rev:c.secret.rev, selection:c.secret.selection }
+        note_field(mut v,k,"credential",if c.token_mode { "baku.director.credential\tBearer token" } else { "baku.director.credential\tPassword" },masked,BASE,secret_edit)
+    }
+    section(mut v,"thread","SESSION","")
+    note_field(mut v,k,"resume","baku.director.session\tses_… or leave blank to start fresh",c.resume,BASE,thread_edit)
+    if c.invalid != "" { label(mut v,"invalid",c.invalid,0.0,21.0,11.5,MEDIUM,Role.Warn.ink()) }
+    let row = v.row("presets",.Fill,.Fixed(28.0),8.0)
+    button(mut v,k,Btn { key:"director.local",label:"Use Local",fill:true },.Connection { action:"local" })
+    button(mut v,k,Btn { key:"director.new",label:"New session",fill:true },.Connection { action:"new" })
+    v.end(move row)
+    let buttons = v.row("controls",.Fill,.Fixed(28.0),8.0)
+    button(mut v,k,Btn { key:"director.cancel",label:"Cancel",tone:Tone.Ghost,fill:true },.Connection { action:"cancel" })
+    button(mut v,k,Btn { key:"director.apply",label:"Apply",tone:Tone.Primary,fill:true },.Connection { action:"apply" })
+    v.end(move buttons)
+    button(mut v,k,Btn { key:"director.list",label:"Browse sessions",symbol:"list.bullet",fill:true },.Connection { action:"list" })
+    if c.listing.len() > 0 {
+        let list = v.col("sessions",.Fill,.Hug,4.0)
+        v.spacer("inset",.Fill,.Fixed(23.0))
+        for item in c.listing {
+            button(mut v,k,Btn { key:"director.attach.${item.id}",label:short(item.title,33),value:item.id.clone(),tone:Tone.Ghost,fill:true },.Attach { id:item.id.clone() })
+        }
+        v.end(move list)
+    }
+}
+
+fn chat_edit(move change: ui.FieldChange) -> Msg { .Prompt { change: move change } }
+
+fn draft(c: Chat) -> str {
+    let lines = c.before.clone()
+    lines.push(c.field.value.clone())
+    for i in 0..c.after.len() { lines.push(c.after[c.after.len()-1-i].clone()) }
+    std.text.join(lines,"\n")
+}
+
+// Each line is edited by the native field (selection, clipboard, IME, undo).
+// Shift-Return splits at the selection; Up/Down commute lines between stacks.
+fn edit_line(mut c: Chat, action: str) {
+    let pos = c.field.selection
+    let text = c.field.value.clone()
+    if action == "split" {
+        c.before.push(text[0..pos.start()].clone())
+        c.field.set(text[pos.end()..text.len])
+        c.field.select(0,0)
+    } else if action == "down" {
+        if (try c.after.pop()) is .Ok(line) {
+            c.before.push(text.clone())
+            c.field.set(line)
+            c.field.select(pos.caret,pos.caret)
+        }
+    } else if (try c.before.pop()) is .Ok(line) {
+        if action == "join" {
+            c.field.set("$line$text")
+            c.field.select(line.len,line.len)
+        } else {
+            c.after.push(text.clone())
+            c.field.set(line)
+            c.field.select(pos.caret,pos.caret)
+        }
+    }
+    c.focus = true
+}
+
+@derive(std.Json)
+struct Steering { kind: str = "chat", prompt: str, context: std.json.Value, server: str, thread: str }
+
+fn send_chat(mut s: Studio) {
+    let prompt = draft(s.chat)
+    if s.chat.editing || prompt.trim() == "" || s.chat.job != "" || s.chat.queue != "" { return }
+    let scope = "${s.project.dir}\n${s.live.session}"
+    if s.chat.scope != "" && s.chat.scope != scope {
+        s.chat.thread = ""; s.chat.history.clear()
+    } else if s.chat.prompt != "" {
+        s.chat.history.push("${s.chat.prompt}\n${s.chat.reply}")
+        if s.chat.history.len() > 12 { let _ = try s.chat.history.remove(0) }
+    }
+    s.event = "director.send"
+    // Freeze scene identity and selection now, before the next frame or a switch.
+    let attachment = parse(context(s,s.wall_ms.to_i64()))
+    s.chat.operation = "send"
+    s.chat.queue = std.json.encode(Steering { prompt:prompt.clone(), context:attachment, server:s.chat.server.clone(), thread:s.chat.thread.clone() })
+    s.chat.scope = scope; s.chat.prompt = prompt; s.chat.reply = ""; s.chat.error = ""
+    s.chat.field.set(""); s.chat.before.clear(); s.chat.after.clear()
+    s.chat.phase = "Sending"; s.chat.focus = true
+}
+
+fn chat_tick(mut s: Studio, home: str, move active: Option<std.sys.PipeChild>) -> Option<std.sys.PipeChild>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move active {
+        .None => ()
+        .Some(worker) => {
+            let box = s.chat.job.clone()
+            if std.sys.Clock.now()-s.chat.started > 630000000000 {
+                worker.abort()
+                s.chat.job = ""; s.chat.operation = ""; s.chat.phase = ""
+                s.chat.error = "Director request timed out"
+                s.event = "director.error"
+                let _ = try std.sys.Fs.remove_tree(box)
+                return .None
+            }
+            if s.chat.abort {
+                let _ = try std.sys.Fs.write_atomic("$box/abort","")
+                s.chat.abort = false
+            }
+            let done = std.sys.Fs.exists("$box/done") ?? false
+            let path = if done { "$box/done" } else { "$box/progress" }
+            if !(std.sys.Fs.exists(path) ?? false) { return .Some(move worker) }
+            let data = read(path)
+            if s.chat.operation == "list" {
+                s.chat.listing = std.json.decode<Vec<Conversation>>(std.json.encode(field(data,"sessions"))) ?? []
+                s.chat.invalid = if s.chat.listing.len() == 0 { short(first(get(data,"error"),"No sessions found"),40) } else { "" }
+            } else {
+                s.chat.phase = if done { "" } else { get(data,"status") }
+                s.chat.reply = get(data,"text")
+                s.chat.error = get(data,"error")
+                if get(data,"thread") != "" { s.chat.thread = get(data,"thread") }
+            }
+            if !done {
+                let _ = try std.sys.Fs.remove(path)
+                s.event = "director.progress"
+                return .Some(move worker)
+            }
+            let _ = try worker.close()
+            s.chat.job = ""; s.chat.operation = ""
+            s.event = if s.chat.error == "" { "director.reply" } else { "director.error" }
+            let _ = try std.sys.Fs.remove_tree(box)
+            return .None
+        }
+    }
+    if s.chat.queue == "" { return .None }
+    let c = s.chat
+    let list = c.operation == "list"
+    let url = if list { c.url.value.trim().clone() } else { c.server.clone() }
+    let secret = if list { connection_secret(c,url) } else { c.auth.clone() }
+    let token = if list { c.token_mode } else { c.bearer }
+    let job = NativeJob { operation:c.operation.clone(), server:url, thread:c.thread.clone(),
+        username:if list { c.user.value.clone() } else { c.username.clone() },
+        password:if token { "" } else { secret.clone() }, bearer:if token { secret.clone() } else { "" },
+        payload:c.queue.clone(), directory:c.directory.clone() }
+    let box = "$home/director-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    s.chat.queue = ""
+    if (try std.sys.Fs.make_dir_all(box)).is_ok() {
+        let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
+        std.sys.arg(mut cmd,"--director-worker")
+        std.sys.arg(mut cmd,box)
+        match (try std.sys.spawn_stdin(cmd)) {
+          .Err(_) => ()
+          .Ok(worker) => {
+            let message = "${std.json.encode(job)}\n"
+            if (try worker.write_all(message)).is_ok() {
+                s.chat.job = box
+                s.chat.started = std.sys.Clock.now()
+                return .Some(move worker)
+            }
+            worker.abort()
+          }
+        }
+    }
+    s.chat.phase = ""
+    s.chat.error = "Native client unavailable"
+    s.chat.invalid = s.chat.error.clone()
+    s.event = "director.error"
+    .None
+}
+
+fn chat_input(mut s: Studio, mut w: ui.slab.Window<Msg>, input: ui.slab.Input, e: ui.HostEvent, sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    let .Key { key,mods } = input else { return false }
+    if s.desk.panel != DIRECTOR { return false }
+    let .Some(caret) = w.eph.caret else { return false }
+    if s.chat.editing {
+        if key is .Escape { change_connection(mut s,"cancel") }
+        else if key is .Enter { change_connection(mut s,"apply") }
+        else { return false }
+        w.invalidate()
+        return true
+    }
+    if w.eph.selection is .Some(sel) {
+        s.chat.field.select(sel.anchor.to_u64(),sel.head.to_u64())
+    } else if s.chat.field.selection.caret != caret.at.to_u64() || !s.chat.field.selection.empty() {
+        s.chat.field.select(caret.at.to_u64(),caret.at.to_u64())
+    }
+    if key is .Escape {
+        w.input(mut s,.Focus { id:ui.Id.none() })
+        s.chat.focus = false
+        s.typing = false
+    } else if key is .Enter && !mods.shift { send_chat(mut s) }
+    else if key is .Enter { edit_line(mut s.chat,"split") }
+    else if key is .Up { edit_line(mut s.chat,"up") }
+    else if key is .Down { edit_line(mut s.chat,"down") }
+    else if key is .Backspace && s.chat.field.selection.empty() && s.chat.field.selection.caret == 0 && s.chat.before.len() > 0 {
+        edit_line(mut s.chat,"join")
+    } else {
+        // Apply a burst to the live field, rather than replaying a selection
+        // revision that predates the first key in this event batch.
+        match s.chat.field.key(e) {
+            .Copy => { let _ = sh.clipboard_write(s.chat.field.selected()) }
+            .Cut => { if sh.clipboard_write(s.chat.field.selected()) { let _ = s.chat.field.cut() } }
+            .Paste => {
+                if sh.clipboard_read() is .Some(text) {
+                    let lines = text.replace("\r\n","\n").split("\n")
+                    for i in 0..lines.len() {
+                        if i != 0 { edit_line(mut s.chat,"split") }
+                        let _ = s.chat.field.paste(lines[i])
+                    }
+                }
+            }
+            .Pass => return false
+            _ => ()
+        }
+    }
+    if w.eph.caret.is_some() {
+        let pos = s.chat.field.selection
+        if pos.empty() { let _ = w.eph.caret_to(caret.field,pos.caret.to_u32()) }
+        else { let _ = w.eph.select(caret.field,pos.anchor.to_u32(),pos.caret.to_u32()) }
+    }
+    w.invalidate()
+    true
+}
+
+fn focus_chat(mut s: Studio, mut w: ui.slab.Window<Msg>) {
+    if !s.chat.focus || s.desk.panel != DIRECTOR { return }
+    for field in w.slab.v.fields {
+        let id = field.id
+        w.input(mut s,.Focus { id })
+        s.typing = true; s.chat.focus = false
+        w.invalidate()
+        return
+    }
+}
+
+fn paragraph(mut v: ui.slab.View<Msg>, key: str, text: str, ink: u32) {
+    let group = v.col(key,.Fill,.Hug,0.0)
+    let row = 0u64
+    for line in text.lines() {
+        let from = 0u64
+        while from < line.len && row < 96 {
+            let end = std.num.min(from+39,line.len)
+            if end < line.len {
+                while end > from && (line.byte(end) & 192u8) == 128u8 { end -= 1 }
+                let space = end
+                while space > from && line.byte(space) != 32u8 { space -= 1 }
+                if space > from+12 { end = space }
+            }
+            label(mut v,"line$row",line[from..end].trim(),0.0,19.0,12.5,ui.FACE_REGULAR,ink)
+            from = end
+            row += 1
+        }
+        if row >= 96 { break }
+    }
+    v.end(move group)
+}
+
+fn director_chat(s: Studio, mut v: ui.slab.View<Msg>) {
+    let k = s.kit
+    let c = s.chat
+    let pane = v.col("director",.Fixed(SIDE),.Fill,9.0)
+    paint(mut v,BASE,0.0)
+    v.pad(ui.slab.Insets.xy(16.0,14.0))
+    drawer_title(mut v,k,"Director","⌘ L")
+    connection_row(c,k,mut v)
+    if c.editing {
+        let form = v.scroll("connection-form",.Fill,.Fill,7.0)
+        v.spacer("start",.Fill,.Fixed(16.0))
+        connection_form(c,k,mut v)
+        v.end(move form)
+        v.end(move pane)
+        return
+    }
+    rule(mut v,k,"edge",BASE)
+    let list = v.scroll("transcript",.Fill,.Fill,9.0)
+    ax(mut v,"director.transcript","Director conversation","${c.prompt}\n${c.reply}\n${c.phase} ${c.error}")
+    v.spacer("inset",.Fill,.Fixed(14.0))
+    if c.scope != "" && c.scope != "${s.project.dir}\n${s.live.session}" {
+        label(mut v,"scope","Conversation from another workspace",0.0,20.0,11.5,MEDIUM,Role.Warn.ink())
+    }
+    if c.prompt == "" && c.reply == "" && c.error == "" {
+        section(mut v,"intro","OPENCODE","")
+        paragraph(mut v,"guide","Ask about the current shot or direct a change in the live scene.",MUTED)
+    } else {
+        if c.prompt != "" {
+            section(mut v,"you","YOU","")
+            paragraph(mut v,"request",c.prompt,TEXT)
+        }
+        section(mut v,"agent","OPENCODE",short(c.phase,18))
+        if c.reply != "" { paragraph(mut v,"answer",c.reply,TEXT) }
+        if c.error != "" { paragraph(mut v,"error",c.error,Role.Danger.ink()) }
+        for i in 0..std.num.min(4u64,c.history.len()) {
+            rule(mut v,k,"break$i",BASE)
+            section(mut v,"earlier$i","EARLIER","")
+            paragraph(mut v,"past$i",short(c.history[c.history.len()-1-i],520),MUTED)
+        }
+    }
+    v.end(move list)
+    rule(mut v,k,"line",BASE)
+    if c.before.len() > 0 { label(mut v,"previous",short(c.before[c.before.len()-1],38),0.0,18.0,12.5,MEDIUM,TEXT) }
+    let send = v.aligned("send",.Fill,.Fixed(34.0),8.0,.Center)
+    note_field(mut v,k,"prompt","baku.director.prompt\tDirect the scene…",c.field,BASE,chat_edit)
+    if c.phase == "" {
+        button(mut v,k,Btn { key:"director.send",label:"Send",value:"Enter",symbol:"arrow.up",tone:Tone.Primary,width:96.0,height:32.0 },.Send)
+    } else {
+        button(mut v,k,Btn { key:"director.stop",label:"Stop",value:c.phase.clone(),tone:Tone.Neutral,width:96.0,height:32.0 },.AbortTurn)
+    }
+    v.end(move send)
+    if c.after.len() > 0 { label(mut v,"next",short(c.after[c.after.len()-1],38),0.0,18.0,12.5,MEDIUM,TEXT) }
+    word(mut v,"hint","⇧ Return  ·  New line      Esc  ·  Back to scene",11.0,MEDIUM,MUTED)
+    v.end(move pane)
+}

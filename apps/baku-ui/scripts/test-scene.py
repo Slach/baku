@@ -5,17 +5,24 @@ import subprocess
 import tempfile
 import time
 import uuid
+import os
+import shlex
+from session_link import ssh
 
 import numpy as np
 from PIL import Image
 
 
 ROOT = Path(__file__).resolve().parents[1]
+HOST = os.environ.get("BAKU_TEST_HOST", "")
 SESSION = "ui-test-" + uuid.uuid4().hex[:12]
 
 
 def ba(*args, code=None):
-    subprocess.run(["ba", "--session", SESSION, *args], input=code,
+    command = ["ba", "--session", SESSION, *args]
+    if HOST:
+        command = ssh(HOST)+['export PATH="$HOME/.local/bin:$PATH"; '+shlex.join(command)]
+    subprocess.run(command, input=code,
                    text=True, check=True, stdout=subprocess.DEVNULL, timeout=30)
 
 
@@ -42,6 +49,7 @@ def picture(home, window):
 
 def exercise(home, viewer):
     state = wait_for(viewer, home, lambda s: s["scene_objects"] == ["Anchor"])
+    assert state["host"] == (HOST or "local") and state["connection"] == "live"
     assert state["session"] == SESSION and state["shading_mode"] == "clay"
     lookup = """
     import CoreGraphics
@@ -84,9 +92,18 @@ if __name__ == "__main__":
         ba("session.reset", "--width", "1200", "--height", "800")
         try:
             ba("script", "-", code="bpy.ops.mesh.primitive_cube_add(); C.object.name='Anchor'")
-            viewer = subprocess.Popen(["target/baku-ui", "--session", SESSION, "--home", tmp], cwd=ROOT)
+            viewer = subprocess.Popen(["target/baku-ui", "--session", SESSION, "--host", HOST, "--home", tmp], cwd=ROOT)
             try:
                 exercise(Path(tmp), viewer)
+                if HOST:
+                    # A missing daemon must not be silently restarted by the viewer.
+                    home = Path(tmp)
+                    ba("session.shutdown")
+                    wait_for(viewer, home, lambda s: s["connection"] == "offline")
+                    ba("session.reset")
+                    ba("script", "-", code="bpy.ops.mesh.primitive_cube_add(); C.object.name='Recovered'")
+                    wait_for(viewer, home, lambda s: s["connection"] == "live" and "Recovered" in s["scene_objects"])
+                    print("Remote reconnect: offline -> live on the replacement daemon")
             finally:
                 viewer.terminate()
                 viewer.wait(timeout=10)

@@ -188,7 +188,7 @@ pub fn icon(mut v: ui.slab.View<Msg>, k: Kit, key: str, symbol: str, box: f32, s
 pub struct Btn {
     key: str, label: str, value: str = "", shown: str = "", symbol: str = ""
     tone: Tone = Tone.Neutral, ground: u32 = BASE, width: f32 = 0.0, height: f32 = 28.0
-    fill: bool = false, round: bool = false, dim: bool = false, selected: bool = false
+    glass: bool = false, fill: bool = false, round: bool = false, dim: bool = false, selected: bool = false
     // No words, only the symbol; and a colour for the symbol other than the label's ink.
     icon_only: bool = false, tint: u32 = 0
     // A quieter second phrase after the label, such as what a revision changed.
@@ -210,7 +210,7 @@ pub fn button(mut v: ui.slab.View<Msg>, k: Kit, move b: Btn, move msg: Msg) {
     let bare = b.tone == Tone.Ghost || b.tone == Tone.Quiet
     let fill = if b.dim { b.ground } else if held { m.pressed } else if hot || b.selected { m.hover } else { m.fill }
     v.style(ui.slab.Style {
-        radius, squircle: true, fill_color: .Some(rgb(fill))
+        radius, squircle: true, fill_color: .Some(if b.glass && !hot && !held && !b.selected { ui.Color.srgb(24,24,27,0.94) } else { rgb(fill) })
         border_color: .Some(rgb(if bare { fill } else if b.selected { mix(fill, WHITE, 0.26) } else { m.rim }))
         glass_rim: if bare { .None } else { lit(k) }
     })
@@ -245,10 +245,11 @@ pub fn segments(mut v: ui.slab.View<Msg>, k: Kit, key: str, labels: [str], value
     let longest = 0u64
     for t in shown { if t.len > longest { longest = t.len } }
     let w = if width > 4.0 { (width - 4.0) / labels.len.to_f32() } else { longest.to_f32() * 12.5 * 0.64 + 24.0 }
+    let floating = key == "viewport.shading"
     let groove = mix(ground, BLACK, 0.30)
     let group = v.stack(key, .Fixed(w * labels.len.to_f32() + 4.0), .Fixed(26.0))
     v.style(ui.slab.Style {
-        radius: R_MD, squircle: true, pad: ui.slab.Insets.all(2.0), fill_color: .Some(rgb(groove))
+        radius: if floating { 13.0 } else { R_MD }, squircle: true, pad: ui.slab.Insets.all(2.0), fill_color: .Some(if floating { ui.Color.srgb(20,20,22,0.96) } else { rgb(groove) })
         border_w: k.hair, border_color: .Some(rgb(mix(groove, WHITE, 0.07)))
     })
     let rail = v.row("rail", .Fill, .Fill, 0.0)
@@ -258,7 +259,7 @@ pub fn segments(mut v: ui.slab.View<Msg>, k: Kit, key: str, labels: [str], value
         let plate = mix(groove, WHITE, 0.14)
         let thumb = v.col("choice", .Fixed(w), .Fill, 0.0)
         v.style(ui.slab.Style {
-            radius: R_SM, squircle: true, transition: .Some(ui.motion.SNAP.enter), fill_color: .Some(rgb(plate))
+            radius: if floating { 11.0 } else { R_SM }, squircle: true, transition: .Some(ui.motion.SNAP.enter), fill_color: .Some(rgb(plate))
             border_color: .Some(rgb(mix(plate, WHITE, 0.12))), glass_rim: lit(k)
         })
         v.end(move thumb)

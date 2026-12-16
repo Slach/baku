@@ -49,6 +49,7 @@ fn check_frame(w: ui.slab.Window<Msg>, s: Studio, verbose: bool) -> str {
     let vp = ui.Rect.new(0.0, 0.0, width, height)
     let items: Vec<ui.AuditItem> = []
     let ids: Vec<str> = []
+    // Match the encoded overlay layer. HUD controls may cover the image but never each other.
     let monitor = if live_view(s) { "baku.viewport.3d" } else { "baku.monitor" }
     for n in w.a11y.curr.nodes {
         let parts = fields(w, n)
@@ -64,7 +65,7 @@ fn check_frame(w: ui.slab.Window<Msg>, s: Studio, verbose: bool) -> str {
         if r.w <= 0.0 || r.h <= 0.0 || r.w != n.bounds.w || r.h != n.bounds.h { return "AX size $name" }
         let clip = w.slab.shown.clip[i]
         let rect = if ui.slab.is_no_clip(clip) { r } else { ui.slab.clip_to(clip, r) }
-        if rect.w > 0.0 && rect.h > 0.0 { items.push(ui.AuditItem { ref_id: name.clone(), rect, selected: true }) }
+        if rect.w > 0.0 && rect.h > 0.0 { items.push(ui.AuditItem { ref_id: name.clone(), rect, selected: true, layer:if w.slab.shown.style[i].overlay { 1u8 } else { 0u8 } }) }
     }
     if s.project.total > 0 && (!ids.contains(monitor) || !ids.contains("baku.action.cancel")) { return "missing controls" }
     let fb = ui.FrameBuffers.new()
@@ -702,5 +703,173 @@ test "P-UI-6 shading and Cycles transitions keep selection and pass the native l
             let _ = w.step(s,mut sh,ui.slab.OutlineText {})
             assert check_frame(w,s,true) == ""
         }
+    }
+}
+
+test "P-UI-7 workspace, director, AX and narrow drawer layouts audit cleanly" {
+    provide { std.sys.SystemFs } {
+        let d = dice(71)
+        for seed in 0..64u64 {
+            let s = sample()
+            s.scene = seed%4 < 2
+            s.desk.panel = 1 + seed%2
+            s.kit.symbols = seed%5 == 0
+            s.live.session = "render:scene"
+            if s.scene { s.vp.session = "render:scene"; s.vp.version = 1 }
+            s.vp.surface = ViewportSurface { image:ui.ImageId.external(ui.ExternalSlot { raw:2 }), aspect:1.0 }
+            s.desk.rows.push(Destination { kind:"film", title:"My film", path:"film/project.json" })
+            s.desk.rows.push(Destination { kind:"blend", title:"Example.blend", path:"Example.blend" })
+            for i in 0..(1+draw(mut d,20)) {
+                s.desk.rows.push(Destination { kind:"session",title:"Studio $i",path:"render:studio-$i" })
+            }
+            s.object = "Garment · shirt"
+            s.chat.prompt = "Check the selected shirt."
+            s.chat.reply = "The shirt is selected. I can see the current camera and the scene frame."
+            s.chat.field.set("Keep the folds")
+            let width = if seed < 4 { 1180.0f32 } else { 1180.0 + draw(mut d,870).to_f32() }
+            let sh = ui.slab.FakeShell {}
+            let w = ui.slab.Window.open<Msg>(node_budget(s.project),width,800.0+draw(mut d,380).to_f32())
+            let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+            let issue = check_frame(w,s,true)
+            if issue != "" { dbg("P-UI-7 seed=$seed width=$width $issue"); assert false }
+            assert ax_id(w,"baku.workspace") != ui.Id.none()
+            assert ax_id(w,"baku.director") != ui.Id.none()
+        }
+    }
+}
+
+test "P-UI-7 model trace: remote failures, retries and switching never mix contexts" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        let d = dice(78)
+        let serial = 0u64
+        for i in 0..256u64 {
+            let target = if draw(mut d,2) == 0 { "local-shot" } else { "render:remote-shot" }
+            s.object = "from previous take"; s.live.job = "previous"
+            let _ = ui.slab.App.on(mut s,Msg.Destination { kind:"session",path:target.clone() })
+            assert s.scene && s.live.session == target && s.live.job == "" && s.object == ""
+            s.vp = SceneView { session:target.clone(),version:serial }
+            s.vp.offline = true
+            assert connection(s) == "offline" && pulse(s).text == "Offline"
+            adopt_scene(mut s,engine.Packet { objects:["shirt"],bounds:[-1.0,-1.0,0.0,1.0,1.0,2.0] },parse("[]"))
+            serial += 1
+            assert connection(s) == "live" && s.vp.version == serial
+            let doc = parse(context(s,42))
+            assert get(doc,"host") == machine_of(target) && get(doc,"session") == session_of(target)
+            assert get(doc,"connection") == "live"
+        }
+        switch_film(mut s,"testdata/film","testdata/film")
+        assert s.desk.detached && !s.scene && s.live.session == "" && s.frame == 0 && s.project.total == 240
+        let title = s.project.title.clone()
+        switch_film(mut s,"testdata/not-a-film","testdata/film")
+        assert s.desk.error != "" && s.project.title == title
+    }
+}
+
+test "P-UI-7 keyboard focus isolates viewport keys and queues a frozen director turn" {
+    provide { std.sys.SystemFs, ui.WindowHost } {
+        let s = sample()
+        s.live.session = "render:scene"
+        s.scene = true
+        s.vp.session = "render:scene"
+        s.vp.version = 1
+        s.vp.packet.pose = [0.0,0.0,8.0,0.0,0.0,0.0,0.0,1.0,0.0,0.7,0.01,100.0]
+        s.object = "shirt"
+        let fake = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+        w.prefer(.Instant)
+        let sh = ui.WindowShell.headless(.Dark)
+        let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+        w.input(mut s,.Key { key:.Char { ch:108 },mods:ui.slab.Mods { cmd:true } })
+        w.invalidate()
+        let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+        focus_chat(mut s,mut w)
+        assert s.desk.panel == DIRECTOR && w.eph.caret.is_some()
+        let frame = s.frame
+        for i in 0..12u64 {
+            let text = "caf0 "
+            for j in 0..text.len {
+                let e = ui.HostEvent { kind:ui.EV_TEXT,mods:0,a:0,b:text.byte(j).to_i32(),t_ns:i*1000+j }
+                if e.input(0.0,0.0) is .Some(input) { assert chat_input(mut s,mut w,input,e,sh) }
+            }
+        }
+        assert !s.vp.rig.gate && s.vp.rig.distance == 8.0 && !s.playing && s.frame == frame
+        assert s.chat.field.value.len == 60
+        let enter = ui.HostEvent { kind:ui.EV_KEY,mods:2,a:13,b:0,t_ns:12000 }
+        if enter.input(0.0,0.0) is .Some(input) { assert chat_input(mut s,mut w,input,enter,sh) }
+        assert draft(s.chat).ends_with("\n")
+        s.chat.field.set("second line")
+        send_chat(mut s)
+        let request = s.chat.queue.clone()
+        assert request != "" && s.chat.job == ""
+        s.object = "cup"
+        let ctx = field(parse(request),"context")
+        assert index(field(ctx,"selected_objects"),0) == "shirt" && get(ctx,"host") == "render"
+        assert get(parse(request),"prompt").ends_with("\nsecond line")
+        let escape = ui.HostEvent { kind:ui.EV_KEY,mods:0,a:27,b:0,t_ns:13000 }
+        if escape.input(0.0,0.0) is .Some(input) { assert chat_input(mut s,mut w,input,escape,sh) }
+        assert !s.typing && w.eph.caret.is_none()
+        let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+        w.input(mut s,.Key { key:.Char { ch:99 } })
+        assert s.vp.rig.gate && s.chat.queue == request
+        sh.close()
+    }
+}
+
+test "P-UI-7 Director connection form routes the first turn and isolates in-flight turns" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.desk.panel = DIRECTOR
+        let url = "https://studio.example:8443/v2"
+        assert !set_connection(mut s.chat,"https://user@studio.example","")
+        assert !set_connection(mut s.chat,url,"other")
+        assert set_connection(mut s.chat,url,"ses_review")
+        change_connection(mut s,"edit")
+        s.chat.secret.set("fixture-secret")
+        let fake = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1180.0,800.0)
+        w.prefer(.Instant)
+        let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+        assert check_frame(w,s,true) == ""
+        assert !(std.text.from_utf8_slice(w.slab.v.decl.bytes.view_of()) ?? "").contains("fixture-secret")
+        assert press(mut w,mut s,"baku.director.apply")
+        s.chat.field.set("Check this take")
+        send_chat(mut s)
+        let req = parse(s.chat.queue)
+        assert !s.chat.queue.contains("fixture-secret")
+        assert get(req,"server") == url && get(req,"thread") == "ses_review"
+        change_connection(mut s,"edit")
+        assert !s.chat.editing
+        s.chat.queue = ""; s.chat.phase = ""
+        change_connection(mut s,"edit")
+        change_connection(mut s,"local")
+        change_connection(mut s,"apply")
+        assert s.chat.server == "" && s.chat.thread == ""
+        assert s.chat.history.len() == 0 && s.chat.prompt == ""
+    }
+}
+
+test "P-UI-7 full-bleed Scene HUD targets stay separate from orbit and picking" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.scene = true
+        s.vp = SceneView { session:"scene", version:1 }
+        s.live.session = "scene"
+        s.vp.surface = ViewportSurface { image:ui.ImageId.external(ui.ExternalSlot { raw:2 }),aspect:1.25 }
+        let fake = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+        w.prefer(.Instant)
+        let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+        let canvas = centre(w,"baku.viewport.3d")
+        assert canvas.h >= 900.0-HEADER-1.0 && canvas.w >= 1440.0-SIDE-1.0
+        assert !over_hud(w,canvas.x,canvas.y)
+        for name in ["gate","cycles","shading.clay","shading.wireframe"] {
+            let r = centre(w,"baku.viewport.$name")
+            assert r.w > 0.0 && r.y < HEADER+56.0 && over_hud(w,r.x,r.y)
+        }
+        for name in ["orbit","refresh","frame","all","reset"] {
+            assert ax_id(w,"baku.viewport.$name") == ui.Id.none()
+        }
+        assert check_frame(w,s,true) == ""
     }
 }
