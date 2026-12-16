@@ -1,5 +1,6 @@
 //! Opt-in scene diagnostics. Renderers never call lint; escalation runs after
 //! measurement, policy, baseline comparison and top-N selection.
+mod atlas;
 mod baseline;
 mod geometry;
 mod mesh;
@@ -19,6 +20,49 @@ use mesh::Mesh;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+
+#[cfg(feature = "script")]
+pub(crate) fn mesh_distances(
+    object: crate::handlers::asset::rna::R,
+    positions: &[[f32; 3]],
+) -> Result<Vec<f32>, String> {
+    use crate::handlers::asset::{rna::R, unit_scale_cm};
+    let mesh = object.ptr("data")?;
+    mesh.invoke("calc_loop_triangles")?;
+    let indices = mesh.ptr("loop_triangles")?.ints("vertices", 3)?;
+    if indices.is_empty() {
+        return Err("No triangles to measure".into());
+    }
+    let faces: Vec<_> = indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|t| t.map(|i| i as usize))
+        .collect();
+    let world = object.matrix("matrix_world")?.as_dmat4();
+    let points: Vec<_> = mesh
+        .ptr("vertices")?
+        .floats("co", 3)?
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|v| world.transform_point3(glam::Vec3::from(*v).as_dvec3()))
+        .collect();
+    if points.iter().any(|p| !p.is_finite()) {
+        return Err("Non-finite world coordinates".into());
+    }
+    let surface = geometry::Surface::new(&points, &faces);
+    let metres = unit_scale_cm(R::context()?.ptr("scene")?) / 100.;
+    let mut distances = vec![0.; positions.len()];
+    parallel_mut(&mut distances, 1024, |i, d| {
+        let p = glam::Vec3::from(positions[i]).as_dvec3();
+        *d = (surface.signed_distance(p) * metres) as f32;
+    });
+    if distances.iter().any(|d| !d.is_finite()) {
+        return Err("No finite surface distance".into());
+    }
+    Ok(distances)
+}
 
 fn frames(params: &Value) -> Result<Option<Vec<i64>>, CommandError> {
     let bad = || {
@@ -124,6 +168,7 @@ struct Scan {
     signatures: HashMap<String, blake3::Hash>,
     moving: HashSet<String>,
     allowed: HashMap<String, HashSet<String>>,
+    patterns: Vec<(String, String)>,
     contacts: HashMap<(usize, usize), (u64, Option<Hit>)>,
     include_static: bool,
     samples: Vec<i64>,
@@ -141,10 +186,19 @@ impl Scan {
         error: bool,
         triangle: Option<(&Mesh, usize)>,
     ) -> Result<Option<(f64, bool)>, CommandError> {
+        // Severity changes belong to the same physical contact.
+        let seam = key.kind == "seam";
+        if seam {
+            "clipping".clone_into(&mut key.kind);
+        }
         if let Some(save) = &mut self.save {
             save.push(key, value, error)?;
         }
-        Ok(self.old.as_ref().and_then(|old| old.get(key, triangle)))
+        let before = self.old.as_ref().and_then(|old| old.get(key, triangle));
+        if seam {
+            "seam".clone_into(&mut key.kind);
+        }
+        Ok(before)
     }
 
     fn observe(
@@ -310,6 +364,11 @@ impl Scan {
                         .allowed
                         .get(&a.name)
                         .is_some_and(|names| names.contains(&b.name))
+                    || self.patterns.iter().any(|(left, right)| {
+                        use ba_imaging::sequence::wildcard_match as matches;
+                        (matches(left, &a.name) && matches(right, &b.name))
+                            || (matches(left, &b.name) && matches(right, &a.name))
+                    })
                     || ancestors.as_ref().is_some_and(|chains| {
                         chains[ids.0].contains(&b.name.as_str())
                             || chains[ids.1].contains(&a.name.as_str())
@@ -550,7 +609,13 @@ impl Scan {
             let mut row = hit.details;
             row["kind"] = json!(kind);
             row["objects"] = json!(objects);
-            row["severity"] = json!(if hit.error { "error" } else { "warning" });
+            row["severity"] = json!(if hit.error {
+                "error"
+            } else if kind == "seam" && hit.value == 0. {
+                "info"
+            } else {
+                "warning"
+            });
             row["frame"] = json!(hit.key.frame);
             row["first_frame"] = json!(track.frames.first());
             row["last_frame"] = json!(track.frames.last());
@@ -597,6 +662,11 @@ fn pair(
     };
     let kind = if crossings == 0 && (m.a_in_b != m.b_in_a) {
         "containment"
+    } else if m
+        .max
+        .is_some_and(|depth| depth <= 0.5 + 8. * f32::EPSILON as f64)
+    {
+        "seam"
     } else {
         "clipping"
     };
@@ -611,7 +681,7 @@ fn pair(
         },
         probes: m.contacts,
         value: m.max.unwrap_or(0.),
-        error: true,
+        error: kind != "seam",
         bounds,
         details: json!({"intersecting_tris":crossings,"depth_mm":{"max":m.max,"p95":m.p95},"outline_mm":m.outline_mm,"a_in_b":m.a_in_b,"b_in_a":m.b_in_a}),
     })
@@ -629,7 +699,10 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     for pair in params["allowlist"].as_array().into_iter().flatten() {
         let a = pair["a"].as_str().unwrap_or_default();
         let b = pair["b"].as_str().unwrap_or_default();
-        if a == b
+        let pattern = a.contains(['*', '?']) || b.contains(['*', '?']);
+        if a.is_empty()
+            || b.is_empty()
+            || (!pattern && a == b)
             || pair["reason"]
                 .as_str()
                 .unwrap_or_default()
@@ -637,8 +710,12 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
                 .is_empty()
         {
             return Err(validation(
-                "Allowlist entries require two distinct names and a reason",
+                "Allowlist entries require two distinct names or glob patterns and a reason",
             ));
+        }
+        if pattern {
+            scan.patterns.push((a.into(), b.into()));
+            continue;
         }
         scan.allowed
             .entry(a.min(b).into())
@@ -732,7 +809,12 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     })?;
     let snapshot = scan.save.take();
     let frames = scan.samples.clone();
-    let mut findings = scan.findings();
+    // Flush joints are useful for review, but never count as defects,
+    // consume the findings budget or trip --fail-on warning.
+    let (mut seams, mut findings): (Vec<_>, Vec<_>) = scan
+        .findings()
+        .into_iter()
+        .partition(|row| row["severity"] == "info");
     let errors = findings.iter().filter(|r| r["severity"] == "error").count();
     let warnings = findings.len() - errors;
     let ok = match params["fail_on"].as_str() {
@@ -740,12 +822,19 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         Some("warning") => findings.is_empty(),
         _ => true,
     };
-    findings.truncate(params["top"].as_u64().unwrap_or(20) as usize);
+    let top = params["top"].as_u64().unwrap_or(20) as usize;
+    findings.truncate(top);
+    seams.truncate(top);
     if let Some(dir) = params["crops"].as_str() {
         output::crops(ctx, dir, &mut findings)?;
     }
     if let (Some(entries), Some(path)) = (snapshot, params["save_baseline"].as_str()) {
         output::publish(ctx, path.as_ref(), entries.finish()?)?;
     }
-    Ok(json!({"ok":ok,"errors":errors,"warnings":warnings,"frames":frames,"findings":findings}))
+    let mut result =
+        json!({"ok":ok,"errors":errors,"warnings":warnings,"frames":frames,"findings":findings});
+    if !seams.is_empty() {
+        result["seams"] = Value::Array(seams);
+    }
+    Ok(result)
 }
