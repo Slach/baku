@@ -2,6 +2,51 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Read};
 
+#[test]
+fn windows_shims_must_forward_to_this_install_and_command() {
+    let prefix = r"C:\Users\rootk\AppData\Local\baku";
+    let relative = "@echo off\n\"%~dp0..\\current\\bin\\ba.exe\" %*\nexit /b %ERRORLEVEL%\n";
+    let absolute = relative.replace("%~dp0..", prefix);
+    let verbatim = relative.replace("%~dp0..", &format!(r"\\?\{prefix}"));
+    for eol in ["\n", "\r\n"] {
+        let relative = relative.replace('\n', eol);
+        assert!(matches_shim(&relative, prefix, "ba", true));
+        assert!(!matches_shim(&relative, prefix, "ba", false));
+        for shim in [&absolute, &verbatim] {
+            let text = shim.replace('\n', eol);
+            assert!(matches_shim(&text, prefix, "ba", true));
+            assert!(matches_shim(&text, prefix, "ba", false));
+            assert!(!matches_shim(&text, prefix, "ba-daemon", true));
+            assert!(!matches_shim(&text, r"C:\other", "ba", true));
+        }
+    }
+    let extra = format!("{relative}echo unrelated\n");
+    assert!(!matches_shim(&extra, prefix, "ba", true));
+}
+
+#[cfg(windows)]
+#[test]
+fn canonical_prefix_and_plain_receipt_bin_keep_installer_shim() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path().canonicalize().unwrap();
+    let bin = PathBuf::from(ba_supervisor::paths::display_path(&prefix)).join("bin");
+    fs::create_dir(&bin).unwrap();
+    let options = Options {
+        prefix,
+        bin,
+        channel: "stable".into(),
+        check: false,
+        force: false,
+        notes: false,
+    };
+    let path = options.bin.join("ba.cmd");
+    fs::write(&path, windows_shim(r"%~dp0..", "ba")).unwrap();
+    assert!(command_link(&options, "ba", dir.path()).unwrap().is_none());
+    fs::write(&path, "@echo off\r\nother.exe %*\r\n").unwrap();
+    let err = command_link(&options, "ba", dir.path()).unwrap_err();
+    assert!(err.to_string().starts_with("Unrelated command:"));
+}
+
 // Public checksums and signature from dev-39. Use the installed trust anchor
 // in tests too: a forged manifest can change *every* unsigned hash.
 const SUMS: &str = include_str!("dev39.sums");

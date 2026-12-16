@@ -147,31 +147,49 @@ fn command_link(options: &Options, name: &str, stage: &Path) -> Result<Option<(P
     Ok(Some((tmp, path)))
 }
 
+#[cfg(any(windows, test))]
+fn windows_shim(root: &str, name: &str) -> String {
+    format!("@echo off\r\n\"{root}\\current\\bin\\{name}.exe\" %*\r\nexit /b %ERRORLEVEL%\r\n")
+}
+
+#[cfg(any(windows, test))]
+fn matches_shim(text: &str, root: &str, name: &str, default_bin: bool) -> bool {
+    let matches = |path: &str| text.lines().eq(windows_shim(path, name).lines());
+    if default_bin && matches(r"%~dp0..") {
+        return true;
+    }
+    let verbatim = match root.strip_prefix(r"\\") {
+        Some(share) => format!(r"\\?\UNC\{share}"),
+        None => format!(r"\\?\{root}"),
+    };
+    matches(root) || matches(&verbatim)
+}
+
 #[cfg(windows)]
 fn command_link(options: &Options, name: &str, stage: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    use ba_supervisor::paths::display_path;
     let path = options.bin.join(format!("{name}.cmd"));
-    let root = if options.bin == options.prefix.join("bin") {
-        r"%~dp0..".into()
-    } else {
-        let root = ba_supervisor::paths::display_path(&options.prefix);
-        ensure!(
-            root.is_ascii() && !root.contains(['"', '\n', '\r']),
-            "Use the default command directory with a non-ASCII prefix"
-        );
-        root.replace('%', "%%")
-    };
-    let content =
-        format!("@echo off\r\n\"{root}\\current\\bin\\{name}.exe\" %*\r\nexit /b %ERRORLEVEL%\r\n");
+    // installed_prefix canonicalizes the executable (\\?\...), but install.json stores plain paths.
+    let prefix = display_path(&options.prefix);
+    let default_bin = Path::new(&display_path(&options.bin)) == Path::new(&prefix).join("bin");
+    ensure!(
+        default_bin || (prefix.is_ascii() && !prefix.contains(['"', '\n', '\r'])),
+        "Use the default command directory with a non-ASCII prefix"
+    );
+    let root = prefix.replace('%', "%%");
     if present(&path)? {
         ensure!(
-            fs::read_to_string(&path)?.replace("\r\n", "\n") == content.replace("\r\n", "\n"),
+            matches_shim(&fs::read_to_string(&path)?, &root, name, default_bin),
             "Unrelated command: {}",
             path.display()
         );
         return Ok(None);
     }
     let tmp = stage.join(format!("{name}.cmd"));
-    fs::write(&tmp, content)?;
+    fs::write(
+        &tmp,
+        windows_shim(if default_bin { r"%~dp0.." } else { &root }, name),
+    )?;
     Ok(Some((tmp, path)))
 }
 
