@@ -1,8 +1,12 @@
 use super::geometry::{Bounds, Surface, Tri};
 use super::{Frame, uv};
 use crate::handlers::asset::{Handles, rna::R, shader, unit_scale_cm};
+use ba_protocol::{CommandError, ErrorCode};
 use glam::{DVec2, DVec3};
-use std::cell::OnceCell;
+use std::{
+    cell::OnceCell,
+    collections::{BTreeSet, HashSet},
+};
 
 pub(super) struct Mesh {
     pub name: String,
@@ -10,9 +14,9 @@ pub(super) struct Mesh {
     pub animated: bool,
     pub signature: blake3::Hash,
     pub missing: bool,
-    pub issues: Vec<uv::Issue>,
+    pub issues: Vec<(Option<String>, Vec<uv::Issue>)>,
     points: Vec<DVec3>,
-    faces: Vec<[usize; 3]>,
+    pub faces: Vec<[usize; 3]>,
     surface: OnceCell<Surface>,
 }
 
@@ -72,7 +76,24 @@ impl Mesh {
             missing: false,
             issues: vec![],
         };
-        if let Some(layer) = mesh.ptr("uv_layers")?.opt("active")? {
+        let layers = mesh.ptr("uv_layers")?;
+        let active = layers.opt("active")?;
+        let required = required_uvs(evaluated, mesh)?;
+        out.missing = required.contains("") && active.is_none();
+        let mut check = vec![];
+        if let Some(layer) = active {
+            check.push((None, layer));
+        }
+        for name in required.into_iter().filter(|s| !s.is_empty()) {
+            match layers.named(&name)? {
+                None => out.missing = true,
+                Some(layer) if Some(layer.0) != active.map(|a| a.0) => {
+                    check.push((Some(name), layer))
+                }
+                _ => {}
+            }
+        }
+        for (name, layer) in check {
             let uv = layer.ptr("uv")?.floats("vector", 2)?;
             let mut issues = vec![];
             uv::analyze(
@@ -85,46 +106,123 @@ impl Mesh {
                 }),
                 |issue| issues.push(issue),
             );
-            out.issues = issues;
-        } else {
-            out.missing = needs_uv(evaluated, mesh)?;
+            if !issues.is_empty() {
+                out.issues.push((name, issues));
+            }
+        }
+        // A reflected object transform reverses world winding, not the
+        // authored solid. Preserve loop order until after the UV checks.
+        if world.determinant() < 0. {
+            for face in &mut out.faces {
+                face.swap(1, 2);
+            }
         }
         Ok(Some(out))
     }
 }
 
-// Single-pose hint. For a sweep we compare the actual evaluated coordinates.
-fn animated(mut ob: R) -> Result<bool, String> {
-    if let Some(keys) = ob.ptr("data")?.opt("shape_keys")?
-        && keys.opt("animation_data")?.is_some()
-    {
-        return Ok(true);
-    }
-    loop {
-        if ob.opt("animation_data")?.is_some() || ob.ptr("constraints")?.len()? > 0 {
+fn has_animation(id: R) -> Result<bool, String> {
+    let Some(data) = id.opt("animation_data")? else {
+        return Ok(false);
+    };
+    Ok(data.opt("action")?.is_some()
+        || data.ptr("drivers")?.len()? > 0
+        || data.ptr("nla_tracks")?.len()? > 0)
+}
+
+// Single-pose hint. Follow dependencies, including parents of modifier
+// targets, without looping on mutually constrained objects.
+fn animated(ob: R) -> Result<bool, String> {
+    let mut pending = vec![ob];
+    let mut seen = HashSet::new();
+    while let Some(ob) = pending.pop() {
+        if !seen.insert(ob.0.to_bits()) {
+            continue;
+        }
+        if has_animation(ob)? || ob.ptr("constraints")?.len()? > 0 {
             return Ok(true);
         }
-        for m in ob.ptr("modifiers")?.items()? {
-            if matches!(
-                m.string("type")?.as_str(),
-                "ARMATURE" | "CLOTH" | "MESH_CACHE" | "MESH_SEQUENCE_CACHE" | "SOFT_BODY"
-            ) {
+        if let Some(data) = ob.opt("data")? {
+            if has_animation(data)? {
+                return Ok(true);
+            }
+            if matches!(ob.string("type")?.as_str(), "MESH" | "CURVE" | "LATTICE")
+                && let Some(keys) = data.opt("shape_keys")?
+                && has_animation(keys)?
+            {
                 return Ok(true);
             }
         }
-        let Some(parent) = ob.opt("parent")? else {
-            return Ok(false);
-        };
-        ob = parent;
+        pending.extend(ob.opt("parent")?);
+        for m in ob.ptr("modifiers")?.items()? {
+            if !m.boolean("show_render")? || !m.boolean("show_viewport")? {
+                continue;
+            }
+            match m.string("type")?.as_str() {
+                "CLOTH" | "SOFT_BODY" | "WAVE" | "OCEAN" => return Ok(true),
+                "NODES" if m.opt("node_group")?.is_some() => return Ok(true),
+                "MESH_CACHE" if !m.string("filepath")?.is_empty() => return Ok(true),
+                "MESH_SEQUENCE_CACHE" if m.opt("cache_file")?.is_some() => return Ok(true),
+                "ARMATURE" | "LATTICE" | "CURVE" => pending.extend(m.opt("object")?),
+                "HOOK" if m.num("strength")? != 0. => pending.extend(m.opt("object")?),
+                "MESH_DEFORM" if m.boolean("is_bound")? => pending.extend(m.opt("object")?),
+                "SURFACE_DEFORM" if m.boolean("is_bound")? => pending.extend(m.opt("target")?),
+                "SHRINKWRAP" => {
+                    pending.extend(m.opt("target")?);
+                    pending.extend(m.opt("auxiliary_target")?);
+                }
+                "SIMPLE_DEFORM" => pending.extend(m.opt("origin")?),
+                "WARP" if m.opt("object_from")?.is_some() && m.opt("object_to")?.is_some() => {
+                    pending.extend(m.opt("object_from")?);
+                    pending.extend(m.opt("object_to")?);
+                }
+                _ => {}
+            }
+        }
     }
+    Ok(false)
 }
 
-// An image node on the active shader path uses the default UV when its
-// Vector input is unconnected. Generated/object mapping doesn't require UVs.
-fn needs_uv(ob: R, mesh: R) -> Result<bool, String> {
+// The empty name denotes the default UV. Track sockets, not just nodes:
+// Generated and UV may both come from the same Texture Coordinate node.
+fn vector_sources(vector: R, required: &mut BTreeSet<String>) -> Result<(), String> {
+    if !shader::is_linked(vector) {
+        required.insert(String::new());
+        return Ok(());
+    }
+    let mut pending = vec![vector];
+    let mut seen = HashSet::new();
+    while let Some(input) = pending.pop() {
+        let Some(feed) = shader::trace_back(input) else {
+            continue;
+        };
+        if !seen.insert(feed.socket.0.to_bits()) {
+            continue;
+        }
+        match shader::node_kind(feed.node).as_str() {
+            "ShaderNodeUVMap" => {
+                required.insert(feed.node.string("uv_map")?);
+            }
+            "ShaderNodeTexCoord" => {
+                if feed.socket.string("name")? == "UV" {
+                    required.insert(String::new());
+                }
+            }
+            _ => pending.extend(
+                shader::sockets(feed.node, "inputs")
+                    .into_iter()
+                    .filter(|&s| shader::is_linked(s) && shader::sock_type(s) != "SHADER"),
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn required_uvs(ob: R, mesh: R) -> Result<BTreeSet<String>, String> {
+    let mut required = BTreeSet::new();
     let slots = ob.ptr("material_slots")?;
     if slots.len()? == 0 {
-        return Ok(false);
+        return Ok(required);
     }
     let used = mesh.ptr("polygons")?.ints("material_index", 1)?;
     for (i, slot) in slots.items()?.into_iter().enumerate() {
@@ -157,19 +255,13 @@ fn needs_uv(ob: R, mesh: R) -> Result<bool, String> {
             if shader::node_kind(node) == "ShaderNodeTexImage"
                 && node.opt("image")?.is_some()
                 && let Some(v) = shader::input(node, "Vector")
-                && (!shader::is_linked(v)
-                    || shader::find_back(v, "ShaderNodeUVMap").is_some()
-                    || shader::trace_back(v).is_some_and(|f| {
-                        shader::node_kind(f.node) == "ShaderNodeTexCoord"
-                            && f.socket.string("name").as_deref() == Ok("UV")
-                    }))
             {
-                return Ok(true);
+                vector_sources(v, &mut required)?;
             }
             pending.extend(shader::sockets(node, "inputs"));
         }
     }
-    Ok(false)
+    Ok(required)
 }
 
 struct FrameGuard(R, i32, f32, bool);
@@ -181,21 +273,41 @@ impl Drop for FrameGuard {
     }
 }
 
-// Release the entire RNA table between frames. No evaluated pointer survives
-// a depsgraph update; the native spatial queries below own their frame scopes.
-pub(super) fn read(frame: &Frame) -> Result<(Vec<Mesh>, f64), String> {
-    let _handles = Handles::acquire()?;
-    let context = R::context()?;
-    let scene = context.ptr("scene")?;
-    let current = scene.int("frame_current")?;
-    let sub = scene.num("frame_subframe")?;
-    let guard = if i64::from(current) != frame.frame || sub != 0. {
-        let guard = FrameGuard(scene, current, sub, true);
-        scene.frame_set(frame.frame as i32, 0.)?;
-        Some(guard)
-    } else {
-        None
+// Keep the same evaluated pose through the native depth probes, which use
+// the current frame. Only the scene handle survives the mesh copy.
+pub(super) fn with_frame(
+    frame: &Frame,
+    scan: impl FnOnce((Vec<Mesh>, f64)) -> Result<(), CommandError>,
+) -> Result<(), CommandError> {
+    let failed = |e: String| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Lint frame {}: {e}", frame.frame),
+        )
     };
+    let _handles = Handles::acquire().map_err(failed)?;
+    let scene = R::context().and_then(|c| c.ptr("scene")).map_err(failed)?;
+    let current = scene.int("frame_current").map_err(failed)?;
+    let sub = scene.num("frame_subframe").map_err(failed)?;
+    let mut guard = FrameGuard(
+        scene,
+        current,
+        sub,
+        i64::from(current) != frame.frame || sub != 0.,
+    );
+    if guard.3 {
+        scene.frame_set(frame.frame as i32, 0.).map_err(failed)?;
+    }
+    let result = scan(read(frame, scene).map_err(failed)?);
+    if guard.3 {
+        scene.frame_set(current, sub).map_err(failed)?;
+        guard.3 = false;
+    }
+    result
+}
+
+fn read(frame: &Frame, scene: R) -> Result<(Vec<Mesh>, f64), String> {
+    let context = R::context()?;
     let graph = context.call("evaluated_depsgraph_get", &[])?;
     let objects = scene.ptr("objects")?;
     let mut meshes = vec![];
@@ -212,9 +324,5 @@ pub(super) fn read(frame: &Frame) -> Result<(Vec<Mesh>, f64), String> {
     }
     meshes.sort_by(|a, b| a.name.cmp(&b.name));
     let mm = unit_scale_cm(scene) * 10.;
-    if let Some(mut guard) = guard {
-        scene.frame_set(current, sub)?;
-        guard.3 = false;
-    }
     Ok((meshes, mm))
 }

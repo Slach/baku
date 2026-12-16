@@ -156,26 +156,27 @@ pub(crate) fn with_viewport_enabled<T>(
     f: impl FnOnce() -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
     let mut hidden: Vec<&str> = Vec::new();
-    for name in names {
-        let path = format!("{}.hide_viewport", rna_key(name));
-        if !hidden.contains(&name.as_str()) && rna_opt(engine, &path) == Some(Value::Bool(true)) {
-            engine.rna_set_bool(&path, false).map_err(shim_err)?;
-            hidden.push(name);
+    let mut result = (|| {
+        for name in names {
+            let path = format!("{}.hide_viewport", rna_key(name));
+            if !hidden.contains(&name.as_str()) && rna_opt(engine, &path) == Some(Value::Bool(true))
+            {
+                engine.rna_set_bool(&path, false).map_err(shim_err)?;
+                hidden.push(name);
+            }
         }
-    }
-    let result = if hidden.is_empty() {
+        if !hidden.is_empty() {
+            engine.depsgraph_update().map_err(shim_err)?;
+        }
         f()
-    } else {
-        engine
-            .depsgraph_update()
-            .map_err(shim_err)
-            .and_then(|_| f())
-    };
+    })();
+    // Even a partial setup or failed restore must unwind the remaining flags.
     for name in hidden {
-        if object_type(engine, name).is_some() {
-            engine
-                .rna_set_bool(&format!("{}.hide_viewport", rna_key(name)), true)
-                .map_err(shim_err)?;
+        if object_type(engine, name).is_some()
+            && let Err(e) = engine.rna_set_bool(&format!("{}.hide_viewport", rna_key(name)), true)
+            && result.is_ok()
+        {
+            result = Err(shim_err(e));
         }
     }
     result

@@ -779,6 +779,8 @@ fn lint_crops_and_strict_checks_never_gate_renders() {
                 C.view_layer.objects.active.name=name;
             }
             D.objects['Badge'].parent=D.objects['Torso'];
+            // Place the seam on the camera-facing side of the torso.
+            D.objects['Badge'].location=[1.1,0.11,0.95];
             const badge=D.objects['Badge']; badge.keyframe_insert('location',{frame:1});
             return true;
         "#);
@@ -859,5 +861,254 @@ fn lint_texture_and_pose() {
             )["ok"],
             true
         );
+    });
+}
+
+#[test]
+fn lint_hidden_mirror() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            for(const [name,verts] of [['A',[[2,0,0],[4,0,0],[2,2,0]]],['B',[[-2.5,0,-1],[-2.5,0,1],[-2.5,3,0]]]]) {
+                const me=D.meshes.new(name); me.from_pydata(verts,[],[[0,1,2]]);
+                C.scene.collection.objects.link(D.objects.new(name,me));
+            }
+            const parent=D.objects.new('Parent',null); C.scene.collection.objects.link(parent);
+            const a=D.objects['A']; a.parent=parent;
+            a.modifiers.new('Mirror','MIRROR');
+            parent.location=[10,0,0]; parent.keyframe_insert('location',{frame:1});
+            parent.location=[0,0,0]; parent.keyframe_insert('location',{frame:2});
+            C.scene.frame_set(1);
+            parent.hide_viewport=true; a.hide_viewport=true;
+        "#);
+        let out = s.ok("scene.lint", json!({"frames":2,"include_static":true}));
+        assert_eq!(
+            s.js("return ['A','B','Parent'].map(n=>D.objects[n].hide_viewport)"),
+            json!([true, false, true])
+        );
+        assert_eq!(out["findings"][0]["kind"], "clipping", "{out}");
+        assert!((out["findings"][0]["outline_mm"].as_f64().unwrap() - 1500.).abs() < 0.01);
+    });
+}
+
+#[test]
+fn lint_image_vector_sources() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            for(const [i,name] of ['UV','Generated','Object','Logo'].entries()) {
+                const me=D.meshes.new(name); me.from_pydata([[0,0,0],[1,0,0],[0,1,0]],[],[[0,1,2]]);
+                const ob=D.objects.new(name,me); C.scene.collection.objects.link(ob); ob.location=[2*i,0,0];
+                const mat=D.materials.new(name); mat.use_nodes=true; me.materials.append(mat);
+                const nt=mat.node_tree, tex=nt.nodes.new('ShaderNodeTexImage'), map=nt.nodes.new('ShaderNodeMapping');
+                tex.image=D.images.new(name,8,8);
+                const tc=nt.nodes.new(name==='Logo'?'ShaderNodeUVMap':'ShaderNodeTexCoord');
+                if(name==='Logo') { me.uv_layers.new({name:'Base'}); tc.uv_map='Logo'; }
+                nt.links.new(tc.outputs[name==='Logo'?'UV':name],map.inputs['Vector']);
+                nt.links.new(map.outputs['Vector'],tex.inputs['Vector']);
+                nt.links.new(tex.outputs['Color'],nt.nodes.get('Principled BSDF').inputs['Base Color']);
+            }
+        "#);
+        let out = s.ok("scene.lint", json!({}));
+        let missing: Vec<_> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] == "uv_missing")
+            .map(|r| r["objects"][0].as_str().unwrap())
+            .collect();
+        assert_eq!(missing, ["Logo", "UV"], "{out}");
+    });
+}
+
+#[test]
+fn lint_modifier_motion() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            for(const x of [0,1.5]) await bpy.ops.mesh.primitive_cube_add({location:[x,0.1*x,0]});
+            const ob=C.view_layer.objects.active; ob.name='B';
+            const target=D.objects.new('Target',null); C.scene.collection.objects.link(target);
+            target.location=[0,0,4]; target.keyframe_insert('location',{frame:1});
+            target.location=[0,0,0]; target.keyframe_insert('location',{frame:2});
+            bulk.vertex_groups({object:'B',groups:[{name:'All',weights:new Float32Array(8).fill(1)}]});
+            const hook=ob.modifiers.new('Hook','HOOK'); hook.object=target; hook.vertex_group='All'; hook.falloff_type='NONE';
+            C.scene.frame_set(1);
+        "#);
+        let moving = s.ok("scene.lint", json!({"frames":2}));
+        s.js(r#"
+            const ob=D.objects['B']; ob.modifiers.clear(); ob.animation_data_create();
+            ob.modifiers.new('Empty','ARMATURE');
+            ob.modifiers.new('Muted','ARMATURE').show_render=false;
+        "#);
+        let still = s.ok("scene.lint", json!({"frames":2}));
+        assert_eq!(
+            (moving["errors"].as_u64(), still["errors"].as_u64()),
+            (Some(1), Some(0)),
+            "{moving} / {still}"
+        );
+    });
+}
+
+#[test]
+fn lint_face_permutation() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.json");
+        s.js("C.scene.collection.objects.link(D.objects.new('U',D.meshes.new('U')))");
+        for swap in [false, true] {
+            s.ok("script.run",json!({"params":{"swap":swap},"code":r#"
+                const order=params.swap?[3,4,5,0,1,2]:[0,1,2,3,4,5];
+                D.objects['U'].data=D.meshes.new('Reordered');
+                bulk.mesh_upload({object:'U',positions:new Float32Array([0,0,0,1,0,0,0,1,0,2,0,0,3,0,0,2,1,0]),
+                    face_vertices:new Int32Array(order),face_sizes:new Int32Array([3,3]),
+                    uvs:new Float32Array(order.flatMap(i=>[[0,0],[0,0],[0,0],[0,0],[1,0],[0,1]][i]))});
+            "#}));
+            if !swap {
+                assert_eq!(
+                    s.ok("scene.lint", json!({"save_baseline":path}))["findings"][0]["kind"],
+                    "uv_collapsed"
+                );
+            } else {
+                assert_eq!(
+                    s.ok("scene.lint", json!({"baseline":path}))["findings"],
+                    json!([])
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn lint_severity_promotion() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.json");
+        s.js(r#"
+            C.scene.collection.objects.link(D.objects.new('U',D.meshes.new('U')));
+            bulk.mesh_upload({object:'U',positions:new Float32Array([0,0,0,1,0,0,0,1,0]),
+                face_vertices:new Int32Array([0,1,2]),face_sizes:new Int32Array([3]),
+                uvs:new Float32Array([0,0,2.5,0,0,1])});
+        "#);
+        assert_eq!(
+            s.ok("scene.lint", json!({"save_baseline":path}))["warnings"],
+            1
+        );
+        s.js("D.objects['U'].data.uv_layers.active.uv[1].vector=[2.5000009536743164,0]");
+        let out = s.ok("scene.lint", json!({"baseline":path,"fail_on":"error"}));
+        assert_eq!(out["ok"], false, "{out}");
+        assert_eq!(out["findings"][0]["change"], "increased");
+    });
+}
+
+const LINT_CAMERA: &str = r#"
+    const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+    C.scene.collection.objects.link(cam); cam.location=[0,0,10]; C.scene.camera=cam;
+    cam.data.type='ORTHO'; cam.data.ortho_scale=8;
+    const r=C.scene.render; r.resolution_x=800; r.resolution_y=800; r.resolution_percentage=100;
+    r.film_transparent=true; C.scene.cycles.use_denoising=false;
+"#;
+
+#[test]
+fn lint_occluded_region() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let dir = tempfile::tempdir().unwrap();
+        s.js(LINT_CAMERA);
+        s.js(r#"
+            for(const [name,x,size] of [['A',-1.25,[1.75,1,.5]],['B',1.25,[1.75,.5,.25]]]) {
+                await bpy.ops.mesh.primitive_cube_add({location:[x,0,0]});
+                const ob=C.view_layer.objects.active; ob.name=name; ob.scale=size;
+            }
+            await bpy.ops.mesh.primitive_plane_add({size:3,location:[0,0,2]});
+            C.scene.collection.objects.link(D.objects.new('U',D.meshes.new('U')));
+            bulk.mesh_upload({object:'U',positions:new Float32Array([0,0,1,1,0,1,0,1,1,2,0,1,3,0,1,2,1,1]),
+                face_vertices:new Int32Array([0,1,2,3,4,5]),face_sizes:new Int32Array([3,3]),
+                uvs:new Float32Array([0,0,0,1,1,0,0,0,1,0,0,1])});
+        "#);
+        let out = s.ok(
+            "scene.lint",
+            json!({"objects":["A","B","U"],"include_static":true,"crops":dir.path()}),
+        );
+        for kind in ["clipping", "uv_flipped"] {
+            let row = out["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["kind"] == kind)
+                .unwrap_or_else(|| panic!("{out}"));
+            assert_eq!(row["visible"], false, "{row}");
+            assert!(row["crop"].is_null());
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    });
+}
+
+#[test]
+fn lint_border_crop() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let dir = tempfile::tempdir().unwrap();
+        s.js(LINT_CAMERA);
+        s.js(r#"
+            const r=C.scene.render; r.use_border=true; r.use_crop_to_border=true; r.border_min_x=.5;
+            C.scene.collection.objects.link(D.objects.new('U',D.meshes.new('U')));
+            bulk.mesh_upload({object:'U',positions:new Float32Array([1.9,-.1,0,2.1,-.1,0,2.1,.1,0,1.9,.1,0]),
+                face_vertices:new Int32Array([0,1,2,3]),face_sizes:new Int32Array([4]),
+                uvs:new Float32Array([0,0,0,1,1,1,1,0])});
+        "#);
+        let out = s.ok("scene.lint", json!({"crops":dir.path()}));
+        let img = image::open(out["findings"][0]["crop"].as_str().unwrap())
+            .unwrap()
+            .into_rgba8();
+        assert!(
+            img.get_pixel(img.width() / 2, img.height() / 2).0[3] > 200,
+            "{out}"
+        );
+    });
+}
+
+#[test]
+fn lint_explicit_camera() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(LINT_CAMERA);
+        s.js("await bpy.ops.mesh.primitive_cube_add({}); C.view_layer.objects.active.name='U'");
+        let err = s.call("scene.lint", json!({"camera":"U"})).unwrap_err();
+        assert!(err.message.contains("Not a camera object: U"), "{err:?}");
+    });
+}
+
+#[test]
+fn lint_baseline_budget() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.json");
+        fs::write(&path, "prior").unwrap();
+        s.js(r#"
+            C.scene.collection.objects.link(D.objects.new('Grid',D.meshes.new('Grid')));
+            const p=[],f=[],sizes=[],uv=[];
+            for(let i=0;i<4096;i++) {
+                p.push(i,0,0,i+1,0,0,i,1,0); f.push(i*3,i*3+1,i*3+2);
+                sizes.push(3); uv.push(0,0,2,0,0,1);
+            }
+            bulk.mesh_upload({object:'Grid',positions:new Float32Array(p),face_vertices:new Int32Array(f),
+                face_sizes:new Int32Array(sizes),uvs:new Float32Array(uv)});
+            D.objects['Grid'].hide_viewport=true;
+        "#);
+        let result = s.call(
+            "scene.lint",
+            json!({"frames":"1:65","top":0,"save_baseline":path}),
+        );
+        assert!(result.unwrap_err().message.contains("baseline limit"));
+        assert_eq!(
+            s.js("return [D.objects['Grid'].hide_viewport,C.scene.frame_current]"),
+            json!([true, 1])
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), "prior");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     });
 }

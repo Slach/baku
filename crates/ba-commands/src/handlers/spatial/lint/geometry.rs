@@ -167,16 +167,15 @@ impl Surface {
         }
     }
 
-    fn depth(&self, p: Point) -> Option<f64> {
-        if !self.closed || !p.cmpge(self.root.bounds.0).all() || !p.cmple(self.root.bounds.1).all()
-        {
-            return None;
-        }
-        let dir = Point::new(1., 0.61982371, 0.37139531);
+    // Signed exits minus entries: an inward shell subtracts a cavity rather
+    // than filling it. Discard ambiguous rays instead of merging nearby hits
+    // (which would lose real intersections through very thin walls).
+    fn winding(&self, p: Point, dir: Point) -> Option<i64> {
         let intersects = |Bounds(lo, hi): Bounds| {
             ((lo - p) / dir).max_element().max(0.) <= ((hi - p) / dir).min_element()
         };
-        let mut hits = 0;
+        let mut winding = 0;
+        let mut grazed = false;
         self.root.visit(&self.tris, &intersects, &mut |[a, b, c]| {
             let h = dir.cross(c - a);
             let det = (b - a).dot(h);
@@ -186,11 +185,31 @@ impl Surface {
             let u = (p - a).dot(h) / det;
             let q = (p - a).cross(b - a);
             let v = dir.dot(q) / det;
-            if u >= 0. && v >= 0. && u + v <= 1. && (c - a).dot(q) / det > 0. {
-                hits += 1;
+            let edge = u.min(v).min(1. - u - v);
+            if edge >= -1e-10 && (c - a).dot(q) / det > 0. {
+                if edge <= 1e-10 {
+                    grazed = true;
+                } else {
+                    winding += if det < 0. { 1 } else { -1 };
+                }
             }
         });
-        if hits % 2 == 0 {
+        (!grazed).then_some(winding)
+    }
+
+    fn depth(&self, p: Point) -> Option<f64> {
+        if !self.closed || !p.cmpge(self.root.bounds.0).all() || !p.cmple(self.root.bounds.1).all()
+        {
+            return None;
+        }
+        let winding = [
+            Point::new(1., 0.61982371, 0.37139531),
+            Point::new(0.27182818, 1., 0.73205081),
+            Point::new(0.41421356, 0.14159265, 1.),
+        ]
+        .into_iter()
+        .find_map(|dir| self.winding(p, dir))?;
+        if winding <= 0 {
             return None;
         }
         let mut d = f64::INFINITY;
@@ -225,6 +244,7 @@ impl Surface {
             return None;
         }
         let mut outline = 0.;
+        let mut contacts = vec![];
         if crossings > 0 {
             for &a in &self.tris {
                 let bounds = Bounds::of(&a);
@@ -235,6 +255,10 @@ impl Surface {
                             outline += lo.distance(hi);
                             // Probe just inside narrow crossings that miss the regular samples.
                             let mid = (lo + hi) * 0.5;
+                            // Probe actual seams, not empty corners of their bounding box.
+                            if contacts.len() < 48 {
+                                contacts.extend([lo, mid, hi]);
+                            }
                             for (t, solid) in [(a, other), (b, self)] {
                                 for p in t {
                                     for f in [0.5, 0.125, 0.03125, 0.0078125] {
@@ -252,6 +276,7 @@ impl Surface {
         depths.sort_unstable_by(f64::total_cmp);
         let p95 = depths.len().saturating_sub(1) * 95 / 100;
         Some(Measurement {
+            contacts,
             a_in_b,
             b_in_a,
             outline_mm: outline * mm,
@@ -262,6 +287,7 @@ impl Surface {
 }
 
 pub(super) struct Measurement {
+    pub contacts: Vec<Point>,
     pub a_in_b: bool,
     pub b_in_a: bool,
     pub outline_mm: f64,
@@ -272,6 +298,69 @@ pub(super) struct Measurement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn shell(
+        lo: Point,
+        hi: Point,
+        inward: bool,
+        points: &mut Vec<Point>,
+        faces: &mut Vec<[usize; 3]>,
+    ) {
+        let base = points.len();
+        for z in [lo.z, hi.z] {
+            for (x, y) in [(lo.x, lo.y), (hi.x, lo.y), (hi.x, hi.y), (lo.x, hi.y)] {
+                points.push(Point::new(x, y, z));
+            }
+        }
+        for [a, b, c, d] in [
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [5, 1, 2, 6],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ] {
+            for mut t in [[a, b, c], [a, c, d]] {
+                if inward {
+                    t.reverse();
+                }
+                faces.push(t.map(|i| base + i));
+            }
+        }
+    }
+
+    #[test]
+    fn oriented_room_and_diagonal() {
+        let (mut points, mut faces) = (vec![], vec![]);
+        shell(
+            Point::splat(-350.),
+            Point::splat(350.),
+            false,
+            &mut points,
+            &mut faces,
+        );
+        assert_eq!(Surface::new(&points, &faces).depth(Point::ZERO), Some(350.));
+        // The first ray exits the cavity exactly on the inner X wall's diagonal.
+        shell(
+            Point::new(-200., -176., -11.),
+            Point::new(200., 242., 291.),
+            true,
+            &mut points,
+            &mut faces,
+        );
+        let room = Surface::new(&points, &faces);
+        assert_eq!(room.depth(Point::ZERO), None);
+        assert_eq!(room.depth(Point::X * 250.), Some(50.));
+        let (mut points, mut faces) = (vec![], vec![]);
+        shell(
+            Point::splat(-2.),
+            Point::splat(2.),
+            true,
+            &mut points,
+            &mut faces,
+        );
+        assert_eq!(Surface::new(&points, &faces).depth(Point::ZERO), None);
+    }
+
     #[test]
     fn outline_is_segment_length_not_box_perimeter() {
         let a = [Point::ZERO, Point::X * 2., Point::Y * 2.];

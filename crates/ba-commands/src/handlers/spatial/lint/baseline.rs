@@ -1,0 +1,148 @@
+//! Serialize each finding before peak suppression. Keep a bounded byte buffer,
+//! never an additional owned key (and its strings) per triangle per frame.
+use super::{CommandError, Hit, validation};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufReader, Read, Write},
+};
+
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ENTRIES: usize = 262_144;
+
+fn limit() -> CommandError {
+    validation(
+        "Lint baseline limit (32 MiB or 262144 findings) exceeded; reduce the frame range or object selection",
+    )
+}
+
+#[derive(Serialize, Deserialize, Hash, Eq, PartialEq)]
+#[serde(untagged)]
+pub(super) enum Triangle {
+    // Vertex membership survives polygon/loop permutations and UV edits.
+    Face([usize; 3]),
+    Ordinal(usize), // v1
+}
+
+#[derive(Serialize, Deserialize, Hash, Eq, PartialEq)]
+pub(super) struct Key {
+    pub frame: i64,
+    pub objects: Vec<String>,
+    pub kind: String,
+    pub triangle: Option<Triangle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+}
+
+pub(super) struct Writer {
+    file: tempfile::NamedTempFile,
+    buffer: Vec<u8>,
+    written: usize,
+    count: usize,
+}
+
+impl Writer {
+    pub fn new(path: &str) -> Result<Self, CommandError> {
+        Ok(Self {
+            file: super::output::stage(path.as_ref())?,
+            buffer: br#"{"version":2,"entries":["#.to_vec(),
+            written: 0,
+            count: 0,
+        })
+    }
+
+    fn flush(&mut self) -> Result<(), CommandError> {
+        self.file
+            .write_all(&self.buffer)
+            .map_err(|e| validation(format!("Writing lint baseline: {e}")))?;
+        self.written += self.buffer.len();
+        self.buffer.clear();
+        Ok(())
+    }
+
+    pub fn push(&mut self, hit: &Hit) -> Result<(), CommandError> {
+        if self.count >= MAX_ENTRIES {
+            return Err(limit());
+        }
+        if self.count > 0 {
+            self.buffer.push(b',');
+        }
+        serde_json::to_writer(&mut self.buffer, &(&hit.key, hit.value, hit.error))
+            .map_err(|e| validation(e.to_string()))?;
+        if self.written + self.buffer.len() + 2 > MAX_BYTES {
+            return Err(limit());
+        }
+        if self.buffer.len() >= 64 * 1024 {
+            self.flush()?;
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<tempfile::NamedTempFile, CommandError> {
+        self.buffer.extend_from_slice(b"]}");
+        self.flush()?;
+        Ok(self.file)
+    }
+}
+
+#[derive(Deserialize)]
+struct Entry(Key, f64, #[serde(default)] Option<bool>);
+
+#[derive(Deserialize)]
+struct Snapshot {
+    version: u32,
+    entries: Vec<Entry>,
+}
+
+pub(super) struct Baseline {
+    legacy: bool,
+    entries: HashMap<Key, (f64, bool)>,
+}
+
+impl Baseline {
+    pub fn load(path: &str) -> Result<Self, CommandError> {
+        let file = File::open(path).map_err(|e| validation(format!("{path}: {e}")))?;
+        if file
+            .metadata()
+            .map_err(|e| validation(e.to_string()))?
+            .len()
+            > MAX_BYTES as u64
+        {
+            return Err(limit());
+        }
+        let snapshot: Snapshot =
+            serde_json::from_reader(BufReader::new(file.take(MAX_BYTES as u64)))
+                .map_err(|e| validation(format!("Invalid baseline {path}: {e}")))?;
+        if !matches!(snapshot.version, 1 | 2) {
+            return Err(validation("Unsupported lint baseline version"));
+        }
+        if snapshot.entries.len() > MAX_ENTRIES {
+            return Err(limit());
+        }
+        let mut entries = HashMap::with_capacity(snapshot.entries.len());
+        for Entry(key, value, error) in snapshot.entries {
+            let error = error.unwrap_or(match key.kind.as_str() {
+                "uv_anisotropy" => value - 2.5 > 32. * f64::EPSILON,
+                "uv_density" => value - 2. > 32. * f64::EPSILON,
+                "uv_flipped" => false,
+                _ => true,
+            });
+            entries.insert(key, (value, error));
+        }
+        Ok(Self {
+            legacy: snapshot.version == 1,
+            entries,
+        })
+    }
+
+    pub fn get(&self, hit: &mut Hit) -> Option<(f64, bool)> {
+        if self.legacy
+            && let Some(i) = hit.details["triangle"].as_u64()
+        {
+            hit.key.triangle = Some(Triangle::Ordinal(i as usize));
+        }
+        self.entries.get(&hit.key).copied()
+    }
+}

@@ -1,9 +1,11 @@
 //! Opt-in scene diagnostics. Renderers never call lint; escalation runs after
 //! measurement, policy, baseline comparison and top-N selection.
+mod baseline;
 mod geometry;
 mod mesh;
 mod output;
 mod uv;
+mod visibility;
 
 use super::{
     Frame, Hierarchy, MAX_FRAMES, box_corners, box_edges, exact_pairs, gather_frames, occlusion,
@@ -11,9 +13,9 @@ use super::{
 };
 use crate::CommandContext;
 use ba_protocol::{CommandError, ErrorCode};
+use baseline::{Baseline, Key, Triangle, Writer};
 use geometry::Bounds;
 use mesh::Mesh;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -58,25 +60,12 @@ fn frames(params: &Value) -> Result<Option<Vec<i64>>, CommandError> {
     Ok(Some(list))
 }
 
-#[derive(Serialize, Deserialize, Hash, Eq, PartialEq, Clone)]
-struct Key {
-    frame: i64,
-    objects: Vec<String>,
-    kind: String,
-    triangle: Option<usize>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Snapshot {
-    version: u32,
-    entries: Vec<(Key, f64)>,
-}
-
 struct Hit {
     key: Key,
     value: f64,
     error: bool,
     bounds: Bounds,
+    probes: Vec<glam::DVec3>,
     details: Value,
 }
 
@@ -96,8 +85,9 @@ struct Track {
 
 #[derive(Default)]
 struct Scan {
-    old: Option<HashMap<Key, f64>>,
-    save: Option<Vec<(Key, f64)>>,
+    old: Option<Baseline>,
+    save: Option<Writer>,
+    pending: Vec<Hit>,
     tracks: BTreeMap<(Vec<String>, String), Track>,
     signatures: HashMap<String, blake3::Hash>,
     moving: HashSet<String>,
@@ -107,11 +97,19 @@ struct Scan {
 }
 
 impl Scan {
-    fn observe(&mut self, mut hit: Hit, frame: &Frame, size: [i64; 2], visible: &HashSet<&str>) {
-        let key = &hit.key;
+    fn observe(
+        &mut self,
+        mut hit: Hit,
+        engine: &blender_sys::BlenderEngine,
+        frame: &Frame,
+        size: [i64; 2],
+        visible: &HashSet<&str>,
+    ) -> Result<(), CommandError> {
         if let Some(save) = &mut self.save {
-            save.push((key.clone(), hit.value));
+            save.push(&hit)?;
         }
+        let before = self.old.as_ref().and_then(|old| old.get(&mut hit));
+        let key = &hit.key;
         let track = self
             .tracks
             .entry((key.objects.clone(), key.kind.clone()))
@@ -124,10 +122,10 @@ impl Scan {
         if (hit.value - *track.first.get_or_insert(hit.value)).abs() > 1e-5 {
             track.changed = true;
         }
-        if let Some(old) = &self.old {
-            if let Some(&before) = old.get(key) {
-                if hit.value <= before + 1e-5 {
-                    return;
+        if self.old.is_some() {
+            if let Some((before, error)) = before {
+                if (error || !hit.error) && hit.value <= before + 1e-5 {
+                    return Ok(());
                 }
                 hit.details["previous_value"] = json!(before);
                 hit.details["change"] = json!("increased");
@@ -146,7 +144,7 @@ impl Scan {
                 .as_ref()
                 .is_some_and(|p| p.value >= hit.value && p.details["visible"] != false)
         {
-            return;
+            return Ok(());
         }
         if let Some(cam) = frame
             .camera
@@ -168,18 +166,46 @@ impl Scan {
                 .bounds
                 .map(|b| pixels(b, size[0], size[1]))
                 .unwrap_or(Value::Null);
+            // Preserve the existing whole-object filter for static kitbashes.
+            // Only depth-tested visibility is exposed to callers and crops.
             track.visible |= shown;
         } else {
             track.visible = true;
         }
-        if track.peak.as_ref().is_none_or(|old| {
-            hit.value > old.value
-                || (hit.value == old.value
-                    && hit.details["visible"] == true
-                    && old.details["visible"] != true)
-        }) {
-            track.peak = Some(hit);
+        self.pending.push(hit);
+        if self.pending.len() >= 128 {
+            self.flush(engine, frame)?;
         }
+        Ok(())
+    }
+
+    fn flush(
+        &mut self,
+        engine: &blender_sys::BlenderEngine,
+        frame: &Frame,
+    ) -> Result<(), CommandError> {
+        if let Some(cam) = frame
+            .camera
+            .as_ref()
+            .filter(|c| matches!(c.kind.as_str(), "PERSP" | "ORTHO"))
+        {
+            visibility::check(engine, cam, &mut self.pending)?;
+        }
+        for hit in self.pending.drain(..) {
+            let track = self
+                .tracks
+                .get_mut(&(hit.key.objects.clone(), hit.key.kind.clone()))
+                .unwrap();
+            if track.peak.as_ref().is_none_or(|old| {
+                hit.value > old.value
+                    || (hit.value == old.value
+                        && hit.details["visible"] == true
+                        && old.details["visible"] != true)
+            }) {
+                track.peak = Some(hit);
+            }
+        }
+        Ok(())
     }
 
     fn frame(
@@ -189,13 +215,8 @@ impl Scan {
         hierarchy: &Hierarchy,
         frame: &Frame,
         size: [i64; 2],
+        (meshes, mm): (Vec<Mesh>, f64),
     ) -> Result<(), CommandError> {
-        let (meshes, mm) = mesh::read(frame).map_err(|e| {
-            CommandError::new(
-                ErrorCode::BlenderError,
-                format!("Lint frame {}: {e}", frame.frame),
-            )
-        })?;
         let mut hits = vec![];
         let mut targets = vec![];
         for m in &meshes {
@@ -277,6 +298,7 @@ impl Scan {
                 objects: vec![m.name.clone()],
                 kind: kind.into(),
                 triangle,
+                layer: None,
             };
             if m.missing {
                 self.observe(
@@ -285,36 +307,56 @@ impl Scan {
                         value: 1.,
                         error: true,
                         bounds: m.bounds,
+                        probes: vec![],
                         details: json!({}),
                     },
+                    ctx.engine,
                     frame,
                     size,
                     &visible,
-                );
+                )?;
             }
-            for i in &m.issues {
-                self.observe(
-                    Hit {
-                        key: key(i.kind, Some(i.triangle)),
-                        value: i.value,
-                        error: i.error,
-                        bounds: Bounds::of(&m.triangle(i.triangle)),
-                        details: if i.kind == "uv_density" || i.kind == "uv_anisotropy" {
-                            json!({"ratio":i.value})
-                        } else {
-                            json!({})
+            for (layer, issues) in &m.issues {
+                for i in issues {
+                    let tri = m.triangle(i.triangle);
+                    let center = (tri[0] + tri[1] + tri[2]) / 3.;
+                    let mut face = m.faces[i.triangle];
+                    face.sort_unstable();
+                    let mut key = key(i.kind, Some(Triangle::Face(face)));
+                    key.layer = layer.clone();
+                    let mut details = json!({"triangle":i.triangle});
+                    if let Some(name) = layer {
+                        details["uv_map"] = json!(name);
+                    }
+                    if matches!(i.kind, "uv_density" | "uv_anisotropy") {
+                        details["ratio"] = json!(i.value);
+                    }
+                    self.observe(
+                        Hit {
+                            key,
+                            value: i.value,
+                            error: i.error,
+                            bounds: Bounds::of(&tri),
+                            probes: vec![
+                                center,
+                                tri[0].lerp(center, 0.1),
+                                tri[1].lerp(center, 0.1),
+                                tri[2].lerp(center, 0.1),
+                            ],
+                            details,
                         },
-                    },
-                    frame,
-                    size,
-                    &visible,
-                );
+                        ctx.engine,
+                        frame,
+                        size,
+                        &visible,
+                    )?;
+                }
             }
         }
         for hit in hits {
-            self.observe(hit, frame, size, &visible);
+            self.observe(hit, ctx.engine, frame, size, &visible)?;
         }
-        Ok(())
+        self.flush(ctx.engine, frame)
     }
 
     fn findings(self) -> Vec<Value> {
@@ -351,8 +393,7 @@ impl Scan {
                 } else {
                     "animated"
                 });
-            } else if let Some(t) = hit.key.triangle {
-                row["triangle"] = json!(t);
+            } else if hit.key.triangle.is_some() {
                 row["triangle_samples"] = json!(track.count);
             }
             ranked.push((hit.error, hit.value, row));
@@ -383,7 +424,9 @@ fn pair(a: &Mesh, b: &Mesh, frame: i64, mm: f64, row: &Value) -> Option<Hit> {
             objects: vec![a.name.clone(), b.name.clone()],
             kind: kind.into(),
             triangle: None,
+            layer: None,
         },
+        probes: m.contacts,
         value: m.max.unwrap_or(0.),
         error: true,
         bounds,
@@ -394,7 +437,10 @@ fn pair(a: &Mesh, b: &Mesh, frame: i64, mm: f64, row: &Value) -> Option<Hit> {
 pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let mut scan = Scan {
         include_static: params["include_static"] == true,
-        save: params.get("save_baseline").map(|_| vec![]),
+        save: params["save_baseline"]
+            .as_str()
+            .map(Writer::new)
+            .transpose()?,
         ..Default::default()
     };
     for pair in params["allowlist"].as_array().into_iter().flatten() {
@@ -414,15 +460,12 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         scan.allowed.insert((a.min(b).into(), a.max(b).into()));
     }
     if let Some(path) = params["baseline"].as_str() {
-        let bytes = std::fs::read(path).map_err(|e| validation(format!("{path}: {e}")))?;
-        let baseline: Snapshot = serde_json::from_slice(&bytes)
-            .map_err(|e| validation(format!("Invalid baseline {path}: {e}")))?;
-        if baseline.version != 1 {
-            return Err(validation("Unsupported lint baseline version"));
-        }
-        scan.old = Some(baseline.entries.into_iter().collect());
+        scan.old = Some(Baseline::load(path)?);
     }
     let mut payload = serde_json::Map::new();
+    if params["camera"].is_string() {
+        payload.insert("camera_required".into(), json!(true));
+    }
     for k in ["objects", "camera"] {
         if let Some(v) = params.get(k) {
             payload.insert(k.into(), v.clone());
@@ -431,15 +474,24 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     let hierarchy = Hierarchy::gather(ctx.engine)?;
     let gathered = gather_frames(ctx.engine, params, payload, frames(params)?)?;
     scan.samples = gathered.frames.iter().map(|f| f.frame).collect();
-    for frame in &gathered.frames {
-        scan.frame(
-            ctx,
-            params,
-            &hierarchy,
-            frame,
-            [gathered.width, gathered.height],
-        )?;
-    }
+    // Unhide before seeking: hidden parents and rigs otherwise miss animation
+    // evaluation, even if re-enabled immediately before copying the mesh.
+    let names = hierarchy.nodes.keys().cloned().collect::<Vec<_>>();
+    crate::handlers::scene::with_viewport_enabled(ctx.engine, &names, || {
+        for frame in &gathered.frames {
+            mesh::with_frame(frame, |geometry| {
+                scan.frame(
+                    ctx,
+                    params,
+                    &hierarchy,
+                    frame,
+                    [gathered.width, gathered.height],
+                    geometry,
+                )
+            })?;
+        }
+        Ok(())
+    })?;
     let snapshot = scan.save.take();
     let frames = scan.samples.clone();
     let mut findings = scan.findings();
@@ -455,12 +507,7 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         output::crops(ctx, dir, &mut findings)?;
     }
     if let (Some(entries), Some(path)) = (snapshot, params["save_baseline"].as_str()) {
-        let bytes = serde_json::to_vec(&Snapshot {
-            version: 1,
-            entries,
-        })
-        .map_err(|e| validation(e.to_string()))?;
-        output::write(ctx, path.as_ref(), &bytes)?;
+        output::publish(ctx, path.as_ref(), entries.finish()?)?;
     }
     Ok(json!({"ok":ok,"errors":errors,"warnings":warnings,"frames":frames,"findings":findings}))
 }

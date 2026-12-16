@@ -1,5 +1,6 @@
 use super::{CommandContext, CommandError, Value, json, validation};
 use crate::HandlerRegistry;
+use crate::handlers::{render::window, scene::rna_opt};
 use image::{Rgba, RgbaImage};
 use std::{
     collections::BTreeMap,
@@ -7,19 +8,22 @@ use std::{
     path::Path,
 };
 
-pub(super) fn write(
-    ctx: &mut CommandContext<'_>,
-    path: &Path,
-    bytes: &[u8],
-) -> Result<(), CommandError> {
+pub(super) fn stage(path: &Path) -> Result<tempfile::NamedTempFile, CommandError> {
     let failed = |e: std::io::Error| validation(format!("Writing {}: {e}", path.display()));
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(failed)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(failed)?;
-    file.write_all(bytes).map_err(failed)?;
+    tempfile::NamedTempFile::new_in(parent).map_err(failed)
+}
+
+pub(super) fn publish(
+    ctx: &mut CommandContext<'_>,
+    path: &Path,
+    file: tempfile::NamedTempFile,
+) -> Result<(), CommandError> {
+    let failed = |e: std::io::Error| validation(format!("Writing {}: {e}", path.display()));
     let tracked = ctx
         .state
         .before_file_write(path, ctx.config.file_rollback_max_bytes)?;
@@ -31,12 +35,29 @@ pub(super) fn write(
     Ok(())
 }
 
-fn highlight(image: &RgbaImage, row: &Value) -> RgbaImage {
+fn highlight(
+    image: &RgbaImage,
+    row: &Value,
+    canvas: [u32; 2],
+    rect: [u32; 4],
+) -> Option<RgbaImage> {
     let (w, h) = image.dimensions();
+    let local = |i: usize| {
+        let axis = i % 2;
+        let full = row["resolution"][axis].as_f64().unwrap_or(1.).max(1.);
+        row["bbox_px"][i].as_f64().unwrap_or(0.) / full * f64::from(canvas[axis])
+            - f64::from(rect[axis])
+    };
+    if local(2) < 0.
+        || local(3) < 0.
+        || local(0) >= f64::from(rect[2])
+        || local(1) >= f64::from(rect[3])
+    {
+        return None;
+    }
     let [x, y, r, b] = std::array::from_fn(|i| {
         let size = if i % 2 == 0 { w } else { h };
-        let full = row["resolution"][i % 2].as_f64().unwrap_or(1.).max(1.);
-        let pixel = row["bbox_px"][i].as_f64().unwrap_or(0.) / full * size as f64;
+        let pixel = local(i) / f64::from(rect[2 + i % 2]) * f64::from(size);
         (pixel.round() as u32).min(size - 1)
     });
     let padding = ((r - x).max(b - y) / 4).max(24);
@@ -58,7 +79,7 @@ fn highlight(image: &RgbaImage, row: &Value) -> RgbaImage {
         crop.put_pixel(x - left, j - top, ink);
         crop.put_pixel(r - left, j - top, ink);
     }
-    crop
+    Some(crop)
 }
 
 pub(super) fn crops(
@@ -88,8 +109,14 @@ pub(super) fn crops(
         let w = first["resolution"][0].as_f64().unwrap_or(1.);
         let h = first["resolution"][1].as_f64().unwrap_or(1.);
         let scale = (1280. / w.max(h)).min(1.);
+        let canvas = [w, h].map(|v| (v * scale).round().max(4.) as u32);
+        let border = window::border(ctx.engine).filter(|_| {
+            rna_opt(ctx.engine, "scene.render.use_crop_to_border") == Some(json!(true))
+        });
+        let rect = window::render_window(canvas, border.unwrap_or([0., 0., 1., 1.]))
+            .map_err(|e| validation(e.to_string()))?;
         let opts = json!({"path":path,"frame":frame,"camera":first["camera"],"samples":2,"engine":"CYCLES","device":"CPU","attach":"none","file_format":"PNG",
-            "width":(w*scale).round().max(4.) as u32,"height":(h*scale).round().max(4.) as u32});
+            "width":canvas[0],"height":canvas[1]});
         handlers.dispatch(
             "render.frame",
             &opts,
@@ -102,12 +129,17 @@ pub(super) fn crops(
             .map_err(|e| validation(e.to_string()))?
             .into_rgba8();
         for i in indices {
-            let crop = highlight(&image, &rows[i]);
+            let Some(crop) = highlight(&image, &rows[i], canvas, rect) else {
+                continue;
+            };
             let mut bytes = Cursor::new(vec![]);
             crop.write_to(&mut bytes, image::ImageFormat::Png)
                 .map_err(|e| validation(e.to_string()))?;
             let file = Path::new(dir).join(format!("lint-{frame}-{i}.png"));
-            write(ctx, &file, bytes.get_ref())?;
+            let mut tmp = stage(&file)?;
+            tmp.write_all(bytes.get_ref())
+                .map_err(|e| validation(format!("Writing {}: {e}", file.display())))?;
+            publish(ctx, &file, tmp)?;
             rows[i]["crop"] = json!(file);
         }
     }

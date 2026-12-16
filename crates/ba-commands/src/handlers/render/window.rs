@@ -20,7 +20,7 @@ pub fn render_window([w, h]: [u32; 2], border: [f32; 4]) -> Result<[u32; 4]> {
     Ok([x0, h - y1, x1 - x0, y1 - y0])
 }
 
-pub(super) fn border(eng: &BlenderEngine) -> Option<[f32; 4]> {
+pub(crate) fn border(eng: &BlenderEngine) -> Option<[f32; 4]> {
     if rna_bool(eng, "scene.render.use_border") != Some(true) {
         return None;
     }
