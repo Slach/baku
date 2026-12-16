@@ -16,18 +16,37 @@ pub trait Payload: Sized {
     fn unpack(bytes: &[u8]) -> Result<Self>;
 }
 
+fn signature(id: &str, hash: &str) -> Result<String> {
+    key("cache:v1", &(id, hash))
+}
+
+// A warm build still owes the caller usable seek blocks, checkpoints,
+// AAC and GOPs. Check exact payloads without deserializing the DSP state.
+pub fn check(root: &Path, id: &str, digest: &str) -> Result<()> {
+    ensure!(
+        id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "bad object key"
+    );
+    let data = fs::read(root.join("objects").join(id))?;
+    let (proof, bytes) = data.split_at_checked(64).context("short artifact")?;
+    ensure!(
+        proof == signature(id, digest)?.as_bytes() && sha256(bytes) == digest,
+        "changed artifact"
+    );
+    Ok(())
+}
+
 pub fn cached<T: Payload>(
     root: &Path,
     id: &str,
     make: impl FnOnce() -> Result<T>,
 ) -> Result<Artifact<T>> {
     let file = root.join("objects").join(id);
-    let signature = |hash: &str| key("cache:v1", &(id, hash));
     if let Ok(data) = fs::read(&file)
         && let Some((proof, payload)) = data.split_at_checked(64)
     {
         let digest = sha256(payload);
-        if proof == signature(&digest)?.as_bytes()
+        if proof == signature(id, &digest)?.as_bytes()
             && let Ok(value) = T::unpack(payload)
         {
             return Ok(Artifact {
@@ -46,7 +65,7 @@ pub fn cached<T: Payload>(
     let dir = root.join("objects");
     fs::create_dir_all(&dir)?;
     let mut stage = tempfile::NamedTempFile::new_in(&dir)?;
-    stage.write_all(signature(&digest)?.as_bytes())?;
+    stage.write_all(signature(id, &digest)?.as_bytes())?;
     stage.write_all(&payload)?;
     stage.persist(file)?;
     Ok(Artifact {

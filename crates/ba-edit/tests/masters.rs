@@ -436,3 +436,51 @@ fn dsp_cache_resume_and_master_seeks_are_sample_exact() -> Result<()> {
     p.verify(None)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the bundled FFmpeg SDK"]
+fn warm_build_rechecks_master_proof_and_sealed_png_bytes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    RgbImage::from_pixel(96, 64, Rgb([16, 160, 56])).save(root.join("still.png"))?;
+    let p = Project::open(root)?;
+    p.init(serde_json::from_value(json!({
+        "schema":"baku.edit/1","rate":[24,1],"canvas":[96,64],
+        "shots":{"s":{"pick":"a","takes":{"a":{"available":[0,1],"source":{"kind":"png","images":"still.png"}}}}},
+        "clips":[{"id":"c","shot":"s","at":[0,24],"ramp":[[0,0],[24,0]]}]
+    }))?)?;
+    let cold = p.build(None)?;
+    let warm = p.build(None)?;
+    let path = |b: &ba_edit::Build| root.join("masters").join(&b.generation).join("sdr.mp4");
+    let original = fs::read(path(&cold))?;
+    assert_eq!(fs::read(path(&warm))?, original);
+    assert_eq!(warm.sources["s"].hit_verified, 1);
+    assert!(warm.movies[0].segments.iter().all(|s| !s.encoded));
+    let mut changed = original.clone();
+    let middle = changed.len() / 2;
+    changed[middle] ^= 1;
+    fs::write(path(&warm), changed)?;
+    assert!(p.verify(None).is_err());
+    let repair = p.build(None)?;
+    assert_eq!(fs::read(path(&repair))?, original);
+    assert_eq!(fs::read(path(&cold))?, original);
+    fs::write(path(&repair), &original[..middle])?;
+    assert!(p.verify(None).is_err());
+    let restored = p.build(None)?;
+    assert_eq!(fs::read(path(&restored))?, original);
+    let proof = path(&restored).with_file_name("proof.json");
+    fs::write(proof, b"{}")?;
+    assert!(p.verify(None).is_err());
+    let blobs = root.join(".baku-edit/source/blobs");
+    let frame = fs::read_dir(blobs)?.next().unwrap()?.path();
+    let mut png = fs::read(&frame)?;
+    let last = png.len() - 1;
+    png[last] ^= 1;
+    fs::write(&frame, png)?;
+    let recovered = p.build(None)?;
+    assert_eq!(recovered.sources["s"].rejected, 1);
+    assert_eq!(fs::read(frame)?, fs::read(root.join("still.png"))?);
+    assert_eq!(fs::read(path(&recovered))?, original);
+    p.verify(None)?;
+    Ok(())
+}

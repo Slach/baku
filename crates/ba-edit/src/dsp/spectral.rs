@@ -3,7 +3,7 @@
 //! Both clocks advance only in integer samples, even for non-hop-sized reads.
 use rustfft::{Fft, FftDirection, algorithm::Radix4, num_complex::Complex64};
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::{cell::RefCell, f64::consts::PI, sync::LazyLock};
 
 const N: usize = 2048;
 const HOP: usize = N / 4;
@@ -66,7 +66,17 @@ fn e1(x: f64) -> f64 {
     if x < 1. {
         let mut sum = -std::f64::consts::EULER_GAMMA - x.ln();
         let mut term = 1.;
-        for i in 1..=10 {
+        for i in 1..=5 {
+            term *= -x / i as f64;
+            sum -= term / i as f64;
+        }
+        // For x <= .005, E1 > 4 and term 6 is at most
+        // .005^6 / (6 * 6!) < 4e-18. Each remaining addend is
+        // smaller than half an ulp, so none changes the legacy sum.
+        if x <= 0.005 {
+            return sum;
+        }
+        for i in 6..=10 {
             term *= -x / i as f64;
             sum -= term / i as f64;
         }
@@ -102,6 +112,52 @@ impl Bin {
     }
 }
 
+// Keep the original scalar radix order and f64 window. A different FFT
+// factorization changes rounding in the decision-directed feedback path.
+struct Plans {
+    forward: Radix4<f64>,
+    inverse: Radix4<f64>,
+    window: [f64; N],
+    scale: f64,
+}
+static PLANS: LazyLock<Plans> = LazyLock::new(|| {
+    let window = std::array::from_fn(|i| {
+        ((i as f64 + 0.5) * PI / N as f64).sin() * std::f64::consts::FRAC_1_SQRT_2
+    });
+    Plans {
+        forward: Radix4::new(N, FftDirection::Forward),
+        inverse: Radix4::new(N, FftDirection::Inverse),
+        scale: scale(&window),
+        window,
+    }
+});
+fn scale(support: &[f64]) -> f64 {
+    0.5 * (N as f64 / 4.) / support.iter().map(|w| w * w).sum::<f64>()
+}
+
+struct Workspace {
+    time: Vec<Complex64>,
+    scratch: Vec<Complex64>,
+    channels: [Vec<Complex64>; 2],
+}
+thread_local! {
+    static WORK: RefCell<Workspace> = RefCell::new(Workspace::new());
+}
+
+impl Workspace {
+    fn new() -> Self {
+        let len = PLANS
+            .forward
+            .get_outofplace_scratch_len()
+            .max(PLANS.inverse.get_outofplace_scratch_len());
+        Self {
+            time: vec![Complex64::default(); N],
+            scratch: vec![Complex64::default(); len],
+            channels: std::array::from_fn(|_| vec![Complex64::default(); N]),
+        }
+    }
+}
+
 impl Spectral {
     pub(super) fn render(
         &mut self,
@@ -125,75 +181,98 @@ impl Spectral {
         self.bins.resize(BINS, Bin::default());
         self.input.resize(N, [0; 2]);
         self.sum.resize(N, [0; 2]);
-        let forward = Radix4::new(N, FftDirection::Forward);
-        let inverse = Radix4::new(N, FftDirection::Inverse);
-        let mut scratch = vec![
-            Complex64::default();
-            forward
-                .get_inplace_scratch_len()
-                .max(inverse.get_inplace_scratch_len())
-        ];
-        let window: Vec<_> = (0..N)
-            .map(|i| ((i as f64 + 0.5) * PI / N as f64).sin() * std::f64::consts::FRAC_1_SQRT_2)
-            .collect();
-        let mut channels = [vec![Complex64::default(); N], vec![Complex64::default(); N]];
-        while output.len() < len {
-            self.input.copy_within(HOP.., 0);
-            for x in &mut self.input[OVERLAP..] {
-                *x = read(offset).map(f64::to_bits);
-                offset += 1;
-            }
-            for (c, data) in channels.iter_mut().enumerate() {
-                for (i, v) in data.iter_mut().enumerate() {
-                    *v = Complex64::new(f64::from_bits(self.input[i][c]) * window[i], 0.);
+        WORK.with_borrow_mut(|work| {
+            while output.len() < len {
+                self.input.copy_within(HOP.., 0);
+                for x in &mut self.input[OVERLAP..] {
+                    *x = read(offset).map(f64::to_bits);
+                    offset += 1;
                 }
-                forward.process_with_scratch(data, &mut scratch);
-            }
-            let lead = if self.active < 3 {
-                self.input
-                    .iter()
-                    .take_while(|pair| pair.iter().all(|&x| f64::from_bits(x).abs() < 1e-15))
-                    .count()
-            } else {
-                0
-            };
-            // Normalize by the window support since actual signal entry,
-            // not the global hop clock (which includes any digital silence).
-            let scale = 0.5 * (N as f64 / 4.)
-                / window[lead.min(OVERLAP)..]
-                    .iter()
-                    .map(|w| w * w)
-                    .sum::<f64>();
-            let power: [f64; BINS] = std::array::from_fn(|k| {
-                scale * (channels[0][k].norm_sqr() + channels[1][k].norm_sqr())
-            });
-            let gains = self.mask(&power, lead, floor);
-            for (c, data) in channels.iter_mut().enumerate() {
-                for (i, v) in data.iter_mut().enumerate() {
-                    let k = i.min(N - i);
-                    let gain = gains[k].max(smooth(&gains, k));
-                    *v *= 1. - strength * (1. - gain);
-                }
-                inverse.process_with_scratch(data, &mut scratch);
-                for (i, v) in data.iter().enumerate() {
-                    let sum = &mut self.sum[i][c];
-                    *sum = (f64::from_bits(*sum) + v.re * window[i] / N as f64).to_bits();
-                }
-            }
-            self.hops += 1;
-            if self.hops > OVERLAP / HOP {
-                for &x in &self.sum[..HOP] {
-                    if output.len() < len {
-                        output.push(x.map(f64::from_bits));
-                    } else {
-                        self.pending.push(x);
+                self.transform(work, strength, floor);
+                self.hops += 1;
+                if self.hops > OVERLAP / HOP {
+                    for &x in &self.sum[..HOP] {
+                        if output.len() < len {
+                            output.push(x.map(f64::from_bits));
+                        } else {
+                            self.pending.push(x);
+                        }
                     }
                 }
+                self.sum.copy_within(HOP.., 0);
+                self.sum[OVERLAP..].fill([0; 2]);
             }
-            self.sum.copy_within(HOP.., 0);
-            self.sum[OVERLAP..].fill([0; 2]);
-        }
+        });
         output
+    }
+
+    fn transform(&mut self, work: &mut Workspace, strength: f64, floor: f64) {
+        let Plans {
+            forward,
+            inverse,
+            window,
+            scale: full_scale,
+        } = &*PLANS;
+
+        let Workspace {
+            time,
+            scratch,
+            channels,
+        } = work;
+        // Only an entirely empty analysis window is a zero transform.
+        // Still drain the preceding overlap and advance both clocks.
+        if self.input.iter().all(|&pair| pair == [0; 2]) {
+            self.active = 0;
+            return;
+        }
+        // Mono sources are expanded to stereo at import. A shared
+        // transform is exact only when the *entire* support agrees.
+        let mono = self.input.iter().all(|p| p[0] == p[1]);
+        let count = if mono { 1 } else { 2 };
+        for (c, data) in channels[..count].iter_mut().enumerate() {
+            for (i, v) in time.iter_mut().enumerate() {
+                *v = Complex64::new(f64::from_bits(self.input[i][c]) * window[i], 0.);
+            }
+            forward.process_outofplace_with_scratch(time, data, scratch);
+        }
+        let lead = if self.active < 3 {
+            self.input
+                .iter()
+                .take_while(|pair| pair.iter().all(|&x| f64::from_bits(x).abs() < 1e-15))
+                .count()
+        } else {
+            0
+        };
+        // Normalize by the window support since actual signal entry,
+        // not the global hop clock (which includes any digital silence).
+        let scale = if lead == 0 {
+            *full_scale
+        } else {
+            scale(&window[lead.min(OVERLAP)..])
+        };
+        let power: [f64; BINS] = std::array::from_fn(|k| {
+            scale * (channels[0][k].norm_sqr() + channels[count - 1][k].norm_sqr())
+        });
+        let gains = self.mask(&power, lead, floor);
+        // One smoothed mask serves both channels and both mirror bins.
+        let mask: [f64; BINS] = std::array::from_fn(|k| {
+            let gain = gains[k].max(smooth(&gains, k));
+            1. - strength * (1. - gain)
+        });
+        for (c, data) in channels[..count].iter_mut().enumerate() {
+            for (i, v) in data.iter_mut().enumerate() {
+                *v *= mask[i.min(N - i)];
+            }
+            inverse.process_outofplace_with_scratch(data, time, scratch);
+            for (i, v) in time.iter().enumerate() {
+                let add = v.re * window[i] / N as f64;
+                let pair = &mut self.sum[i];
+                pair[c] = (f64::from_bits(pair[c]) + add).to_bits();
+                if mono {
+                    pair[1] = (f64::from_bits(pair[1]) + add).to_bits();
+                }
+            }
+        }
     }
 
     fn mask(&mut self, power: &[f64; BINS], lead: usize, floor: f64) -> [f64; BINS] {
@@ -223,21 +302,19 @@ impl Spectral {
         }
         let age = self.active;
         self.active += 1;
-        let mut quiet = [false; BINS];
+        // Two zero guard cells avoid rechecking both edges for each bin.
+        let mut quiet = [(0., 0u8); BINS + 2];
         for (k, b) in self.bins.iter_mut().enumerate() {
-            quiet[k] = b.first.update(smooth(power, k), age) < 3.;
+            if b.first.update(smooth(power, k), age) < 3. {
+                quiet[k + 1] = (power[k], 1);
+            }
         }
         let mut gains = [0.; BINS];
         for (k, b) in self.bins.iter_mut().enumerate() {
-            let (mut sum, mut count) = (0., 0.);
-            for j in k.saturating_sub(1)..=(k + 1).min(BINS - 1) {
-                if quiet[j] {
-                    sum += power[j];
-                    count += 1.;
-                }
-            }
-            let background = if count > 0. {
-                sum / count
+            let [left, center, right] = [quiet[k], quiet[k + 1], quiet[k + 2]];
+            let count = left.1 + center.1 + right.1;
+            let background = if count > 0 {
+                (left.0 + center.0 + right.0) / f64::from(count)
             } else {
                 smooth(power, k)
             };

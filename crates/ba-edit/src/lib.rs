@@ -25,6 +25,7 @@ pub mod mix;
 pub mod model;
 pub mod mp4;
 pub mod paint;
+mod parallel;
 mod picture;
 mod project;
 mod reel;

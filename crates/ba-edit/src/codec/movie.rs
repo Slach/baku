@@ -209,10 +209,17 @@ impl Decoder {
             ensure!(!codec.is_null(), "missing decoder");
             let ctx = Owned::new((av.avcodec_alloc_context3)(codec), av.avcodec_free_context)?;
             av.check((av.avcodec_parameters_to_context)(ctx.0, p))?;
+            let threads = match kind {
+                Kind::Picture(v) => {
+                    crate::parallel::workers(u64::from(v.size[0]) * u64::from(v.size[1])).min(10)
+                }
+                Kind::Sound => 1,
+            };
+            let threads = CString::new(threads.to_string())?;
             av.check((av.av_opt_set)(
                 ctx.0,
                 c"threads".as_ptr(),
-                c"2".as_ptr(),
+                threads.as_ptr(),
                 0,
             ))?;
             av.check((av.av_opt_set)(
@@ -260,27 +267,47 @@ impl Decoder {
     }
 }
 
-fn yuv(frame: &Frame, v: Video) -> Result<[Vec<u8>; 3]> {
-    let mut result: [Vec<u8>; 3] = Default::default();
-    for (i, plane) in result.iter_mut().enumerate() {
-        let subsample = usize::from(i > 0);
-        let width = (v.size[0] as usize >> subsample) << usize::from(v.hdr);
-        let height = v.size[1] as usize >> subsample;
-        let stride = usize::try_from(frame.stride[i])?;
-        ensure!(
-            stride >= width && !frame.data[i].is_null(),
-            "unexpected decoder plane"
-        );
-        plane.reserve_exact(width * height);
-        for row in 0..height {
-            // SAFETY: exact decoded format/shape checked before entry. Ignore
-            // padding; each row is valid for at least width bytes.
-            plane.extend_from_slice(unsafe {
-                slice::from_raw_parts(frame.data[i].add(stride * row), width)
-            });
-        }
-    }
-    Ok(result)
+// Validate every plane, including chroma on frames that need only a
+// black-frame decision. Keep borrowed rows inside the decoder callback.
+fn rows(frame: &Frame, v: Video, i: usize) -> Result<impl Iterator<Item = &[u8]>> {
+    let subsample = usize::from(i > 0);
+    let width = (v.size[0] as usize >> subsample) << usize::from(v.hdr);
+    let height = v.size[1] as usize >> subsample;
+    let stride = usize::try_from(frame.stride[i])?;
+    ensure!(
+        stride >= width && !frame.data[i].is_null(),
+        "unexpected decoder plane"
+    );
+    Ok((0..height).map(move |row| {
+        // SAFETY: decoded shape and format checked by decode_frames; the
+        // frame stays referenced through this borrow. Ignore row padding.
+        unsafe { slice::from_raw_parts(frame.data[i].add(stride * row), width) }
+    }))
+}
+
+pub(crate) fn decode_black(
+    path: &Path,
+    v: Video,
+    frames: u32,
+    samples: usize,
+    mut read: impl FnMut(u32, bool),
+) -> Result<Vec<f32>> {
+    decode_frames(path, v, frames, samples, |index, frame| {
+        let _u = rows(frame, v, 1)?;
+        let _v = rows(frame, v, 2)?;
+        let black = rows(frame, v, 0)?.all(|row| {
+            if v.hdr {
+                row.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|x| u16::from_le_bytes(*x) <= 68)
+            } else {
+                row.iter().all(|&y| y <= 17)
+            }
+        });
+        read(index, black);
+        Ok(())
+    })
 }
 
 /// Full presentation check, including delayed decoder output. `read` gets
@@ -291,7 +318,44 @@ pub fn decode(
     v: Video,
     frames: u32,
     samples: usize,
+    read: impl FnMut(u32, [&[u8]; 3]) -> Result<()>,
+) -> Result<Vec<f32>> {
+    decode_selected(path, v, frames, samples, |_| true, read)
+}
+
+pub(crate) fn decode_selected(
+    path: &Path,
+    v: Video,
+    frames: u32,
+    samples: usize,
+    want: impl Fn(u32) -> bool,
     mut read: impl FnMut(u32, [&[u8]; 3]) -> Result<()>,
+) -> Result<Vec<f32>> {
+    let mut planes: [Vec<u8>; 3] = Default::default();
+    decode_frames(path, v, frames, samples, |index, frame| {
+        let selected = want(index);
+        for (i, plane) in planes.iter_mut().enumerate() {
+            let rows = rows(frame, v, i)?;
+            if selected {
+                plane.clear();
+                for row in rows {
+                    plane.extend_from_slice(row);
+                }
+            }
+        }
+        if selected {
+            read(index, planes.each_ref().map(Vec::as_slice))?;
+        }
+        Ok(())
+    })
+}
+
+fn decode_frames(
+    path: &Path,
+    v: Video,
+    frames: u32,
+    samples: usize,
+    mut read: impl FnMut(u32, &Frame) -> Result<()>,
 ) -> Result<Vec<f32>> {
     let av = sys::get()?;
     let path = filename(path)?;
@@ -321,7 +385,7 @@ pub fn decode(
         )
     };
     let mut index = 0;
-    let mut audio = Vec::new();
+    let mut audio = Vec::with_capacity(samples.min(48_000 * 180) * 2);
     let mut feed = |i: usize, packet: *const Packet| {
         decoders[i].push(packet, |frame| {
             if i == 0 {
@@ -333,8 +397,7 @@ pub fn decode(
                     "invalid video frame {index} or PTS {}",
                     frame.pts
                 );
-                let planes = yuv(frame, v)?;
-                read(index, planes.each_ref().map(Vec::as_slice))?;
+                read(index, frame)?;
                 index += 1;
             } else {
                 ensure!(

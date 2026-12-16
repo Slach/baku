@@ -44,6 +44,7 @@ pub(crate) struct Sound {
     pub audio: Packets,
     pub remixed: Vec<[u64; 2]>,
     pub encoded: bool,
+    pub artifacts: Vec<(String, String)>,
 }
 
 type Checkpoint = BTreeMap<String, u64>;
@@ -190,6 +191,7 @@ fn master_inserts(
     pcm: &mut [f32],
     blocks: &[String],
     fx: &[crate::dsp::Fx],
+    artifacts: &mut Vec<(String, String)>,
 ) -> Result<()> {
     let recipe = key("master-inserts:v1", &(blocks, fx))?;
     let mut chain = crate::dsp::Chain::default();
@@ -211,6 +213,7 @@ fn master_inserts(
                 ..Default::default()
             })
         })?;
+        artifacts.push((id, cached.digest));
         let block = cached.value;
         ensure!(
             block.samples.len() == len * 2,
@@ -227,16 +230,7 @@ fn master_inserts(
     Ok(())
 }
 
-pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) -> Result<Sound> {
-    let n = usize::try_from(t.samples()?)?;
-    let mut media = BTreeMap::new();
-    let mut state = MixState::default();
-    let mut pcm = Vec::with_capacity(n * 2);
-    let mut blocks = Vec::new();
-    let mut pcm_keys = Vec::new();
-    let mut remixed = Vec::new();
-    let mut depth = 0f32;
-    let mut duck_events = 0;
+pub(crate) fn check_inputs(project: &Project, t: &Timeline, n: usize) -> Result<()> {
     let mut checked = BTreeSet::new();
     for s in t.stems.iter().filter(|s| mix::active(s, 0, n)) {
         if !checked.insert((&s.source, &s.sha256)) {
@@ -248,6 +242,22 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
             s.id
         );
     }
+
+    Ok(())
+}
+
+pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) -> Result<Sound> {
+    let n = usize::try_from(t.samples()?)?;
+    let mut media = BTreeMap::new();
+    let mut state = MixState::default();
+    let mut pcm = Vec::with_capacity(n * 2);
+    let mut blocks = Vec::new();
+    let mut pcm_keys = Vec::new();
+    let mut remixed = Vec::new();
+    let mut depth = 0f32;
+    let mut duck_events = 0;
+    let mut artifacts = Vec::new();
+    check_inputs(project, t, n)?;
     for start in (0..n).step_by(BLOCK) {
         let len = BLOCK.min(n - start);
         let start = start as u64;
@@ -257,13 +267,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
             .filter(|s| mix::active(s, start, len))
             .collect();
         active.sort_by_key(|s| &s.id);
-        state
-            .duck
-            .retain(|id, _| active.iter().any(|s| s.duck.is_some() && &s.id == id));
-        state.detectors.retain(|id, _| state.duck.contains_key(id));
-        state
-            .fx
-            .retain(|id, _| active.iter().any(|s| !s.fx.is_empty() && &s.id == id));
+        state.retain(&active);
         let id = if active.iter().any(|s| !s.fx.is_empty()) {
             // A picture edit can expose new samples ahead of a denoiser,
             // even if this block's duration and active cues didn't change.
@@ -336,6 +340,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
         if !block.hit {
             remixed.push([start, start + len as u64]);
         }
+        artifacts.push((id.clone(), block.digest.clone()));
         blocks.push(block.value.print_digest(block.digest)?);
         let envelope = block.value.envelope.unwrap_or_default();
         state.detectors = envelope.detectors;
@@ -352,7 +357,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
             .collect();
     }
     if !t.mastering.fx.is_empty() {
-        master_inserts(project, &mut pcm, &blocks, &t.mastering.fx)?;
+        master_inserts(project, &mut pcm, &blocks, &t.mastering.fx, &mut artifacts)?;
     }
     let print = master::process(&mut pcm, &t.mastering, calibration)?;
     // A time-varying gain cannot be reconstructed by multiplying a seek
@@ -372,6 +377,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
                     ..Default::default()
                 })
             })?;
+            artifacts.push((id.clone(), block.digest.clone()));
             blocks[i] = block.digest;
             pcm_keys[i] = id;
         }
@@ -404,6 +410,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
         )?
     };
     let aac = cache::cached(&project.state, &id, || codec::audio(&pcm))?;
+    artifacts.push((id, aac.digest.clone()));
     let proof = SoundProof {
         mastering: t.mastering.clone(),
         samples: n as u64,
@@ -423,6 +430,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
         audio: aac.value,
         remixed,
         encoded: !aac.hit,
+        artifacts,
     })
 }
 

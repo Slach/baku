@@ -127,3 +127,91 @@ fn aligned_stems_and_source_events() -> Result<()> {
     assert_eq!(read(path.join("sources.json")), doc);
     Ok(())
 }
+
+#[test]
+fn cached_taps_follow_the_dry_dialogue_bus_and_repair_corruption() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let root = folder.path();
+    let p = Project::open(root)?;
+    let mut source = hound::WavWriter::create(
+        root.join("source.wav"),
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for _ in 0..48_000 {
+        source.write_sample(8192i16)?;
+    }
+    source.finalize()?;
+    p.init(serde_json::from_value(json!({
+        "schema":"baku.edit/1","canvas":[32,24],"rate":[24,1],
+        "shots":{"s":{"pick":"v","takes":{"v":{"available":[0,24],"source":{"kind":"solid","rgb":[45,90,125]}}}}},
+        "clips":[{"id":"a","shot":"s","at":[0,24]}],
+        "stems":[
+            {"id":"z","role":"dialogue","source":"source.wav","at":24000,"samples":12000},
+            {"id":"b","role":"music","source":"source.wav","at":73,"samples":47000,
+             "fx":[{"kind":"denoise"}],"duck":{"duck_db":-12,"attack":0,"release":0,"hold_ms":0}},
+            {"id":"a","role":"music","source":"source.wav","at":73,"samples":47000,
+             "fx":[{"kind":"denoise"}],"duck":{"key":"z","duck_db":-12,"attack":0,"release":0,"hold_ms":0}}
+        ]
+    }))?)?;
+    let export = |dir: &str| -> Result<Vec<u8>> {
+        let path = root.join(dir);
+        p.export_take(&path, None)?;
+        let take = read(path.join("take.json"));
+        let audio = take["audio"].as_array().unwrap();
+        assert_eq!(audio[0]["id"], "a");
+        assert_eq!(audio[1]["id"], "b");
+        assert_eq!(audio[0]["sha256"], audio[1]["sha256"]);
+        Ok(fs::read(path.join(audio[0]["path"].as_str().unwrap()))?)
+    };
+    let original = export("cold")?;
+    let solo = root.join("solo");
+    let receipt = p.export_audio(&solo, None, &["a".into()])?;
+    assert_eq!(receipt["audio"].as_array().unwrap().len(), 1);
+    assert_eq!(fs::read_dir(&solo)?.count(), 2);
+    assert_eq!(
+        fs::read(solo.join(receipt["audio"][0]["path"].as_str().unwrap()))?,
+        original
+    );
+    assert_eq!(original, export("warm")?);
+    for entry in fs::read_dir(root.join(".baku-edit/objects"))? {
+        fs::write(entry?.path(), b"damaged")?;
+    }
+    assert_eq!(original, export("repair")?);
+    p.apply(
+        0,
+        "shift",
+        serde_json::from_value(json!([{"op":"stem.set","stem":{
+            "id":"z","role":"dialogue","source":"source.wav","at":0,"samples":12000
+        }}]))?,
+    )?;
+    let shifted = export("shifted")?;
+    assert_ne!(original, shifted);
+    Ok(())
+}
+
+#[test]
+fn audio_only_does_not_resolve_unrendered_scene_handles() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let p = Project::open(dir.path())?;
+    let frozen = ba_frames::Frozen::new([32, 24], &"missing", &"no-renderer")?;
+    p.init(serde_json::from_value(json!({
+        "schema":"baku.edit/1","rate":[24,1],"canvas":[32,24],
+        "shots":{"s":{"pick":"v","takes":{"v":{"available":[0,24],"source":{"kind":"scene","frozen":frozen}}}}},
+        "clips":[{"id":"a","shot":"s","at":[0,24]}]
+    }))?)?;
+    let out = dir.path().join("audio");
+    assert!(p.export_audio(&out, Some(1), &[]).is_err());
+    assert!(!out.exists());
+    let receipt = p.export_audio(&out, Some(0), &[])?;
+    assert_eq!(receipt["audio"], json!([]));
+    assert_eq!(fs::read_dir(&out)?.count(), 1);
+    assert!(out.join("audio.json").is_file());
+    assert!(!dir.path().join(".baku-edit/source").exists());
+    assert!(p.export_take(&dir.path().join("full"), None).is_err());
+    Ok(())
+}

@@ -468,6 +468,100 @@ impl Store {
         Ok((receipt, bytes))
     }
 
+    /// Resolve receipts from an independently content-addressed reel. Unlike
+    /// a renderer, the importer already verified and pinned the exact PNG,
+    /// pixels and statistics. Never trust a store receipt on its own.
+    pub fn resolve_pinned<'a>(
+        &self,
+        proof: &Frozen,
+        frames: &[i32],
+        pinned: impl Fn(i32) -> &'a Receipt + Sync,
+        restore: impl Fn(i32) -> Result<Vec<u8>> + Sync,
+    ) -> Result<(Manifest, Report)> {
+        ensure!(
+            !frames.is_empty() && frames.windows(2).all(|p| p[0] < p[1]),
+            "expected ordered unique frames"
+        );
+        let id = key("take:v1", &(&proof.scene, &proof.renderer, proof.size))?;
+        let _read = self.pin()?;
+        let _lease = lock(&self.root.join("leases").join(id))?;
+        let mut report = Report {
+            requested: frames.len(),
+            ..Default::default()
+        };
+        let mut restored = Vec::new();
+        let mut receipts = Vec::with_capacity(frames.len());
+        // Both files are disposable copies of durable originals. Replace by
+        // name atomically; a torn or lost copy is a miss on the next read.
+        let replace = |path: &Path, bytes: &[u8]| -> Result<()> {
+            let dir = path.parent().context("missing store directory")?;
+            fs::create_dir_all(dir)?;
+            let mut tmp = NamedTempFile::new_in(dir)?;
+            tmp.write_all(bytes)?;
+            tmp.persist(path)?;
+            Ok(())
+        };
+        parallel(
+            proof.size,
+            frames,
+            |f| {
+                let r = pinned(f);
+                ensure!(
+                    r.frame == f && r.key == proof.frame_key(f)?,
+                    "wrong pinned frame {f}"
+                );
+                let path = self.receipt(&r.key);
+                let blob = self.blob(r)?;
+                if let Ok(data) = fs::read(&path)
+                    && let Ok(found) = serde_json::from_slice::<Receipt>(&data)
+                {
+                    if found == *r {
+                        if let Ok(bytes) = read_png(&blob)
+                            && bytes.len() as u64 == r.bytes
+                            && sha256(&bytes) == r.blob
+                        {
+                            return Ok((found, None));
+                        }
+                    } else if let Ok((other, _)) = self.hit(proof, f, &path) {
+                        // A shared render can use different PNG compression.
+                        // Its pixels still have to match the editorial pin.
+                        ensure!(other.pixels == r.pixels, "pixel drift at frame {f}");
+                        return Ok((other, None));
+                    }
+                }
+                let rejected = path.exists();
+                let bytes = restore(f)?;
+                ensure!(verify(proof, f, &bytes)? == *r, "changed pinned frame {f}");
+                if file_hash(&blob).ok().as_ref() != Some(&r.blob) {
+                    replace(&blob, &bytes)?;
+                }
+                replace(&path, &serde_json::to_vec_pretty(r)?)?;
+                Ok((r.clone(), Some(rejected)))
+            },
+            |f, (r, miss)| {
+                receipts.push(r);
+                if let Some(rejected) = miss {
+                    report.rejected += usize::from(rejected);
+                    restored.push(f);
+                } else {
+                    report.hit_verified += 1;
+                }
+                Ok(())
+            },
+        )?;
+        report.rendered = restored.len();
+        report.runs = runs(&restored, 1, 48)
+            .map(|run| [run[0], run[run.len() - 1], 1])
+            .collect();
+        Ok((
+            Manifest {
+                frozen: proof.clone(),
+                frames: receipts,
+            },
+            report,
+        ))
+    }
+
     /// `render` must write one numbered PNG per frame to the empty staging
     /// directory. Each accepted frame survives a failure in a later chunk.
     /// Lease the *take*, including across processes, for lookup through commit.

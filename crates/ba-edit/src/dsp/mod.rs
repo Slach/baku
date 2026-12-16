@@ -233,7 +233,7 @@ pub(crate) fn validate(fx: &[Fx]) -> Result<()> {
 }
 
 fn linear(db: f64) -> f64 {
-    10f64.powf(db / 20.)
+    if db == 0. { 1. } else { 10f64.powf(db / 20.) }
 }
 fn pole(ms: f32) -> f64 {
     (-1000. / (RATE * f64::from(ms))).exp()

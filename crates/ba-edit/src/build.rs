@@ -89,17 +89,36 @@ pub struct Sheet {
     pub sheets: Sheets,
 }
 
-fn verify_movie(
+// The proof already names every GOP, but the final PCM print does not
+// name intermediate FX checkpoints. Bind those to the exact verified
+// proof, codec and resolved source receipts in a disposable sidecar.
+#[derive(Serialize, Deserialize)]
+struct Dependencies(Vec<(String, String)>);
+
+impl cache::Payload for Dependencies {
+    fn pack(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(self)?)
+    }
+    fn unpack(bytes: &[u8]) -> Result<Self> {
+        Ok(serde_json::from_slice(bytes)?)
+    }
+}
+
+fn verified_key(proof: &str, pictures: &str) -> Result<String> {
+    key("verified-build:v1", &(codec::identity()?, proof, pictures))
+}
+
+fn decode_movie(
     t: &Timeline,
     path: &Path,
     profile: Profile,
     segments: &[Segment],
-    reference: &[f32],
-) -> Result<Qa> {
+    samples: usize,
+) -> Result<(Qa, Vec<f32>)> {
     let v = profile.video(t);
     let timing = mp4::inspect(path)?;
     ensure!(
-        timing.audio_samples == reference.len() as u64 / 2
+        timing.audio_samples == samples as u64
             && timing.priming > 0
             && timing.frames == t.end()
             && timing.size == v.size
@@ -114,36 +133,33 @@ fn verify_movie(
     );
     let mut black_frames = Vec::new();
     let mut decoded_frames = 0;
-    let decoded = codec::decode(path, v, t.end(), reference.len() / 2, |f, planes| {
-        let black = if v.hdr {
-            planes[0]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .all(|x| u16::from_le_bytes(*x) <= 68)
-        } else {
-            planes[0].iter().all(|&y| y <= 17)
-        };
+    let decoded = codec::decode_black(path, v, t.end(), samples, |f, black| {
         if black {
             black_frames.push(f);
         }
         decoded_frames += 1;
-        Ok(())
     })?;
     let decoded_sound = meter::measure(&decoded)?;
-    let alignment = meter::alignment(reference, &decoded)?;
-    for a in &alignment {
+    Ok((
+        Qa {
+            timing,
+            decoded_frames,
+            black_frames,
+            decoded_sound,
+            alignment: vec![],
+        },
+        decoded,
+    ))
+}
+
+fn aligned((mut qa, decoded): (Qa, Vec<f32>), reference: &[f32]) -> Result<Qa> {
+    qa.alignment = meter::alignment(reference, &decoded)?;
+    for a in &qa.alignment {
         if let Some(lag) = a.lag_samples {
             ensure!(lag == 0, "decoded AAC lags {lag} samples at {}", a.at);
         }
     }
-    Ok(Qa {
-        timing,
-        decoded_frames,
-        black_frames,
-        decoded_sound,
-        alignment,
-    })
+    Ok(qa)
 }
 
 fn beats(t: &Timeline) -> Result<Vec<BeatCheck>> {
@@ -184,7 +200,7 @@ impl Project {
             t.revision
         );
         ensure!(t.end() > 0, "empty cut");
-        let root = head.root;
+        let root = &head.root;
         let masters = self.root.join("masters");
         fs::create_dir_all(&masters)?;
         let stage = tempfile::Builder::new()
@@ -195,20 +211,64 @@ impl Project {
         let generation = key("generation:v1", &(&root, stage.path().file_name()))?;
         codec::identity()?;
         let cut = Cut::compile(self, &t, &mut render)?;
+        let pictures = cut.fingerprint()?;
+        let (mut build, deps) = match self.reuse(&head, &t, &pictures, stage.path()) {
+            Ok(hit) => hit,
+            // Missing, old-version or changed artifacts must go through the
+            // normal repair, mux, full decode and calibration path.
+            Err(_) => self.compile_movies(&head, &t, &cut, stage.path())?,
+        };
+        build.sources = cut.sources;
+        build.generation = generation.clone();
+        let proof = stage.path().join("proof.json");
+        json(&proof, &build)?;
+        let current = Current {
+            revision: t.revision,
+            generation: generation.clone(),
+            proof: file_hash(&proof)?,
+        };
+        let id = verified_key(&current.proof, &pictures)?;
+        cache::cached(&self.state, &id, || Ok(deps))?;
+        self.promote(&t, || {
+            fs::rename(stage.path(), masters.join(&generation))?;
+            ba_frames::sync_dir(&masters)?;
+            json(&masters.join("current.json"), &current)
+        })?;
+        Ok(build)
+    }
+
+    fn compile_movies(
+        &self,
+        head: &Summary,
+        t: &Timeline,
+        cut: &Cut<'_>,
+        stage: &Path,
+    ) -> Result<(Build, Dependencies)> {
         let mut calibration = master::Calibration::default();
-        let mut sound = sound::render(self, &t, calibration)?;
+        let (mut sound, first) = std::thread::scope(|scope| -> Result<_> {
+            let mix = scope.spawn(|| sound::render(self, t, calibration));
+            let first = cut.playlist(t.profiles[0].video(t))?;
+            Ok((mix.join().unwrap()?, first))
+        })?;
+        let mut first = Some(first);
         let mut movies = Vec::new();
         for &profile in &t.profiles {
-            let v = profile.video(&t);
-            let (playlist, segments) = cut.playlist(v)?;
+            let v = profile.video(t);
+            let (playlist, segments) = match first.take() {
+                Some(first) => first,
+                None => cut.playlist(v)?,
+            };
             let file = format!("{}.mp4", profile.name());
-            let path = stage.path().join(&file);
+            let path = stage.join(&file);
             // Calibrate against the actual delivery codec, not a predicted
             // AAC overshoot. Only the first profile can change the print.
             let mut attempts = 0;
             let qa = loop {
                 codec::mux(&path, v, &playlist, &sound.audio, t.samples()?)?;
-                let qa = verify_movie(&t, &path, profile, &segments, &sound.pcm)?;
+                let qa = aligned(
+                    decode_movie(t, &path, profile, &segments, sound.pcm.len() / 2)?,
+                    &sound.pcm,
+                )?;
                 if !calibration.adjust(&qa.decoded_sound, &t.mastering)? {
                     break qa;
                 }
@@ -219,7 +279,7 @@ impl Project {
                     qa.decoded_sound.true_peak_dbtp
                 );
                 attempts += 1;
-                let mut retry = sound::render(self, &t, calibration)?;
+                let mut retry = sound::render(self, t, calibration)?;
                 retry.remixed = sound.remixed;
                 sound = retry;
             };
@@ -238,39 +298,25 @@ impl Project {
         }
         let build = Build {
             revision: t.revision,
-            root,
-            timeline: head.catalog.active,
-            generation: generation.clone(),
-            sources: cut.sources,
+            root: head.root.clone(),
+            timeline: head.catalog.active.clone(),
+            generation: String::new(),
+            sources: BTreeMap::new(),
             movies,
             sound: sound.proof,
             remixed: sound.remixed,
             aac_encoded: sound.encoded,
-            beats: beats(&t)?,
+            beats: beats(t)?,
             cuts: t.clips.iter().skip(1).map(|c| c.at[0]).collect(),
         };
-        let proof = stage.path().join("proof.json");
-        json(&proof, &build)?;
-        let current = Current {
-            revision: t.revision,
-            generation: generation.clone(),
-            proof: file_hash(&proof)?,
-        };
-        self.promote(&t, || {
-            fs::rename(stage.path(), masters.join(&generation))?;
-            ba_frames::sync_dir(&masters)?;
-            json(&masters.join("current.json"), &current)
-        })?;
-        Ok(build)
+        Ok((build, Dependencies(sound.artifacts)))
     }
 
-    fn published(&self, rev: Option<u64>) -> Result<(Timeline, Build, PathBuf)> {
-        let head = self.summary()?;
-        let t = self.resolve(&head.catalog, &head.catalog.active, head.revision)?;
+    fn read_proof(&self, head: &Summary, t: &Timeline) -> Result<(Build, PathBuf, String)> {
         let masters = self.root.join("masters");
         let current: Current = project::load(&masters.join("current.json"))?;
         ensure!(
-            rev.is_none_or(|r| r == t.revision) && current.revision == t.revision,
+            current.revision == t.revision,
             "REV_CONFLICT: build the current revision first"
         );
         ensure!(
@@ -293,10 +339,75 @@ impl Project {
                     .eq(t.profiles.iter().copied()),
             "stale or incomplete generation"
         );
+        ensure!(
+            b.movies
+                .iter()
+                .all(|m| m.file == format!("{}.mp4", m.profile.name())),
+            "invalid movie filename"
+        );
+        Ok((b, dir, current.proof))
+    }
+
+    fn reuse(
+        &self,
+        head: &Summary,
+        t: &Timeline,
+        pictures: &str,
+        stage: &Path,
+    ) -> Result<(Build, Dependencies)> {
+        let (mut b, dir, proof) = self.read_proof(head, t)?;
+        let id = verified_key(&proof, pictures)?;
+        let deps =
+            cache::cached::<Dependencies>(&self.state, &id, || bail!("unverified generation"))?
+                .value;
+        sound::check_inputs(self, t, usize::try_from(t.samples()?)?)?;
+        let objects: Vec<_> = deps
+            .0
+            .iter()
+            .map(|(k, v)| (k, v))
+            .chain(
+                b.movies
+                    .iter()
+                    .flat_map(|m| m.segments.iter().map(|s| (&s.recipe, &s.payload))),
+            )
+            .collect();
+        parallel::map(objects.len(), parallel::workers(0), |i| {
+            let (id, digest) = objects[i];
+            cache::check(&self.state, id, digest)
+        })?;
+        for m in &mut b.movies {
+            let path = stage.join(&m.file);
+            // Hash the private copy, not a pathname checked before copying.
+            // No links: edits to an older generation cannot change this one.
+            let mut file = fs::File::create(&path)?;
+            std::io::copy(&mut fs::File::open(dir.join(&m.file))?, &mut file)?;
+            file.sync_all()?;
+            let (b3, sha, bytes) = blob::digest(&path)?;
+            ensure!(
+                bytes == m.bytes && b3 == m.blake3 && sha == m.sha256,
+                "changed master: {}",
+                m.file
+            );
+            for s in &mut m.segments {
+                s.encoded = false;
+            }
+        }
+        b.aac_encoded = false;
+        b.remixed.clear();
+        Ok((b, deps))
+    }
+
+    fn published(&self, rev: Option<u64>) -> Result<(Timeline, Build, PathBuf)> {
+        let head = self.summary()?;
+        let t = self.resolve(&head.catalog, &head.catalog.active, head.revision)?;
+        ensure!(
+            rev.is_none_or(|r| r == t.revision),
+            "REV_CONFLICT: build the current revision first"
+        );
+        let (b, dir, _) = self.read_proof(&head, &t)?;
         for m in &b.movies {
             ensure!(
-                m.file == format!("{}.mp4", m.profile.name())
-                    && file_hash(&dir.join(&m.file))? == m.sha256,
+                file_hash(&dir.join(&m.file))? == m.sha256,
                 "changed master: {}",
                 m.file
             );
@@ -316,14 +427,26 @@ impl Project {
 
     pub fn verify(&self, rev: Option<u64>) -> Result<Build> {
         let (t, mut b, dir) = self.published(rev)?;
-        let sound = sound::render(self, &t, b.sound.calibration)?;
+        let samples = usize::try_from(t.samples()?)?;
+        let decode =
+            |m: &Movie| decode_movie(&t, &dir.join(&m.file), m.profile, &m.segments, samples);
+        let (sound, first) = std::thread::scope(|scope| -> Result<_> {
+            let mix = scope.spawn(|| sound::render(self, &t, b.sound.calibration));
+            let first = decode(&b.movies[0])?;
+            Ok((mix.join().unwrap()?, first))
+        })?;
+        let mut first = Some(first);
         ensure!(
             sound.proof.blocks == b.sound.blocks && sound.proof.aac == b.sound.aac,
             "mix drift"
         );
         b.sound = sound.proof;
         for m in &mut b.movies {
-            m.qa = verify_movie(&t, &dir.join(&m.file), m.profile, &m.segments, &sound.pcm)?;
+            let decoded = match first.take() {
+                Some(first) => first,
+                None => decode(m)?,
+            };
+            m.qa = aligned(decoded, &sound.pcm)?;
             let mut calibration = b.sound.calibration;
             ensure!(
                 !calibration.adjust(&m.qa.decoded_sound, &t.mastering)?,
@@ -378,15 +501,14 @@ impl Project {
             .join(format!("index-{step}"));
         let mut atlas = evidence::Atlas::new(&directory, step);
         let v = m.profile.video(&t);
-        codec::decode(
+        codec::decode_selected(
             &dir.join(&m.file),
             v,
             t.end(),
             t.samples()? as usize,
+            |i| i.is_multiple_of(step),
             |i, planes| {
-                if i.is_multiple_of(step) {
-                    atlas.push(i, color::to_rgb(v.size, planes, v.hdr)?)?;
-                }
+                atlas.push(i, color::to_rgb(v.size, planes, v.hdr)?)?;
                 Ok(())
             },
         )?;
@@ -415,15 +537,14 @@ fn thumbnails(
 ) -> Result<BTreeMap<u32, image::RgbImage>> {
     let v = m.profile.video(t);
     let mut out = BTreeMap::new();
-    codec::decode(
+    codec::decode_selected(
         &dir.join(&m.file),
         v,
         t.end(),
         t.samples()? as usize,
+        want,
         |i, planes| {
-            if want(i) {
-                out.insert(i, thumbnail(color::to_rgb(v.size, planes, v.hdr)?));
-            }
+            out.insert(i, thumbnail(color::to_rgb(v.size, planes, v.hdr)?));
             Ok(())
         },
     )?;

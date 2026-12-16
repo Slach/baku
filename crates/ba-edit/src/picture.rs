@@ -126,24 +126,20 @@ impl<'a> Cut<'a> {
                 (Source::Scene { frozen }, _) => frozen,
                 _ => unreachable!(),
             };
-            let (ready, report) =
+            let (ready, report) = if let Some(reel) = &reel {
+                project.store.resolve_pinned(
+                    frozen,
+                    &times,
+                    |f| &reel.frames[&f].receipt,
+                    |f| Ok(fs::read(project.check_blob(&reel.frames[&f].blob)?)?),
+                )?
+            } else {
                 project
                     .store
                     .resolve(frozen, &times, 1, 48, None, |frames, stage| {
-                        let Some(ref reel) = reel else {
-                            return render(frozen, frames, stage);
-                        };
-                        for &f in frames {
-                            let entry = &reel.frames[&f];
-                            let bytes = fs::read(project.check_blob(&entry.blob)?)?;
-                            ensure!(
-                                sha256(&bytes) == entry.receipt.blob,
-                                "changed pinned frame {f}"
-                            );
-                            fs::write(ba_frames::path(stage, f), bytes)?;
-                        }
-                        Ok(())
-                    })?;
+                        render(frozen, frames, stage)
+                    })?
+            };
             let mut map = BTreeMap::new();
             for r in ready.frames {
                 if let Some(reel) = &reel {
@@ -259,21 +255,53 @@ impl<'a> Cut<'a> {
         Ok(img)
     }
 
+    // The catalog pins reel pages, but a host can regenerate a scene
+    // under the same frozen dependency key. Bind the actual resolved pixels.
+    pub fn fingerprint(&self) -> Result<String> {
+        key("resolved-plates:v1", &self.plates)
+    }
+
     pub fn playlist(&self, v: Video) -> Result<(Vec<Packets>, Vec<Segment>)> {
-        let mut segments = Vec::new();
-        let mut packets = Vec::new();
+        let [w, h] = v.size;
+        // Each encoder has its own workers and reference surfaces.
+        let limit = (crate::parallel::workers(u64::from(w) * u64::from(h)) / 2).max(1);
+        let mut recipes = BTreeMap::new();
+        let mut jobs = Vec::new();
+        let mut indices = Vec::new();
         for &s in &self.spans {
             let (recipe, pixels) = self.recipe(s, v)?;
+            let index = *recipes.entry(recipe.clone()).or_insert_with(|| {
+                jobs.push((s, recipe, pixels));
+                jobs.len() - 1
+            });
+            indices.push(index);
+        }
+        let mut results = crate::parallel::map(jobs.len(), limit, |i| {
+            let (s, recipe, pixels) = &jobs[i];
             let count = (s.at[1] - s.at[0]) as usize;
-            let video = cache::cached(&self.project.state, &recipe, || {
+            let video = cache::cached(&self.project.state, recipe, || {
                 codec::picture_holds(v, count, |i| {
                     if i > 0 && pixels[i] == pixels[i - 1] {
                         return Ok(None);
                     }
-                    self.image(s, s.at[0] + i as u32, v).map(Some)
+                    self.image(*s, s.at[0] + i as u32, v).map(Some)
                 })
             })?;
             ensure!(video.value.units.len() == count, "segment length mismatch");
+            Ok(Some(video))
+        })?;
+        let mut segments = Vec::new();
+        let mut packets = Vec::new();
+        for (&s, index) in self.spans.iter().zip(indices) {
+            let recipe = jobs[index].1.clone();
+            // Repeated GOPs are hits after their first occurrence, even on
+            // a cold build. Never race two encoders for the same cache key.
+            let video = match results[index].take() {
+                Some(first) => first,
+                None => cache::cached(&self.project.state, &recipe, || {
+                    anyhow::bail!("lost repeated GOP")
+                })?,
+            };
             segments.push(Segment {
                 at: s.at,
                 recipe,

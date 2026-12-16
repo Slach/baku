@@ -1,5 +1,5 @@
 //! Open picture-clock take bundles. The source index preserves handles and edit decisions.
-use crate::{Profile, Project, Timeline, color, mix, picture::Cut, sound};
+use crate::{Profile, Project, Timeline, color, mix, parallel, picture::Cut, sound};
 use anyhow::{Result, bail, ensure};
 use exr::prelude::{Encoding, Image, SpecificChannels, Vec2, WritableImage, f16};
 use hound::{SampleFormat, WavSpec, WavWriter};
@@ -7,11 +7,15 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{Seek, SeekFrom, Write},
     path::Path,
 };
 
 fn write_plate(path: &Path, img: &image::RgbImage) -> Result<()> {
-    let lut: [_; 256] = std::array::from_fn(|i| f16::from_f64(color::srgb_eotf(i as u8)));
+    static LUT: std::sync::LazyLock<[f16; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| f16::from_f64(color::srgb_eotf(i as u8)))
+    });
+    let lut = &*LUT;
     let channels = SpecificChannels::rgba(|Vec2(x, y): Vec2<usize>| {
         let [r, g, b] = img.get_pixel(x as u32, y as u32).0.map(|v| lut[v as usize]);
         (r, g, b, f16::ONE)
@@ -43,89 +47,217 @@ fn write_take(
     Ok(())
 }
 
-// Every file starts at record sample zero. Pad through the last fractional
-// sample so readers deriving duration from the WAV retain the final picture.
-fn stems(project: &Project, t: &Timeline, dir: &Path) -> Result<Vec<Value>> {
-    if t.stems.is_empty() {
-        return Ok(vec![]);
-    }
-    let n = usize::try_from(t.samples()?)?;
-    let cover = (u128::from(t.end()) * 48_000 * u128::from(t.rate.den)).div_ceil(t.rate.num.into());
-    let mut waves = BTreeMap::new();
-    let mut writers = BTreeMap::new();
+// Let hound spell the same WAVEFORMATEXTENSIBLE header as a sequential
+// print. Only the two RIFF lengths depend on duration. Seeking over the
+// silence in a *new* file produces the same bytes without writing zeros.
+fn header(samples: u64) -> Result<Vec<u8>> {
     let spec = WavSpec {
         channels: 2,
-        sample_rate: 48_000,
+        sample_rate: 48000,
         bits_per_sample: 24,
         sample_format: SampleFormat::Int,
     };
-    for (i, s) in t.stems.iter().filter(|s| mix::active(s, 0, n)).enumerate() {
-        if !waves.contains_key(&s.sha256) {
-            waves.insert(s.sha256.clone(), sound::wave(project, s)?);
-        }
+    let mut bytes = Vec::new();
+    WavWriter::new(std::io::Cursor::new(&mut bytes), spec)?.finalize()?;
+    let data = u32::try_from(samples * 6)?;
+    let len = bytes.len();
+    ensure!(&bytes[len - 8..len - 4] == b"data", "unexpected WAV header");
+    bytes[4..8].copy_from_slice(&(data + len as u32 - 8).to_le_bytes());
+    bytes[len - 4..].copy_from_slice(&data.to_le_bytes());
+    Ok(bytes)
+}
+
+struct Pcm24(Vec<u8>);
+impl crate::cache::Payload for Pcm24 {
+    fn pack(&self) -> Result<Vec<u8>> {
+        Ok(self.0.clone())
+    }
+    fn unpack(bytes: &[u8]) -> Result<Self> {
+        Ok(Self(bytes.to_vec()))
+    }
+}
+
+fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<Vec<Value>> {
+    let n = usize::try_from(t.samples()?)?;
+    let mut wanted: BTreeSet<_> = ids.iter().map(String::as_str).collect();
+    ensure!(wanted.len() == ids.len(), "duplicate stem selection");
+    // Preserve full export numbering when selecting individual stems.
+    let active: Vec<_> = t.stems.iter().filter(|s| mix::active(s, 0, n)).collect();
+    let selected: Vec<_> = active
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, s)| ids.is_empty() || wanted.remove(s.id.as_str()))
+        .collect();
+    if let Some(id) = wanted.first() {
+        bail!("unknown or inactive stem: {id}");
+    }
+    if active.is_empty() {
+        return Ok(vec![]);
+    }
+    let cover = (u128::from(t.end()) * 48_000 * u128::from(t.rate.den)).div_ceil(t.rate.num.into());
+    ensure!(
+        cover * 6 + 128 <= u32::MAX as u128,
+        "stem {} exceeds RIFF size",
+        active[0].id
+    );
+    let samples = cover as u64;
+    let header = header(samples)?;
+    // A selected bed still hears every requested dry dialogue key, but
+    // unrelated cues need neither a decode nor a pass through the inserts.
+    let buses: BTreeSet<_> = selected
+        .iter()
+        .filter_map(|(_, s)| s.duck.as_ref().map(|d| d.key.as_str()))
+        .collect();
+    let dialogue: Vec<_> = active
+        .iter()
+        .copied()
+        .filter(|s| mix::is_key(s) && (buses.contains("") || buses.contains(s.id.as_str())))
+        .collect();
+    let keys = ba_frames::key("export-keys:v1", &dialogue)?;
+    let mut inputs: BTreeMap<_, _> = BTreeMap::new();
+    for s in dialogue.iter().chain(selected.iter().map(|(_, s)| s)) {
+        inputs.entry(&s.sha256).or_insert(*s);
+    }
+    let inputs: Vec<_> = inputs.into_values().collect();
+    let workers = parallel::workers(0);
+    let waves: BTreeMap<_, _> = parallel::map(inputs.len(), workers.min(4), |i| {
+        let s = inputs[i];
+        Ok((&s.sha256, sound::wave(project, s)?))
+    })?
+    .into_iter()
+    .collect();
+    for s in dialogue.iter().chain(selected.iter().map(|(_, s)| s)) {
         ensure!(
             s.source_in + s.samples <= waves[&s.sha256].len() as u64 / 2,
             "short WAV: {}",
             s.id
         );
-        ensure!(
-            cover * 6 + 128 <= u32::MAX as u128,
-            "stem {} exceeds RIFF size",
-            s.id
-        );
-        let name = format!("stem-{i}.wav");
-        let mut writer = WavWriter::create(dir.join(&name), spec)?;
-        for _ in 0..s.at.max(0) * 2 {
-            writer.write_sample(0i32)?;
+    }
+    let mut files = Vec::new();
+    for &(i, _) in &selected {
+        let path = dir.join(format!("stem-{i}.wav"));
+        let mut file = fs::File::create_new(&path)?;
+        file.write_all(&header)?;
+        file.set_len(header.len() as u64 + samples * 6)?;
+        files.push((path, std::sync::Mutex::new(mix::MixState::default())));
+    }
+    let media = |s: &mix::Stem| waves.get(&s.sha256).map(Vec::as_slice);
+    // Bound shared detector storage even on long scores with many distinct
+    // buses. A strip crosses windows sequentially, carrying its exact state.
+    let chunk = sound::BLOCK * (128 / buses.len().max(1)).max(1);
+    for start in (0..n).step_by(chunk) {
+        let len = chunk.min(n - start);
+        let jobs: Vec<_> = selected
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, s))| mix::active(s, start as u64, len))
+            .map(|(i, &(_, s))| (i, s))
+            .collect();
+        if jobs.is_empty() {
+            continue;
         }
-        writers.insert(s.id.as_str(), (writer, name, s.role));
-    }
-    if writers.is_empty() {
-        return Ok(vec![]);
-    }
-    let mut state = mix::MixState::default();
-    for start in (0..n).step_by(sound::BLOCK) {
-        mix::mix_tapped(
-            &t.stems,
-            |s| waves.get(&s.sha256).map(Vec::as_slice),
-            start as u64,
-            (n - start).min(sound::BLOCK),
-            n as u64,
-            &mut state,
-            |s, _, pair| {
-                let w = &mut writers.get_mut(s.id.as_str()).unwrap().0;
-                for v in pair {
-                    ensure!(
-                        v.abs() <= 1.,
-                        "stem {} exceeds PCM24 full scale before mastering",
-                        s.id
-                    );
-                    w.write_sample(((v * 8388608.).round() as i32).min(8388607))?;
+        let order: Vec<_> = jobs
+            .iter()
+            .map(|&(_, s)| s)
+            .filter(|s| s.duck.is_some())
+            .chain(
+                dialogue
+                    .iter()
+                    .copied()
+                    .filter(|s| mix::active(s, start as u64, len)),
+            )
+            .collect();
+        let bus = mix::Keys::new(&order, media, start as u64, len)?;
+        parallel::map(jobs.len(), workers, |j| {
+            let (i, s) = jobs[j];
+            let (path, state) = &files[i];
+            let mut state = state.lock().unwrap();
+            let lo = s.at.max(0) as usize;
+            let hi = (s.at as i128 + s.samples as i128).min(n as i128) as usize;
+            let from = start.max(lo);
+            let to = (start + len).min(hi);
+            let mut file = fs::OpenOptions::new().write(true).open(path)?;
+            file.seek(SeekFrom::Start(header.len() as u64 + 6 * from as u64))?;
+            let mut print = |out: &mut dyn Write| -> Result<()> {
+                let mut data = Vec::with_capacity(sound::BLOCK * 6);
+                for pos in (from..to).step_by(sound::BLOCK) {
+                    data.clear();
+                    let block = mix::Window {
+                        start: pos as u64,
+                        len: sound::BLOCK.min(to - pos),
+                        end: n as u64,
+                        keys: &bus,
+                    };
+                    block.channel(s, &waves[&s.sha256], &mut state, |_, pair| {
+                        for v in pair {
+                            ensure!(
+                                v.abs() <= 1.,
+                                "stem {} exceeds PCM24 full scale before mastering",
+                                s.id
+                            );
+                            let sample = ((v * 8388608.).round() as i32).min(8388607);
+                            data.extend_from_slice(&sample.to_le_bytes()[..3]);
+                        }
+                        Ok(())
+                    })?;
+                    out.write_all(&data)?;
                 }
                 Ok(())
-            },
-        )?;
+            };
+            // A summed mix cannot be used as a tap. Cache complete short FX
+            // prints only, with the picture boundary and dry sidechains pinned.
+            if !s.fx.is_empty() && from == lo && to == hi && to - from <= 480_000 {
+                let id =
+                    ba_frames::key("export-pcm24:v1", &(s, n, s.duck.as_ref().map(|_| &keys)))?;
+                let pcm = crate::cache::cached(&project.state, &id, || {
+                    let mut data = Vec::with_capacity((to - from) * 6);
+                    print(&mut data)?;
+                    Ok(Pcm24(data))
+                })?;
+                ensure!(pcm.value.0.len() == (to - from) * 6, "short PCM24 tap");
+                file.write_all(&pcm.value.0)?;
+            } else {
+                print(&mut file)?;
+            }
+            if to == hi {
+                *state = mix::MixState::default();
+            }
+            Ok(())
+        })?;
     }
-    let mut audio = vec![];
-    for (id, (mut w, name, role)) in writers {
-        let samples = u64::try_from(cover)?;
-        for _ in u64::from(w.duration())..samples {
-            w.write_sample(0i32)?;
-            w.write_sample(0i32)?;
-        }
-        w.finalize()?;
-        audio.push(
-            json!({"id":id,"path":name,"role":role,"sample_rate":48_000,"channels":2,
+    let mut audio = parallel::map(selected.len(), workers, |i| {
+        let (index, s) = selected[i];
+        let name = format!("stem-{index}.wav");
+        Ok((
+            &s.id,
+            json!({"id":s.id,"path":name,"role":s.role,"sample_rate":48_000,"channels":2,
             "codec":"pcm_s24le","samples":samples,"start_offset_samples":0,
-            "sha256":ba_frames::file_hash(&dir.join(&name))?}),
-        );
-    }
-    Ok(audio)
+            "sha256":ba_frames::file_hash(&files[i].0)?}),
+        ))
+    })?;
+    audio.sort_unstable_by_key(|x| x.0);
+    Ok(audio.into_iter().map(|(_, a)| a).collect())
 }
 
 impl Project {
     /// Stage in a private sibling directory; publish under the revision lease.
     pub fn export_take(&self, out: &Path, expected: Option<u64>) -> Result<Value> {
+        self.export(out, expected, None)
+    }
+
+    /// Print all active stems (empty selection) or just the named cues,
+    /// without resolving, reading or materializing any picture assets.
+    pub fn export_audio(&self, out: &Path, expected: Option<u64>, ids: &[String]) -> Result<Value> {
+        self.export(out, expected, Some(ids))
+    }
+
+    fn export(
+        &self,
+        out: &Path,
+        expected: Option<u64>,
+        audio_only: Option<&[String]>,
+    ) -> Result<Value> {
         let t = self.snapshot()?;
         ensure!(
             expected.is_none_or(|r| r == t.revision),
@@ -142,26 +274,32 @@ impl Project {
         let tree = tempfile::Builder::new()
             .prefix("baku-")
             .tempdir_in(parent)?;
-        compose(self, &t, tree.path())?;
+        let receipt = if let Some(ids) = audio_only {
+            let audio = stems(self, &t, tree.path(), ids)?;
+            let mut manifest = json!({"schema":"baku.audio/1","revision":t.revision,"rate":t.rate,"frames":t.end(),"audio":audio});
+            fs::write(
+                tree.path().join("audio.json"),
+                serde_json::to_vec(&manifest)?,
+            )?;
+            manifest["path"] = json!(out);
+            manifest["manifest"] = json!(out.join("audio.json"));
+            manifest
+        } else {
+            compose(self, &t, tree.path())?;
+            json!({"path":out,"revision":t.revision,"take":out.join("take.json"),
+            "sources":out.join("sources.json"),"rate":t.rate,"frames":t.end(),"clips":t.clips.len()})
+        };
         self.promote(&t, || {
             ensure!(!out.try_exists()?, "destination already exists");
             fs::rename(tree.path(), out)?;
             Ok(())
         })?;
         let _ = tree.keep();
-        Ok(
-            json!({"path":out,"revision":t.revision,"take":out.join("take.json"),
-            "sources":out.join("sources.json"),"rate":t.rate,"frames":t.end(),"clips":t.clips.len()}),
-        )
+        Ok(receipt)
     }
 }
 
 fn compose(p: &Project, t: &Timeline, dir: &Path) -> Result<()> {
-    let mut shots = BTreeMap::new();
-    for c in &t.clips {
-        let i = shots.len();
-        shots.entry(&c.shot).or_insert_with(|| format!("shot-{i}"));
-    }
     let cut = Cut::resolve(
         p,
         t,
@@ -170,7 +308,30 @@ fn compose(p: &Project, t: &Timeline, dir: &Path) -> Result<()> {
         },
         true,
     )?;
+    let (files, events, audio) = std::thread::scope(|scope| -> Result<_> {
+        let sound = scope.spawn(|| stems(p, t, dir, &[]));
+        let (files, events) = picture(t, dir, &cut)?;
+        Ok((files, events, sound.join().unwrap()?))
+    })?;
+    write_take(
+        dir,
+        t,
+        [0, i32::try_from(t.end())?],
+        &files,
+        &events,
+        &audio,
+    )
+}
+
+fn picture(t: &Timeline, dir: &Path, cut: &Cut<'_>) -> Result<(Vec<String>, Vec<Value>)> {
+    let mut shots = BTreeMap::new();
+    for c in &t.clips {
+        let i = shots.len();
+        shots.entry(&c.shot).or_insert_with(|| format!("shot-{i}"));
+    }
+    let workers = parallel::workers(u64::from(t.canvas[0]) * u64::from(t.canvas[1]));
     let mut index = json!({});
+    let mut plates = Vec::new();
     for (shot, key) in &shots {
         let take = t.selected(shot)?;
         let [a, b] = take.available;
@@ -184,7 +345,7 @@ fn compose(p: &Project, t: &Timeline, dir: &Path) -> Result<()> {
         let mut files = vec![];
         for source in a..b {
             let name = format!("{source}.exr");
-            write_plate(&folder.join(&name), &cut.source_image(shot, source)?)?;
+            plates.push((folder.join(&name), shot.as_str(), source));
             files.push(name);
         }
         write_take(&folder, t, take.available, &files, &events, &[])?;
@@ -196,6 +357,7 @@ fn compose(p: &Project, t: &Timeline, dir: &Path) -> Result<()> {
         serde_json::to_vec(&json!({"shots":index,"clips":t.clips}))?,
     )?;
     let spans = cut.spans();
+    let mut joins = Vec::new();
     let mut files = vec![];
     let mut events = vec![];
     let mut ids = BTreeSet::new();
@@ -208,10 +370,7 @@ fn compose(p: &Project, t: &Timeline, dir: &Path) -> Result<()> {
             let span = spans[spans.partition_point(|s| s.at[1] <= frame)];
             if span.join {
                 let name = format!("join-{frame}.exr");
-                write_plate(
-                    &dir.join(&name),
-                    &cut.image(span, frame, Profile::Sdr.video(t))?,
-                )?;
+                joins.push((dir.join(&name), span, frame));
                 files.push(name);
             } else {
                 files.push(format!("{key}/{source}.exr"));
@@ -237,13 +396,13 @@ fn compose(p: &Project, t: &Timeline, dir: &Path) -> Result<()> {
             }
         }
     }
-    let audio = stems(p, t, dir)?;
-    write_take(
-        dir,
-        t,
-        [0, i32::try_from(t.end())?],
-        &files,
-        &events,
-        &audio,
-    )
+    parallel::map(plates.len() + joins.len(), workers, |i| {
+        if let Some((path, shot, source)) = plates.get(i) {
+            write_plate(path, &cut.source_image(shot, *source)?)
+        } else {
+            let (path, span, frame) = &joins[i - plates.len()];
+            write_plate(path, &cut.image(*span, *frame, Profile::Sdr.video(t))?)
+        }
+    })?;
+    Ok((files, events))
 }

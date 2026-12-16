@@ -181,6 +181,23 @@ pub struct MixState {
     pub(crate) fx: BTreeMap<String, crate::dsp::Chain>,
 }
 
+impl MixState {
+    // Both the cache recipe and ordered summation use ID-sorted active cues.
+    pub(crate) fn retain(&mut self, order: &[&Stem]) {
+        self.duck.retain(|id, _| {
+            order
+                .binary_search_by_key(&id, |s| &s.id)
+                .is_ok_and(|i| order[i].duck.is_some())
+        });
+        self.detectors.retain(|id, _| self.duck.contains_key(id));
+        self.fx.retain(|id, _| {
+            order
+                .binary_search_by_key(&id, |s| &s.id)
+                .is_ok_and(|i| !order[i].fx.is_empty())
+        });
+    }
+}
+
 // Store floating point checkpoints as bits: JSON decimal round trips must
 // never change the next block's envelope or cache key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -299,10 +316,15 @@ pub fn validate(stems: &[Stem]) -> Result<()> {
             );
         }
     }
+    let any_key = stems.iter().any(is_key);
     for s in stems {
         if let Some(d) = &s.duck {
             ensure!(
-                stems.iter().any(|k| is_key(d, k)),
+                if d.key.is_empty() {
+                    any_key
+                } else {
+                    by_id.get(d.key.as_str()).is_some_and(|k| is_key(k))
+                },
                 "stem {:?}: duck needs a dialogue key with no duck of its own",
                 s.id
             );
@@ -314,12 +336,92 @@ pub fn active(stem: &Stem, start: u64, len: usize) -> bool {
     let (a, b) = (stem.at as i128, stem.at as i128 + stem.samples as i128);
     len > 0 && a < start as i128 + len as i128 && b > (start as i128)
 }
-fn is_key(d: &Duck, s: &Stem) -> bool {
-    s.role == Role::Dialogue && s.duck.is_none() && (d.key.is_empty() || d.key == s.id)
+pub(crate) fn is_key(s: &Stem) -> bool {
+    s.role == Role::Dialogue && s.duck.is_none()
+}
+
+// Pre-fader record-clock detector inputs. A bed's threshold, hold, release,
+// headroom and history are private; only the dry peaks can be shared.
+#[derive(Default)]
+pub(crate) struct Keys {
+    start: u64,
+    all: Vec<[f64; 2]>,
+    named: BTreeMap<String, (u64, Vec<[f64; 2]>)>,
+}
+
+impl Keys {
+    pub(crate) fn new<'a>(
+        order: &[&Stem],
+        media: impl Fn(&Stem) -> Option<&'a [f32]>,
+        start: u64,
+        len: usize,
+    ) -> Result<Self> {
+        let wanted: std::collections::BTreeSet<_> = order
+            .iter()
+            .filter_map(|s| s.duck.as_ref().map(|d| d.key.as_str()))
+            .collect();
+        let mut keys = Self {
+            start,
+            ..Default::default()
+        };
+        if wanted.is_empty() {
+            return Ok(keys);
+        }
+        if wanted.contains("") {
+            keys.all.resize(len, [0.; 2]);
+        }
+        for &key in order {
+            let named = wanted.contains(key.id.as_str());
+            if !is_key(key) || (!named && keys.all.is_empty()) {
+                continue;
+            }
+            let buf = media(key).ok_or_else(|| anyhow!("missing detector {:?}", key.id))?;
+            let trim = key.trim();
+            let (from, to) = span(key, start, len);
+            let mut peaks = Vec::new();
+            if named {
+                peaks.reserve_exact((to - from) as usize);
+            }
+            for t in from..to {
+                let (l, r) = source_sample(buf, key, t);
+                let level = l.abs().max(r.abs());
+                if named {
+                    peaks.push([level, level * trim]);
+                }
+                if let Some([raw, post]) = keys.all.get_mut((t - start) as usize) {
+                    *raw = raw.max(level);
+                    *post = post.max(level * trim);
+                }
+            }
+            if named {
+                keys.named.insert(key.id.clone(), (from, peaks));
+            }
+        }
+        Ok(keys)
+    }
+    fn bus(&self, name: &str) -> (u64, &[[f64; 2]]) {
+        if name.is_empty() {
+            (self.start, &self.all)
+        } else {
+            self.named
+                .get(name)
+                .map_or((0, &[][..]), |(at, v)| (*at, v.as_slice()))
+        }
+    }
+}
+
+fn span(s: &Stem, start: u64, len: usize) -> (u64, u64) {
+    let lo = (start as i128).max(s.at as i128);
+    let hi = (start as i128 + len as i128).min(s.at as i128 + s.samples as i128);
+    if hi <= lo {
+        (0, 0)
+    } else {
+        (lo as u64, hi as u64)
+    }
 }
 
 struct DuckState<'a> {
-    keys: Vec<(&'a [f32], &'a Stem, f64)>,
+    keys: (u64, &'a [[f64; 2]]),
     threshold: f64,
     depth: f64,
     attack: f64,
@@ -332,14 +434,13 @@ struct DuckState<'a> {
 
 impl DuckState<'_> {
     fn step(&mut self, t: u64, bed: f64, events: &mut u64) -> f64 {
-        let mut hot = false;
-        let mut peak = 0f64;
-        for &(buf, key, trim) in &self.keys {
-            let (l, r) = source_sample(buf, key, t);
-            let level = l.abs().max(r.abs());
-            hot |= level > self.threshold;
-            peak = peak.max(level * trim);
-        }
+        let (at, peaks) = self.keys;
+        let [level, peak] = t
+            .checked_sub(at)
+            .and_then(|i| peaks.get(i as usize))
+            .copied()
+            .unwrap_or_default();
+        let hot = level > self.threshold;
         let det = &mut self.detector;
         let engaged = hot || det.held > 0;
         *events += u64::from(engaged && !det.engaged);
@@ -425,20 +526,6 @@ pub(crate) fn mix_with<'a>(
     end: u64,
     state: &mut MixState,
 ) -> Result<MixBlock> {
-    mix_tapped(stems, media, start, len, end, state, |_, _, _| Ok(()))
-}
-
-// Observe each post-fader stereo pair before summation. Detectors still see
-// all dialogue keys, even when printing stems to independent files.
-pub(crate) fn mix_tapped<'a>(
-    stems: &[Stem],
-    media: impl Fn(&Stem) -> Option<&'a [f32]>,
-    start: u64,
-    len: usize,
-    end: u64,
-    state: &mut MixState,
-    mut tap: impl FnMut(&Stem, u64, [f64; 2]) -> Result<()>,
-) -> Result<MixBlock> {
     if len == 0 {
         return Ok(MixBlock::default());
     }
@@ -447,16 +534,59 @@ pub(crate) fn mix_tapped<'a>(
     let mut duck_events = 0;
     let mut acc = vec![0.0f64; len * 2];
     let mut min_duck = 1.0f64;
-    for &s in order.iter() {
+    let keys = Keys::new(&order, &media, start, len)?;
+    let block = Window {
+        start,
+        len,
+        end,
+        keys: &keys,
+    };
+    for &s in &order {
         let buf = media(s).ok_or_else(|| anyhow!("missing media for {:?}", s.id))?;
-        ensure!(buf.len() % 2 == 0, "stem {:?}: media", s.id);
-        let lo = (start as i128).max(s.at as i128).max(0);
-        let hi = (start as i128 + len as i128).min(s.at as i128 + s.samples as i128);
-        let (from, to) = if hi <= lo {
-            (0, 0)
+        let (events, scale) = block.channel(s, buf, state, |t, [dl, dr]| {
+            let o = (t - start) as usize * 2;
+            acc[o] += dl;
+            acc[o + 1] += dr;
+            Ok(())
+        })?;
+        duck_events += events;
+        min_duck = min_duck.min(scale);
+    }
+    state.retain(&order);
+    ensure!(
+        acc.iter().all(|x| x.abs() <= f64::from(f32::MAX)),
+        "post-fader mix overflow"
+    );
+    Ok(MixBlock {
+        duck_events,
+        pcm: acc.into_iter().map(|x| x as f32).collect(),
+        max_duck_db: if min_duck > 0.0 && min_duck < 1.0 {
+            (-20.0 * min_duck.log10()) as f32
         } else {
-            (lo as u64, hi as u64)
-        };
+            0.0
+        },
+    })
+}
+pub(crate) struct Window<'a> {
+    pub start: u64,
+    pub len: usize,
+    pub end: u64,
+    pub keys: &'a Keys,
+}
+
+impl Window<'_> {
+    // Same strip for the ordered mix and independent pre-master exports.
+    pub(crate) fn channel(
+        &self,
+        s: &Stem,
+        buf: &[f32],
+        state: &mut MixState,
+        mut tap: impl FnMut(u64, [f64; 2]) -> Result<()>,
+    ) -> Result<(u64, f64)> {
+        ensure!(buf.len().is_multiple_of(2), "stem {:?}: media", s.id);
+        let (from, to) = span(s, self.start, self.len);
+        let mut duck_events = 0;
+        let mut min_duck = 1f64;
         // Read ahead only within this cue: the content pin and all mapping
         // parameters are already part of the active block's recipe.
         let processed = if s.fx.is_empty() {
@@ -467,7 +597,7 @@ pub(crate) fn mix_tapped<'a>(
                 (to - from) as usize,
                 |i| {
                     let t = from.checked_add(i as u64)?;
-                    if t >= end || t as i128 >= s.at as i128 + s.samples as i128 {
+                    if t >= self.end || t as i128 >= s.at as i128 + s.samples as i128 {
                         return None;
                     }
                     let (l, r) = source_sample(buf, s, t);
@@ -479,13 +609,8 @@ pub(crate) fn mix_tapped<'a>(
         let (pl, pr) = pan_gains(s.pan as f64);
         let mut duck = None;
         if let Some(d) = &s.duck {
-            let mut keys = Vec::new();
-            for &key in order.iter().filter(|k| is_key(d, k)) {
-                let b = media(key).ok_or_else(|| anyhow!("missing detector {:?}", key.id))?;
-                keys.push((b, key, key.trim()));
-            }
             duck = Some(DuckState {
-                keys,
+                keys: self.keys.bus(&d.key),
                 threshold: ratio(d.threshold_db),
                 depth: ratio(d.duck_db.unwrap_or(-d.depth_db)),
                 attack: coef(d.attack_ms.map_or(d.attack, |x| x.saturating_mul(48))),
@@ -560,37 +685,17 @@ pub(crate) fn mix_tapped<'a>(
             }
             dl *= scale;
             dr *= scale;
-            let o = (t - start) as usize * 2;
-            tap(s, t, [dl, dr])?;
-            acc[o] += dl;
-            acc[o + 1] += dr;
+            tap(t, [dl, dr])?;
         }
         if let Some(run) = duck {
             state.duck.insert(s.id.clone(), run.gain);
             state.detectors.insert(s.id.clone(), run.detector);
         }
+
+        Ok((duck_events, min_duck))
     }
-    state
-        .duck
-        .retain(|id, _| order.iter().any(|s| s.duck.is_some() && &s.id == id));
-    state.detectors.retain(|id, _| state.duck.contains_key(id));
-    state
-        .fx
-        .retain(|id, _| order.iter().any(|s| !s.fx.is_empty() && &s.id == id));
-    ensure!(
-        acc.iter().all(|x| x.abs() <= f64::from(f32::MAX)),
-        "post-fader mix overflow"
-    );
-    Ok(MixBlock {
-        duck_events,
-        pcm: acc.into_iter().map(|x| x as f32).collect(),
-        max_duck_db: if min_duck > 0.0 && min_duck < 1.0 {
-            (-20.0 * min_duck.log10()) as f32
-        } else {
-            0.0
-        },
-    })
 }
+
 pub fn source_frame_at(stem: &Stem, record: u64) -> f64 {
     let at = stem.at as f64;
     let local = record as f64 - at;
