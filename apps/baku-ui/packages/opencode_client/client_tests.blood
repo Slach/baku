@@ -1,0 +1,92 @@
+namespace opencode_client
+
+test "SSE survives single-byte network reads, UTF-8, comments and unrelated sessions" {
+    let e = Events { session_id:"ses_one" }
+    let body = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: beat\n\nid: 42\nretry: 350\ndata: {\"type\":\"session.text.delta\",\ndata: \"data\":{\"sessionID\":\"ses_one\",\"delta\":\"café ☃\"}}\n\ndata: {\"type\":\"session.idle\",\"data\":{\"sessionID\":\"ses_two\"}}\n\n"
+    let b = body.to_bytes()
+    for i in 0..b.len() { assert (try e.feed(b.view_of()[i..i+1])).is_ok() }
+    assert e.ready && e.pending.len() == 2
+    assert e.pending[1].kind == .Delta && e.pending[1].text == "café ☃"
+    assert e.last_id == "42" && e.backoff_ms(2) == 1400 && e.backoff_ms(20) == 8000
+}
+
+test "Discovery, HTTP methods, Basic and bearer, chunked SSE and typed failures" {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup, tls.NativeAes } {
+        let file = std.os.env("OC_TEST_REGISTRATION") ?? ""
+        if file == "" { return }
+        let cfg = discover_at(file)?
+        cfg.ca_file = std.os.env("OC_TEST_CA") ?? ""
+        let c = Client.new(cfg)?
+        let _ = c.health()?
+        let _ = c.list_sessions("/some folder")?
+        let _ = c.get_session("ses_test")?
+        let _ = c.create_session("Review","/some folder")?
+        let _ = c.list_messages("ses_test")?
+        let _ = c.send_message("ses_test","hello",["context"])?
+        let _ = c.abort_session("ses_test")?
+        let other = Client.new(ServerConfig { url:cfg.url.clone(), ca_file:cfg.ca_file.clone(), bearer_token:"example" })?
+        let _ = other.health()?
+        assert (try c.get_session("missing")) is .Err(.NotFound)
+        assert (try c.get_session("denied")) is .Err(.Unauthorized)
+        let quick = Client.new(ServerConfig { url:cfg.url.clone(), ca_file:cfg.ca_file.clone(), timeout_ms:80, password:"fixture" })?
+        assert (try quick.get_session("slow")) is .Err(.Timeout)
+        let stream = c.subscribe_events("")?
+        let events = Events { session_id:"ses_test" }
+        let end = std.sys.Clock.now()+5000000000
+        loop (cur: Stream = stream) {
+            let (next,state) = cur.poll(mut events)
+            if state is .Closed | .Failed { .. } || events.ended || std.sys.Clock.now() > end { next.close(); break }
+            if state is .Pending { std.sys.Sleep.sleep(2000000) }
+            continue(next)
+        }
+        assert events.last_id == "stream-1"
+        let resumed = c.reconnect(mut events,0)?
+        assert !events.ready && events.pending.len() == 0
+        loop (cur: Stream = resumed) {
+            let (next,state) = cur.poll(mut events)
+            if state is .Closed | .Failed { .. } || events.ended || std.sys.Clock.now() > end { next.close(); break }
+            if state is .Pending { std.sys.Sleep.sleep(2000000) }
+            continue(next)
+        }
+        assert events.last_id == "stream-2"
+        assert events.pending.len() == 4
+        assert events.pending[1].text == "été" && events.pending[2].kind == .Tool && events.pending[3].kind == .Idle
+    }
+}
+
+test "Real service discovery, queued prompt and streamed response" {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup, tls.NativeAes } {
+        if (std.os.env("OC_TEST_LIVE") ?? "") != "1" { return }
+        let c = Client.new(discover()?)?
+        let _ = c.health()?
+        let doc = c.create_session("Native API smoke","/")?
+        let id = string(doc.get("data") ?? std.json.Value.Null,"id")
+        assert id.starts_with("ses_")
+        let _ = c.get_session(id)?
+        let events = Events { session_id:id.clone() }
+        let stream = c.subscribe_events("")?
+        let end = std.sys.Clock.now()+45000000000
+        let sent = false
+        let done = false
+        let text = ""
+        loop (cur: Stream = stream) {
+            let (next,state) = cur.poll(mut events)
+            for ev in events.pending {
+                dbg("event ${ev.kind}")
+                if ev.kind == .Connected && !sent {
+                    sent = (try c.send_message(id,"Reply only NATIVE_OK. Do not use tools.",[])).is_ok()
+                    if !sent { done = true }
+                }
+                if ev.kind == .Delta { text.push(ev.text) }
+                if ev.kind == .Idle || ev.kind == .Failed { done = true }
+            }
+            events.pending.clear()
+            if state is .Failed { error } { dbg("stream $error") }
+            if done || state is .Closed | .Failed { .. } || std.sys.Clock.now() > end { next.close(); break }
+            if state is .Pending { std.sys.Sleep.sleep(4000000) }
+            continue(next)
+        }
+        assert sent && done && text.contains("NATIVE_OK")
+        let _ = c.list_messages(id)?
+    }
+}

@@ -1,0 +1,202 @@
+namespace opencode_client
+
+@derive(Eq, Copy, Show)
+pub enum Kind { Connected, TextStart, Delta, TextEnd, Tool, Idle, Failed, Interrupted }
+pub struct Event { kind: Kind, text: str = "", session_id: str = "", id: str = "" }
+
+// An incremental, bounded HTTP/SSE parser. Decode only complete UTF-8 event
+// records, never a network read. Ignore events from other sessions.
+pub struct Events {
+    session_id: str
+    ready: bool = false, chunked: bool = false, ended: bool = false
+    last_id: str = "", retry_ms: u64 = 250
+    pending: Vec<Event> = []
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    chunk: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    parser: http.SseParser = http.SseParser.new()
+}
+
+fn record(mut e: Events, item: http.SseEvent) fails { Error } {
+    if item.id != "" { e.last_id = item.id.clone() }
+    if item.retry is .Some(ms) { e.retry_ms = std.num.clamp(ms,100u64,5000u64) }
+    if item.data == "" { return }
+    let doc = std.json.decode<std.json.Value>(item.data) ?? fail Error.ProtocolError
+    let data = doc.get("data") ?? std.json.Value.Null
+    let sid = string(data,"sessionID")
+    if e.session_id != "" && sid != e.session_id { return }
+    let event = Event { kind:.Delta, session_id:sid, id:string(doc,"id") }
+    match string(doc,"type") {
+        "session.text.started" => { event.kind = .TextStart }
+        "session.text.delta" => { event.text = string(data,"delta") }
+        "session.text.ended" => { event.kind = .TextEnd; event.text = string(data,"text") }
+        "session.tool.called" | "session.tool.input.started" | "session.tool.progress" => {
+            event.kind = .Tool
+            event.text = string(data,"tool")
+            if event.text == "" { event.text = string(data,"name") }
+        }
+        "session.execution.succeeded" | "session.idle" => { event.kind = .Idle }
+        "session.execution.interrupted" => { event.kind = .Interrupted }
+        "session.error" | "session.execution.failed" => {
+            event.kind = .Failed
+            event.text = string(data.get("error") ?? std.json.Value.Null,"message")
+        }
+        _ => return
+    }
+    e.pending.push(move event)
+}
+
+pub fn Events.feed(mut e: Events, bytes: [u8]) fails { Error } {
+    e.rx.push_bytes(bytes)
+    if !e.ready {
+        if e.rx.len() > 65536 { fail Error.ProtocolError }
+        if e.rx.len() < 4 { return }
+        let b = e.rx.view_of()
+        let found = false
+        for i in 3..b.len {
+            if b[i-3] == 13 && b[i-2] == 10 && b[i-1] == 13 && b[i] == 10 { found = true; break }
+        }
+        if !found { return }
+        let head = http.parse_reply_head(b,false) ?? fail Error.ProtocolError
+        if head.status != 200 { fail status_error(head.status) }
+        if !std.text.lower(head.headers).contains("text/event-stream") { fail Error.ProtocolError }
+        e.rx.consume(head.body_start)
+        e.chunked = head.framing is .Chunked
+        e.ready = true
+        e.pending.push(Event { kind:.Connected })
+    }
+    let plain = std.bytes.Bytes.new()
+    if e.chunked {
+        let _ = e.chunk.feed(e.rx.view_of(),mut plain) ?? fail Error.ProtocolError
+        e.ended = e.chunk.is_done()
+    } else { plain.push_bytes(e.rx.view_of()) }
+    e.rx.clear()
+    let at = 0u64
+    while at < plain.len() {
+        let step = e.parser.step(plain.view_of(),mut at) ?? fail Error.ProtocolError
+        if step is .Some(item) { record(mut e,item)? } else { break }
+    }
+}
+
+pub fn Events.backoff_ms(e: Events, attempt: u64) -> u64 {
+    std.num.min(8000u64,e.retry_ms << std.num.min(5u64,attempt))
+}
+
+pub enum Stream { Plain { fd: std.os.Fd }, Secure { io: tlsio.Stream } }
+
+pub fn Stream.close(move stream: Stream) needs { std.sys.Net } {
+    match move stream {
+        .Plain { fd } => { std.sys.Net.close(move fd) ?? () }
+        .Secure { io } => io.close()
+    }
+}
+
+fn dial(u: http.Url, ms: u64) -> std.os.Fd needs { http.HostLookup, std.sys.Net } fails { Error } {
+    let addrs = http.HostLookup.resolve(u.host) ?? fail Error.Unreachable
+    for address in addrs {
+        if http.parse_ip(address) is .Some(.V4 { addr }) {
+            let timeout = std.os.Timespec { sec:(ms/1000).to_i64(), nsec:((ms%1000)*1000000).to_i64() }
+            match (try std.sys.Net.connect(addr,u.port,.Some(timeout))) {
+                .Ok(fd) => return move fd
+                .Err(err) => if err.kind is .Other { code } && code == std.os.ETIMEDOUT { fail Error.Timeout }
+            }
+        }
+    }
+    fail Error.Unreachable
+}
+
+fn secure(move fd: std.os.Fd, config: tls.ClientConfig, seed: [u8;32], timeout: u64, request: str) -> Stream
+    needs { std.sys.Time, std.sys.Clock, std.sys.Sleep, std.sys.Net, tls.Aes } fails { Error } {
+    let start = std.sys.Clock.now()/1000000
+    let hs = tlsio.Handshake.client(config,move fd,seed,std.sys.Time.now(),start,timeout)
+    loop (current: tlsio.Handshake = hs) {
+        let result = try { current.drive(std.sys.Clock.now()/1000000)? } catch {
+            tlsio.HandshakeError.Timeout => fail Error.Timeout
+            _ => fail Error.ProtocolError
+        }
+        match move result {
+            .Waiting { hs: more } => { std.sys.Sleep.sleep(1000000); continue(more) }
+            .Open { stream } => {
+                let (io, flow) = stream.write(request)
+                if flow is .Moved { n } && n == request.len { return Stream.Secure { io:move io } }
+                io.close()
+                fail Error.Unreachable
+            }
+        }
+    }
+}
+
+// A subscription owns one socket. Wait for Connected before sending a prompt.
+// On reconnect start a fresh Events decoder and carry forward the SSE cursor.
+pub fn Client.subscribe_events(c: Client, last_id: str) -> Stream
+    needs { std.sys.Net, std.sys.Time, std.sys.Random, std.sys.Clock, std.sys.Sleep, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.Aes }
+    fails { Error } {
+    let u = http.parse_url("${c.config.url}/api/event") ?? fail Error.ProtocolError
+    let headers = authorization(c.config)
+    if last_id != "" {
+        if last_id.contains("\n") || last_id.contains("\r") { fail Error.ProtocolError }
+        headers.push("Last-Event-ID: $last_id\r\n")
+    }
+    let head = http.format_request_head(.Get,u,"text/event-stream",headers,0,true) ?? fail Error.ProtocolError
+    if u.scheme is .Https {
+        let name = if http.parse_ip(u.host) is .Some(.V4 { addr }) { tls.ServerName.Ip4 { addr } }
+            else { tls.ServerName.Dns { name:std.text.lower(u.host) } }
+        let cfg = tls.ClientConfig { server_name:name, roots:roots(c.config)?, alpn:["http/1.1"] }
+        let random = std.sys.Random.bytes(32) ?? fail Error.Unreachable
+        if random.len() != 32 { fail Error.Unreachable }
+        let fd = dial(u,c.config.timeout_ms)?
+        std.sys.Net.set_nonblocking(fd,true) ?? { std.sys.Net.close(move fd) ?? (); fail Error.Unreachable }
+        return secure(move fd,cfg,tls.array32(random.view_of()),c.config.timeout_ms,head)?
+    }
+    let fd = dial(u,c.config.timeout_ms)?
+    std.sys.Net.set_nonblocking(fd,true) ?? { std.sys.Net.close(move fd) ?? (); fail Error.Unreachable }
+    std.sys.Net.send(fd,head) ?? { std.sys.Net.close(move fd) ?? (); fail Error.Unreachable }
+    Stream.Plain { fd:move fd }
+}
+
+@derive(Copy)
+pub enum Read { Pending, Received, Closed, Failed { error: Error } }
+
+fn ingest(mut events: Events, data: std.bytes.Bytes) -> Read {
+    match (try events.feed(data.view_of())) {
+        .Ok(_) => .Received
+        .Err(err) => .Failed { error:err }
+    }
+}
+
+pub fn Stream.poll(move stream: Stream, mut events: Events) -> (Stream, Read) needs { std.sys.Net, tls.Aes } {
+    if events.ended { return (stream,Read.Closed) }
+    let data = std.bytes.Bytes.new()
+    match move stream {
+        .Plain { fd } => {
+            let state: Read = match (try std.sys.Net.recv_upto(fd,mut data,32768)) {
+                .Ok(n) => if n == 0 { .Closed } else { ingest(mut events,data) }
+                .Err(err) => if err.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR) { .Pending }
+                    else { .Failed { error:.Unreachable } }
+            }
+            (Stream.Plain { fd:move fd },state)
+        }
+        .Secure { io } => {
+            let (next,flow) = io.read(mut data)
+            let state: Read = match flow {
+                .Moved { .. } => ingest(mut events,data)
+                .Blocked => .Pending
+                .Ended => .Closed
+                .Failed { .. } => .Failed { error:.Unreachable }
+            }
+            (Stream.Secure { io:move next },state)
+        }
+    }
+}
+
+// Retry only the read side. A reconnect must never enqueue the prompt again.
+// Carry the last dispatched cursor across the new HTTP exchange, but not a
+// half-decoded record or the previous response's chunk boundaries.
+pub fn Client.reconnect(c: Client, mut events: Events, attempt: u64) -> Stream
+    needs { std.sys.Net, std.sys.Time, std.sys.Random, std.sys.Clock, std.sys.Sleep, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.Aes }
+    fails { Error } {
+    std.sys.Sleep.sleep(events.backoff_ms(attempt)*1000000)
+    let next = c.subscribe_events(events.last_id)?
+    let fresh = Events { session_id:events.session_id.clone(), last_id:events.last_id.clone(), retry_ms:events.retry_ms }
+    events = move fresh
+    next
+}

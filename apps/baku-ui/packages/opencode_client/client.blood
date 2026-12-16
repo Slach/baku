@@ -1,0 +1,164 @@
+namespace opencode_client
+
+@derive(Clone)
+pub struct ServerConfig {
+    url: str, username: str = "opencode", password: str = "", bearer_token: str = ""
+    directory: str = "", timeout_ms: u64 = 15000, ca_file: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { Unreachable, Unauthorized, NotFound, ProtocolError, Timeout }
+
+pub struct Client { config: ServerConfig }
+
+pub fn Client.new(config: ServerConfig) -> Client fails { Error } {
+    let url = config.url
+    if url.contains("@") || url.contains("?") || url.contains("#") || url.contains(" ") ||
+        config.username.contains(":") || config.bearer_token.contains("\r") || config.bearer_token.contains("\n") ||
+        config.timeout_ms == 0 || config.timeout_ms > 300000 { fail Error.ProtocolError }
+    let _ = http.parse_url(url) ?? fail Error.ProtocolError
+    let c = config.clone()
+    if url.ends_with("/") { c.url = url[0..url.len-1].clone() }
+    Client { config:move c }
+}
+
+pub fn string(doc: std.json.Value, key: str) -> str {
+    if (doc.get(key) ?? std.json.Value.Null) is .Str { value } { return value.clone() }
+    ""
+}
+
+pub fn discover_at(path: str) -> ServerConfig needs { std.sys.Fs } fails { Error } {
+    let raw = std.sys.Fs.read_text(path) ?? fail Error.NotFound
+    let doc = std.json.decode<std.json.Value>(raw) ?? fail Error.ProtocolError
+    let config = ServerConfig { url:string(doc,"url"), password:string(doc,"password"), bearer_token:string(doc,"token") }
+    if config.bearer_token == "" { config.bearer_token = string(doc,"bearer_token") }
+    if string(doc,"username") != "" { config.username = string(doc,"username") }
+    let _ = Client.new(config)?
+    config
+}
+
+pub fn discover() -> ServerConfig needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let state = std.os.env("XDG_STATE_HOME") ?? "${std.os.env("HOME") ?? "."}/.local/state"
+    discover_at("$state/opencode/service.json")?
+}
+
+fn authorization(c: ServerConfig) -> str {
+    if c.bearer_token != "" { return "Authorization: Bearer ${c.bearer_token}\r\n" }
+    if c.password == "" { return "" }
+    let user = if c.username == "" { "opencode" } else { c.username.clone() }
+    let bytes = "$user:${c.password}".to_bytes()
+    let encoded = "Authorization: Basic "
+    std.enc.push_base64(mut encoded,bytes.view_of(),bytes.len(),.Standard)
+    encoded.push("\r\n")
+    encoded
+}
+
+fn roots(config: ServerConfig) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Error } {
+    if config.url.starts_with("http://") { return tls.TrustStore.new() }
+    if config.ca_file != "" {
+        let data = std.sys.Fs.read(config.ca_file) ?? fail Error.NotFound
+        return tls.TrustStore.from_pem(data.view_of()) ?? fail Error.ProtocolError
+    }
+    tls.TrustStore.system() ?? fail Error.ProtocolError
+}
+
+fn status_error(status: u16) -> Error {
+    match status {
+        401 | 403 => .Unauthorized
+        404 => .NotFound
+        408 | 504 => .Timeout
+        _ => .ProtocolError
+    }
+}
+
+fn component(value: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out,value,.Component)
+    out
+}
+
+fn route(id: str) -> str fails { Error } {
+    if id == "" || id == "." || id == ".." { fail Error.ProtocolError }
+    "/api/session/${component(id)}"
+}
+
+fn request(c: Client, path: str, post: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    fails { Error } {
+    let headers = authorization(c.config)
+    if post != "" { headers.push("Content-Type: application/json\r\n") }
+    let req = http.FetchRequest {
+        url:"${c.config.url}$path", method:if post == "" { .Get } else { .Post }
+        headers, body:if post == "" { .Empty } else { .Text { value:post.clone() } }
+        timeout_ms:c.config.timeout_ms, max_redirects:0, allow_http:true, allow_private_ips:true
+    }
+    let trust = roots(c.config)?
+    let reply = try { http.fetch(req,trust)? } catch {
+        http.FetchError.Timeout {} => fail Error.Timeout
+        http.FetchError.Network { .. } | http.FetchError.NoAddress { .. } => fail Error.Unreachable
+        _ => fail Error.ProtocolError
+    }
+    if reply.status < 200 || reply.status >= 300 { fail status_error(reply.status) }
+    if reply.status == 204 { return .Null }
+    let text = std.text.from_utf8_slice(reply.body.view_of()) ?? fail Error.ProtocolError
+    std.json.decode<std.json.Value>(text) ?? fail Error.ProtocolError
+}
+
+pub fn Client.health(c: Client) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    fails { Error } {
+    request(c,"/api/info","")?
+}
+
+pub fn Client.list_sessions(c: Client, directory: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    fails { Error } {
+    let dir = if directory == "" { c.config.directory.clone() } else { directory.clone() }
+    let filter = if dir == "" { "" } else { "&directory=${component(dir)}" }
+    request(c,"/api/session?limit=50&archived=false$filter","")?
+}
+
+pub fn Client.get_session(c: Client, id: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    fails { Error } {
+    request(c,route(id)?,"")?
+}
+
+pub fn Client.create_session(c: Client, title: str, directory: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    fails { Error } {
+    let body = std.json.object()
+    if title != "" { body.add("title",.Str { value:title.clone() }) }
+    let dir = if directory == "" { c.config.directory.clone() } else { directory.clone() }
+    if dir != "" {
+        let location = std.json.object()
+        location.add("directory",.Str { value:dir })
+        body.add("location",location.finish())
+    }
+    request(c,"/api/session",std.json.encode(body.finish()))?
+}
+
+pub fn Client.list_messages(c: Client, id: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    fails { Error } {
+    let path = route(id)?
+    request(c,"$path/message?limit=50&order=desc","")?
+}
+
+pub fn Client.send_message(c: Client, id: str, text: str, context_parts: Vec<str>) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    fails { Error } {
+    let path = route(id)?
+    let body = std.json.object()
+    let content = text.clone()
+    for part in context_parts { content.push("\n\n$part") }
+    body.add("text",.Str { value:content })
+    request(c,"$path/prompt",std.json.encode(body.finish()))?
+}
+
+pub fn Client.abort_session(c: Client, id: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    fails { Error } {
+    let path = route(id)?
+    request(c,"$path/interrupt","{}")?
+}
