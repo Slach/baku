@@ -1,59 +1,14 @@
 //! Real Blender transactions. Each generated (and shrunk) case starts from a
 //! reset session on the shared engine thread, with a private filesystem.
-use ba_commands::{HandlerRegistry, SessionState, handlers::script};
-use ba_protocol::{BaConfig, CommandError, GpuMode};
-use ba_spec::SpecRegistry;
-use blender_sys::{BlenderEngine, shared_engine};
+#[path = "support/scene.rs"]
+mod scene;
+use ba_commands::handlers::script;
+use ba_protocol::{BaConfig, CommandError};
+use blender_sys::shared_engine;
+use scene::Scene;
 use serde_json::{Value, json};
 use std::fs;
 use tear_pbt::prelude::*;
-
-struct Scene<'a> {
-    engine: &'a BlenderEngine,
-    handlers: HandlerRegistry,
-    specs: SpecRegistry,
-    state: SessionState,
-    config: BaConfig,
-}
-
-impl<'a> Scene<'a> {
-    fn new(engine: &'a BlenderEngine) -> Self {
-        let mut s = Self {
-            engine,
-            handlers: HandlerRegistry::new(),
-            specs: SpecRegistry::load_all(),
-            state: SessionState::new("tear-recent"),
-            config: BaConfig {
-                gpu: GpuMode::Off,
-                cycles_device: "CPU".into(),
-                ..Default::default()
-            },
-        };
-        s.ok("session.reset", json!({"width":32,"height":32,"samples":1}));
-        s
-    }
-
-    #[allow(clippy::result_large_err)]
-    fn call(&mut self, cmd: &str, params: Value) -> Result<Value, CommandError> {
-        self.handlers.dispatch(
-            cmd,
-            &params,
-            self.engine,
-            &mut self.state,
-            &mut self.config,
-            &self.specs,
-        )
-    }
-
-    fn ok(&mut self, cmd: &str, params: Value) -> Value {
-        self.call(cmd, params)
-            .unwrap_or_else(|e| panic!("{cmd}: {e:?}"))
-    }
-
-    fn js(&mut self, code: &str) -> Value {
-        self.ok("script.run", json!({"code":code}))["result"].take()
-    }
-}
 
 #[tear_pbt::test(profile = "pr")]
 fn limits() {

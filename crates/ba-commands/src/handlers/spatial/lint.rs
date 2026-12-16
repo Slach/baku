@@ -100,6 +100,7 @@ impl Scan {
     fn observe(
         &mut self,
         mut hit: Hit,
+        mesh: Option<&Mesh>,
         engine: &blender_sys::BlenderEngine,
         frame: &Frame,
         size: [i64; 2],
@@ -108,7 +109,7 @@ impl Scan {
         if let Some(save) = &mut self.save {
             save.push(&hit)?;
         }
-        let before = self.old.as_ref().and_then(|old| old.get(&mut hit));
+        let before = self.old.as_ref().and_then(|old| old.get(&mut hit, mesh));
         let key = &hit.key;
         let track = self
             .tracks
@@ -310,6 +311,7 @@ impl Scan {
                         probes: vec![],
                         details: json!({}),
                     },
+                    Some(m),
                     ctx.engine,
                     frame,
                     size,
@@ -345,6 +347,7 @@ impl Scan {
                             ],
                             details,
                         },
+                        Some(m),
                         ctx.engine,
                         frame,
                         size,
@@ -354,7 +357,7 @@ impl Scan {
             }
         }
         for hit in hits {
-            self.observe(hit, ctx.engine, frame, size, &visible)?;
+            self.observe(hit, None, ctx.engine, frame, size, &visible)?;
         }
         self.flush(ctx.engine, frame)
     }
@@ -479,7 +482,7 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     let names = hierarchy.nodes.keys().cloned().collect::<Vec<_>>();
     crate::handlers::scene::with_viewport_enabled(ctx.engine, &names, || {
         for frame in &gathered.frames {
-            mesh::with_frame(frame, |geometry| {
+            mesh::with_frame(frame, scan.old.is_some(), |geometry| {
                 scan.frame(
                     ctx,
                     params,

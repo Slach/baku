@@ -17,6 +17,7 @@ pub(super) struct Mesh {
     pub issues: Vec<(Option<String>, Vec<uv::Issue>)>,
     points: Vec<DVec3>,
     pub faces: Vec<[usize; 3]>,
+    quad_first: Vec<bool>,
     surface: OnceCell<Surface>,
 }
 
@@ -30,7 +31,25 @@ impl Mesh {
         self.faces[i].map(|j| self.points[j])
     }
 
-    fn read(name: &str, object: R, graph: R) -> Result<Option<Self>, String> {
+    // Only a real quad can swap its diagonal on a cyclic loop rotation.
+    // Never pair two independent triangular polygons that happen to share an edge.
+    pub fn other_diagonal(&self, i: usize) -> Option<[[usize; 3]; 2]> {
+        let first = if *self.quad_first.get(i)? {
+            i
+        } else {
+            i.checked_sub(1)?
+        };
+        if !self.quad_first[first] {
+            return None;
+        }
+        let [a, b] = [self.faces[first], *self.faces.get(first + 1)?];
+        let u = a.into_iter().find(|j| !b.contains(j))?;
+        let v = b.into_iter().find(|j| !a.contains(j))?;
+        let mut common = a.into_iter().filter(|j| b.contains(j));
+        Some([[u, v, common.next()?], [u, v, common.next()?]])
+    }
+
+    fn read(name: &str, object: R, graph: R, comparing: bool) -> Result<Option<Self>, String> {
         let evaluated = object.call("evaluated_get", &[graph])?;
         if evaluated.boolean("hide_render")? || !evaluated.boolean("visible_camera")? {
             return Ok(None);
@@ -72,6 +91,7 @@ impl Mesh {
             faces,
             animated: animated(object)?,
             signature: hasher.finalize(),
+            quad_first: vec![],
             surface: OnceCell::new(),
             missing: false,
             issues: vec![],
@@ -108,6 +128,14 @@ impl Mesh {
             );
             if !issues.is_empty() {
                 out.issues.push((name, issues));
+            }
+        }
+        if comparing && !out.issues.is_empty() {
+            // Blender emits n-2 consecutive loop triangles per polygon.
+            out.quad_first.reserve(out.faces.len());
+            for n in mesh.ptr("polygons")?.ints("loop_total", 1)? {
+                out.quad_first
+                    .extend((2..n).map(|corner| n == 4 && corner == 2));
             }
         }
         // A reflected object transform reverses world winding, not the
@@ -277,6 +305,7 @@ impl Drop for FrameGuard {
 // the current frame. Only the scene handle survives the mesh copy.
 pub(super) fn with_frame(
     frame: &Frame,
+    comparing: bool,
     scan: impl FnOnce((Vec<Mesh>, f64)) -> Result<(), CommandError>,
 ) -> Result<(), CommandError> {
     let failed = |e: String| {
@@ -298,7 +327,7 @@ pub(super) fn with_frame(
     if guard.3 {
         scene.frame_set(frame.frame as i32, 0.).map_err(failed)?;
     }
-    let result = scan(read(frame, scene).map_err(failed)?);
+    let result = scan(read(frame, scene, comparing).map_err(failed)?);
     if guard.3 {
         scene.frame_set(current, sub).map_err(failed)?;
         guard.3 = false;
@@ -306,7 +335,7 @@ pub(super) fn with_frame(
     result
 }
 
-fn read(frame: &Frame, scene: R) -> Result<(Vec<Mesh>, f64), String> {
+fn read(frame: &Frame, scene: R, comparing: bool) -> Result<(Vec<Mesh>, f64), String> {
     let context = R::context()?;
     let graph = context.call("evaluated_depsgraph_get", &[])?;
     let objects = scene.ptr("objects")?;
@@ -318,7 +347,7 @@ fn read(frame: &Frame, scene: R) -> Result<(Vec<Mesh>, f64), String> {
         let ob = objects
             .named(&obj.name)?
             .ok_or_else(|| format!("Missing mesh {}", obj.name))?;
-        if let Some(mesh) = Mesh::read(&obj.name, ob, graph)? {
+        if let Some(mesh) = Mesh::read(&obj.name, ob, graph, comparing)? {
             meshes.push(mesh);
         }
     }

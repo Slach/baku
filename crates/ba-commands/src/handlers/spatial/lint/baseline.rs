@@ -137,12 +137,29 @@ impl Baseline {
         })
     }
 
-    pub fn get(&self, hit: &mut Hit) -> Option<(f64, bool)> {
+    pub fn get(&self, hit: &mut Hit, mesh: Option<&super::Mesh>) -> Option<(f64, bool)> {
         if self.legacy
             && let Some(i) = hit.details["triangle"].as_u64()
         {
             hit.key.triangle = Some(Triangle::Ordinal(i as usize));
         }
-        self.entries.get(&hit.key).copied()
+        let exact = self.entries.get(&hit.key).copied();
+        if exact.is_some() || self.legacy {
+            return exact;
+        }
+        // A quad can be tessellated on either diagonal. Only give credit for
+        // an issue present on BOTH old halves, up to the lesser measurement
+        // and severity. Keep the actual triangle in any newly saved snapshot.
+        let i = hit.details["triangle"].as_u64()? as usize;
+        let alternate = mesh?.other_diagonal(i)?;
+        let original = hit.key.triangle.take();
+        let [a, b] = alternate.map(|mut face| {
+            face.sort_unstable();
+            hit.key.triangle = Some(Triangle::Face(face));
+            self.entries.get(&hit.key).copied()
+        });
+        hit.key.triangle = original;
+        let ((x, e), (y, f)) = (a?, b?);
+        Some((x.min(y), e && f))
     }
 }

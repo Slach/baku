@@ -1,7 +1,12 @@
-//! M-LINT-1: a saved contact, an edit and a recheck through the real CLI.
-//! The model knows only two distances in centimetres, never the mesh or BVH.
+//! M-LINT-1/2: drive the same model as tests/mbt_lint.rs through a
+//! per-trial daemon and real ba processes, including their exit status.
+mod model;
 use crate::harness::{self, AppTest, Choice, Client, Ctx, Daemon, DaemonOpts};
-use serde::{Deserialize, Serialize};
+use model::{
+    ACTIONS,
+    Action::{self, *},
+    State,
+};
 use serde_json::{Value, json};
 use std::process::Command;
 use tear_host::{ErasedTest, Failure, TestInfo};
@@ -12,126 +17,123 @@ struct App {
     c: Client,
 }
 
-#[derive(Default, Serialize)]
-struct State {
-    baseline: i32,
-    depth: i32,
-}
+impl App {
+    fn cli(&self, op: Action, ctx: &Ctx<State>) -> Result<Value, Failure> {
+        let q = ctx.state.query(op, &self.daemon.dir().join("base.json"));
+        let mut cmd = Command::new(harness::daemon::bin_tool("ba")?);
+        cmd.arg("--socket").arg(self.daemon.socket()).arg("lint");
+        for (name, value) in q.as_object().unwrap() {
+            if name == "allowlist" && ctx.bug("lint-ignore-allowlist") {
+                continue;
+            }
+            cmd.arg(format!("--{}", name.replace('_', "-")));
+            if value != true {
+                cmd.arg(
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| value.to_string()),
+                );
+            }
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| Failure::assert("M-LINT-1@spawn", e.to_string()))?;
+        let reply = serde_json::from_slice(&out.stdout)
+            .map_err(|_| Failure::assert("M-LINT-1@json", format!("{out:?}")))?;
+        let code = ctx
+            .state
+            .verify(&q, &reply)
+            .map_err(|e| Failure::assert("M-LINT-1@diff", e))?;
+        if out.status.code() != Some(code) {
+            return Err(Failure::assert(
+                "P-LINT-6@exit",
+                format!("{q}: expected {code}, got {out:?}"),
+            ));
+        }
+        Ok(reply)
+    }
 
-#[derive(Serialize, Deserialize)]
-enum Op {
-    Save,
-    Move(i32),
-    Allow,
+    fn render(&mut self, step: usize) -> Result<(), Failure> {
+        let path = self.daemon.dir().join(format!("render-{step}.png"));
+        self.c.ok("render.frame", json!({"path":path}))?;
+        image::open(path).map_err(|e| Failure::assert("M-LINT-2@render", e.to_string()))?;
+        Ok(())
+    }
 }
 
 impl AppTest for Lint {
     type App = App;
     type State = State;
-    type Action = Op;
+    type Action = Action;
     type Reply = Value;
     fn info(&self) -> TestInfo {
         TestInfo {
             id: "lint".into(),
             description: Some(
-                "M-LINT-1: edit / accept / compare intentional contacts; advisory CLI exit".into(),
+                "M-LINT-1/2: live edits, baseline, allowlist, CLI escalation and CPU render".into(),
             ),
-            max_steps: Some(12),
+            max_steps: Some(20),
             bug: Some("lint-stale-baseline".into()),
             ..Default::default()
         }
     }
-
     fn open(&self, ctx: &mut Ctx<State>) -> Result<App, Failure> {
         let daemon = Daemon::start(&ctx.host, DaemonOpts::direct("lint"))?;
         let mut c = daemon.client()?;
-        c.ok("session.reset", json!({}))?;
-        c.ok(
-            "script.run",
-            json!({"code":r#"
-            for(const [name,x,size] of [["Body",0,2],["Buckle",1.25,0.8]]) {
-                await bpy.ops.mesh.primitive_cube_add({location:[x,0.1,0],size});
-                C.view_layer.objects.active.name=name;
-            }
-        "#}),
-        )?;
-        c.ok(
-            "scene.lint",
-            json!({"save_baseline":daemon.dir().join("base.json")}),
-        )?;
-        ctx.state = State {
-            depth: 15,
-            baseline: 15,
-        };
-        Ok(App { daemon, c })
-    }
-
-    fn choices(&self, _: &App, _: &Ctx<State>) -> Vec<Choice<Op>> {
-        let mut choices = vec![Choice::exact(Op::Save), Choice::exact(Op::Allow)];
-        choices.extend([0, 5, 15, 25, 30].map(|n| Choice::exact(Op::Move(n))));
-        choices
-    }
-
-    fn act(&self, app: &mut App, op: Op, ctx: &mut Ctx<State>) -> Result<Value, Failure> {
-        let file = app.daemon.dir().join("base.json");
-        let allow = matches!(op, Op::Allow);
-        match op {
-            Op::Move(n) => {
-                ctx.state.depth = n;
-                let x = if n == 0 {
-                    2.
-                } else {
-                    1.4 - f64::from(n) / 100.
-                };
-                app.c.ok(
-                    "script.run",
-                    json!({"code":format!("D.objects['Buckle'].location=[{x},0.1,0]")}),
-                )?;
-            }
-            Op::Save => {
-                if !ctx.bug("lint-stale-baseline") {
-                    app.c
-                        .ok("scene.lint", json!({"save_baseline":file,"top":0}))?;
+        c.ok("session.reset", json!({"width":64,"height":64,"samples":1}))?;
+        c.ok("script.run", json!({"code":model::START}))?;
+        // P-LINT-6: exercise the complete exit matrix even on short traces:
+        // clean, warning only, then a randomized crossing plus a UV error.
+        let mut app = App { daemon, c };
+        for op in [
+            Add(true),
+            Key(0),
+            UV(1),
+            UV(-1),
+            Key(5 + (ctx.seed % 26) as u8),
+            UV(3),
+        ] {
+            app.c
+                .ok("script.run", json!({"code":ctx.state.edit(op).unwrap()}))?;
+            if matches!(op, UV(_)) {
+                for level in [Advisory, Error, Warning] {
+                    app.cli(level, ctx)?;
                 }
-                ctx.state.baseline = ctx.state.depth;
             }
-            Op::Allow => {}
         }
-        let count = i32::from(!allow && ctx.state.depth > ctx.state.baseline);
-        let mut reply = Value::Null;
-        for strict in [false, true] {
-            let mut cmd = Command::new(harness::daemon::bin_tool("ba")?);
-            cmd.arg("--socket")
-                .arg(app.daemon.socket())
-                .args(["lint", "--baseline"])
-                .arg(&file);
-            if strict {
-                cmd.args(["--top", "0", "--fail-on", "error"]);
-            }
-            if allow {
-                cmd.args([
-                    "--allowlist",
-                    r#"[{"a":"Buckle","b":"Body","reason":"sewn"}]"#,
-                ]);
-            }
-            let out = cmd
-                .output()
-                .map_err(|e| Failure::assert("M-LINT-1@spawn", e.to_string()))?;
-            reply = serde_json::from_slice(&out.stdout).unwrap_or_default();
-            let fail = strict && count > 0;
-            if out.status.code() != Some(if fail { 6 } else { 0 })
-                || reply["ok"] == fail
-                || reply["errors"] != count
-                || reply["findings"].as_array().map(Vec::len)
-                    != Some(if strict { 0 } else { count as usize })
-            {
-                return Err(Failure::assert(
-                    "M-LINT-1@diff",
-                    format!("expected {count}, strict={strict}, got {out:?}"),
-                ));
-            }
+        ctx.state.edit(Save);
+        app.c.ok(
+            "scene.lint",
+            json!({"save_baseline":app.daemon.dir().join("base.json"),"top":0}),
+        )?;
+        Ok(app)
+    }
+    fn choices(&self, _: &App, _: &Ctx<State>) -> Vec<Choice<Action>> {
+        ACTIONS
+            .iter()
+            .map(|&op| Choice::exact(op).weight(if matches!(op, Save | Allow) { 8 } else { 4 }))
+            .collect()
+    }
+    fn act(&self, app: &mut App, op: Action, ctx: &mut Ctx<State>) -> Result<Value, Failure> {
+        if let Some(js) = ctx.state.edit(op) {
+            app.c.ok("script.run", json!({"code":js}))?;
+        }
+        if matches!(op, Save) && !ctx.bug("lint-stale-baseline") {
+            app.c.ok(
+                "scene.lint",
+                json!({"save_baseline":app.daemon.dir().join("base.json"),"top":0}),
+            )?;
+        }
+        let reply = app.cli(op, ctx)?;
+        if matches!(op, Render) {
+            app.render(ctx.step)?;
         }
         Ok(reply)
+    }
+    fn finish(&self, app: &mut App, ctx: &mut Ctx<State>) -> Result<(), Failure> {
+        app.cli(TopZero, ctx)?;
+        app.render(ctx.step)
     }
     fn daemons<'a>(&self, app: &'a mut App) -> Vec<&'a mut Daemon> {
         vec![&mut app.daemon]
