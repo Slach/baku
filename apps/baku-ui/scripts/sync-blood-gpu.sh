@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Local only. Prepare the checkout's native dependencies before running this.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+repo="${BLOOD_GPU_REPO:-$HOME/work/blood-gpu}"
+mkdir -p deps
+stage=$(mktemp -d "$PWD/deps/scene.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+if [[ ${1:-} == --portable ]]; then
+  mkdir "$stage/src"
+  echo 'Package { name: "engine", src: "src", ffi: .Some { value: Ffi { symbols: ["bg_now_ns"] } } }' >"$stage/package.blood"
+  # Portable builds never call Dawn. Blood requires a nonempty service type.
+  echo 'namespace engine.gpu
+extern service Dawn { fn now_ns() -> u64 = "bg_now_ns" }'  >"$stage/src/dawn.blood"
+  cp viewport/portable.blood "$stage/src/"
+else
+  test -f "$repo/engine/third_party/dawn/lib/libwebgpu_dawn.a" || {
+    echo 'Set BLOOD_GPU_REPO to a local checkout with engine dependencies installed.' >&2
+    exit 1
+  }
+  cp -R "$repo/engine/"{src,gpu,third_party,package.blood} "$stage/"
+  # Keep the codec author and license, omit checkout provenance from local staging.
+  sed -E 's/ \([^()]*, MIT\)/ (MIT)/' "$stage/src/png.blood" >"$stage/png"
+  mv "$stage/png" "$stage/src/png.blood"
+  patch -d "$stage" -p1 <scripts/blood-gpu.diff
+  cp viewport/{metal,studio_shader}.blood "$stage/src/"
+fi
+cp viewport/packet.blood "$stage/src/"
+rm -rf deps/engine
+mv "$stage" deps/engine

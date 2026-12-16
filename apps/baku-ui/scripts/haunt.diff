@@ -35,3 +35,16 @@
      let node = put_id(mut v, id, .Button, w, h, 0.0, .None, shown, font)
      let at = v.decl.bytes.len().to_u32()
      std.buf.push_str(mut v.decl.bytes.items, label)
+--- a/pkg/ui/mac/shell_mac.m
++++ b/pkg/ui/mac/shell_mac.m
+@@ -1886 +1886,9 @@
+-                    if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged) {
++                    if (dst->metal_view &&
++                        (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseDragged || t == NSEventTypeOtherMouseUp) && e.buttonNumber == 2) {
++                        NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
++                        inbox_push(dst, (HostEvent){
++                            .kind = t == NSEventTypeOtherMouseDown ? 4u : t == NSEventTypeOtherMouseUp ? 5u : 3u,
++                            .mods = 2u, .a = (int32_t)lround(pt.x * inv_ui * 16.0),
++                            .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts
++                        });
++                    } else if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged) {

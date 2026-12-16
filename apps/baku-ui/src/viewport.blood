@@ -1,0 +1,257 @@
+namespace baku
+
+pub struct SceneView {
+    packet: engine.Packet = engine.Packet {}, rig: engine.Rig = engine.Rig {}
+    shading: u64 = 0, version: u64 = 0, dirty: bool = false
+    surface: ViewportSurface = ViewportSurface {}, preview: ViewportSurface = ViewportSurface {}
+    key: str = "", mailbox: str = "", session: str = "", worker: str = "scripts/scene-stream.py"
+    cycles: bool = false, requested: bool = false, token: u64 = 0, refresh: bool = false
+    expanded: bool = false
+    held: bool = false, pan: bool = false, moved: bool = false, x: f32 = 0.0, y: f32 = 0.0
+}
+
+fn live_view(s: Studio) -> bool { s.scene && s.vp.session != "" && s.vp.session == s.live.session }
+
+fn shading(vp: SceneView) -> str {
+    if vp.cycles && !vp.preview.image.is_none() { return "cycles" }
+    match vp.shading { 1 => "shaded_wire", 2 => "wireframe", 3 => "lint", _ => "clay" }
+}
+
+fn scene_pose(vp: SceneView) -> Vec<f32> {
+    if shading(vp) == "cycles" { return vp.packet.pose.clone() }
+    vp.rig.pose(vp.packet)
+}
+
+fn frame_scene(mut s: Studio, selected: bool) {
+    s.vp.rig.frame(s.vp.packet,if selected { s.object.clone() } else { "" })
+}
+
+fn choose_object(mut s: Studio, name: str) {
+    s.object = name.clone()
+    s.finding = NONE
+    for i in 0..s.findings.len() {
+        let parts = s.findings[i].split("  ·  ")
+        if name != "" && parts.len() > 2 && parts[2].split(" / ").contains(name) { s.finding = i; break }
+    }
+    if s.finding != NONE && s.finding >= 4 { s.vp.expanded = true }
+    s.vp.dirty = true
+    s.event = "select_object"
+}
+
+fn scene_action(mut s: Studio, action: str) {
+    if action == "findings" { s.vp.expanded = !s.vp.expanded; return }
+    let cycles = action == "cycles" && !s.vp.cycles
+    if cycles && s.vp.packet.camera == "" { s.status = "No active camera"; return }
+    s.vp.cycles = cycles
+    s.vp.preview = ViewportSurface {}
+    s.vp.requested = cycles
+    s.vp.dirty = true
+    s.event = "viewport.$action"
+    match action {
+        "gate" => {
+            if s.vp.packet.pose.len() == 12 { s.vp.rig.gate = !s.vp.rig.gate }
+            else { s.status = "No perspective camera" }
+        }
+        "orbit" => s.vp.rig.drag(0.08,0.0,false)
+        "frame" => frame_scene(mut s,true)
+        "all" => frame_scene(mut s,false)
+        "reset" => { s.vp.rig = engine.Rig {}; frame_scene(mut s,false) }
+        "refresh" => { s.vp.refresh = true }
+        _ => ()
+    }
+}
+
+fn scene_input(mut s: Studio, gpu: engine.Monitor, input: ui.slab.Input, mods: u32, width: f32, height: f32) -> bool {
+    if !live_view(s) || s.vp.cycles || s.vp.version == 0 { return false }
+    let w = width - SIDE - 1.0
+    let h = height - HEADER - 1.0 - MONITOR_HEAD - TRANSPORT
+    let iw = std.num.min(w - 2.0*MATTE,(h - 2.0*MATTE)*s.vp.surface.aspect).floor()
+    let ih = (iw / s.vp.surface.aspect).floor()
+    let left = ((w-iw)*0.5).floor()
+    let top = HEADER + 1.0 + MONITOR_HEAD + ((h-ih)*0.5).floor()
+    match input {
+        .Down { x,y } => {
+            s.vp.held = x >= left && x < left+iw && y >= top && y < top+ih
+            s.vp.pan = (mods & 2u32) != 0
+            s.vp.moved = false
+            s.vp.x = x; s.vp.y = y
+            return false
+        }
+        .Move { x,y } => {
+            if !s.vp.held { return false }
+            let dx = x-s.vp.x
+            let dy = y-s.vp.y
+            if !s.vp.moved && dx*dx + dy*dy < 4.0 { return false }
+            s.vp.moved = true
+            s.vp.rig.drag(dx/ih,dy/ih,s.vp.pan)
+            s.vp.x = x; s.vp.y = y
+        }
+        .Up { x,y } => {
+            if !s.vp.held { return false }
+            s.vp.held = false
+            if !s.vp.moved && !s.vp.pan {
+                let hit = gpu.pick(s.vp.packet,s.vp.rig,(x-left)/iw,(y-top)/ih)
+                choose_object(mut s,hit)
+                s.tab = 0
+                return true
+            }
+        }
+        .Cancel => { s.vp.held = false; return false }
+        .Wheel { x,y,dy } | .Pan { x,y,dy } => {
+            if x < left || x >= left+iw || y < top || y >= top+ih { return false }
+            s.vp.rig.dolly(dy / 40.0)
+        }
+        _ => return false
+    }
+    s.vp.dirty = true
+    true
+}
+
+fn switch_shade(i: u64) -> Msg { Msg.Shade { i } }
+
+fn scene_head(s: Studio, mut v: ui.slab.View<Msg>) {
+    let row = v.aligned("studio",.Fill,.Fixed(MONITOR_HEAD),8.0,.Center)
+    v.pad(ui.slab.Insets.xy(12.0,0.0))
+    let labels = ["Clay","Shaded + Wire","Wireframe","Lint"]
+    let values: Vec<str> = []
+    for i in 0..4u64 { values.push("selected=${s.vp.shading == i}") }
+    segments(mut v,s.kit,"viewport.shading",["clay","shaded_wire","wireframe","lint"],values,labels,s.vp.shading,416.0,BASE,switch_shade)
+    v.spacer("space",.Fill,.Fill)
+    button(mut v,s.kit,Btn { key: "viewport.gate", label: "Camera  C", symbol: "video", selected: s.vp.rig.gate, value: "gate=${s.vp.rig.gate}" },.View { action: "gate" })
+    button(mut v,s.kit,Btn { key: "viewport.cycles", label: if s.vp.cycles { "Back to 3D" } else { "Cycles Check" }, symbol: "sparkles", tone: Tone.Primary },.View { action: "cycles" })
+    v.end(move row)
+}
+
+fn scene_foot(s: Studio, mut v: ui.slab.View<Msg>) {
+    let row = v.aligned("navigation",.Fill,.Fixed(TRANSPORT),8.0,.Center)
+    v.pad(ui.slab.Insets.xy(12.0,0.0))
+    let labels = ["Orbit","Frame  F","All  A","Reset  0","Refresh"]
+    let actions = ["orbit","frame","all","reset","refresh"]
+    for i in 0..actions.len() {
+        button(mut v,s.kit,Btn { key: "viewport.${actions[i]}", label: labels[i].clone(), height: 26.0 }, .View { action: actions[i].clone() })
+    }
+    v.spacer("gap",.Fill,.Fill)
+    let status = if s.vp.cycles && s.vp.preview.image.is_none() { "Rendering Cycles…" }
+        else if s.status != "" { short(s.status,34) }
+        else if s.vp.version == 0 { "Connecting…" }
+        else { "Drag to orbit   ·   Shift to pan   ·   Scroll to zoom" }
+    word(mut v,"hint",status,11.5,MEDIUM,MUTED)
+    v.end(move row)
+}
+
+fn stop_stream(vp: SceneView) needs { std.sys.Fs } {
+    if vp.mailbox != "" { let _ = try std.sys.Fs.write_atomic("${vp.mailbox}/stop","") }
+}
+
+fn connect(mut s: Studio, home: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    stop_stream(s.vp)
+    if s.vp.session != "" {
+        s.object = ""
+        s.finding = NONE
+        s.linted = false
+        s.findings.clear()
+        s.details.clear()
+    }
+    let worker = s.vp.worker.clone()
+    s.vp = SceneView { worker }
+    if !s.scene || !engine.HAS_SCENE || s.live.session == "" { return }
+    s.status = ""
+    if !(std.sys.Fs.exists(s.vp.worker) ?? false) {
+        s.vp.session = s.live.session.clone()
+        s.status = "Missing --stream worker"
+        return
+    }
+    let pid = std.sys.Process.pid()
+    let box = "$home/viewport-$pid-${std.sys.Clock.now()}"
+    s.vp.session = s.live.session.clone()
+    if (try std.sys.Fs.make_dir_all(box)).is_err() { s.status = "Cannot create scene mailbox"; return }
+    s.vp.mailbox = box.clone()
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c","umask 077; python3 \"$$1\" \"$$2\" \"$$3\" \"$$4\" </dev/null >\"$$3/log\" 2>&1 &",
+              "scene",s.vp.worker.clone(),s.live.session.clone(),box,"$pid"] { std.sys.arg(mut cmd,a) }
+    let started: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if started.is_none() { s.status = "Scene worker unavailable" }
+}
+
+// Invalidate old lint on a new mesh bank. Evidence arrives separately, keyed by geometry.
+fn adopt_scene(mut s: Studio, move p: engine.Packet, lint: std.json.Value) {
+    let first = s.vp.packet.parts.len() == 0
+    s.vp.packet = move p
+    if first { frame_scene(mut s,false) }
+    if s.vp.packet.pose.len() != 12 { s.vp.rig.gate = false }
+    s.vp.version += 1
+    s.vp.dirty = true
+    lint_report(mut s,lint)
+    let name = if s.vp.packet.objects.contains(s.object) { s.object.clone() } else { "" }
+    choose_object(mut s,name)
+    s.event = "scene_delta"
+    s.status = ""
+}
+
+fn update_scene(mut s: Studio, mut gpu: engine.Monitor, mut sh: ui.WindowShell) -> bool needs { engine.gpu.Dawn, std.sys.Fs, ui.WindowHost } {
+    let box = s.vp.mailbox.clone()
+    if !live_view(s) || box == "" { return false }
+    let changed = false
+    if s.vp.refresh {
+        let _ = try std.sys.Fs.write_atomic("$box/refresh","")
+        s.vp.refresh = false
+    }
+    if s.vp.requested && s.vp.version > 0 {
+        s.vp.token += 1
+        let _ = try std.sys.Fs.write_atomic("$box/cycles","${s.vp.token}")
+        s.vp.requested = false
+    }
+    if std.sys.Fs.exists("$box/error") ?? false {
+        let _ = try std.sys.Fs.remove("$box/error")
+        s.vp.cycles = false
+        s.status = "Session unavailable · retrying"
+        changed = true
+    }
+    if std.sys.Fs.exists("$box/ready") ?? false {
+        let doc = read("$box/ready")
+        if (try std.json.decode<engine.Packet>(std.json.encode(field(doc,"packet")))) is .Ok(p) &&
+            (try std.sys.Fs.read("$box/vertices")) is .Ok(data) && gpu.upload(p,data.view_of()) {
+            s.vp.key = get(doc,"key")
+            adopt_scene(mut s,move p,.Null)
+        } else { s.status = "Invalid scene update" }
+        let _ = try std.sys.Fs.remove("$box/ready")
+        changed = true
+    }
+    if std.sys.Fs.exists("$box/evidence") ?? false {
+        let evidence = read("$box/evidence")
+        if get(evidence,"key") == s.vp.key {
+            s.vp.packet.zones = std.json.decode<Vec<f32>>(std.json.encode(field(evidence,"zones"))) ?? []
+            lint_report(mut s,field(evidence,"lint"))
+            let name = s.object.clone()
+            choose_object(mut s,name)
+            if s.event != "scene_delta" { s.event = "scene_lint" }
+            if s.status == "Session unavailable · retrying" { s.status = "" }
+            changed = true
+        }
+        let _ = try std.sys.Fs.remove("$box/evidence")
+    }
+    if std.sys.Fs.exists("$box/preview") ?? false {
+        let doc = read("$box/preview")
+        let path = get(doc,"path")
+        if s.vp.cycles && num(doc,"token") == s.vp.token {
+            s.vp.preview = plate_at(path,mut sh,3)
+            if s.vp.preview.image.is_none() { s.vp.cycles = false; s.status = "Cycles preview unavailable" }
+            s.event = "cycles_complete"
+            changed = true
+        }
+        if path == "$box/${num(doc,"token")}.png" { let _ = try std.sys.Fs.remove(path) }
+        let _ = try std.sys.Fs.remove("$box/preview")
+    }
+    if s.vp.dirty && s.vp.version > 0 {
+        let w = std.num.clamp((960.0*s.vp.packet.aspect).to_u64(),1u64,1280u64)
+        let h = std.num.clamp((w.to_f32()/s.vp.packet.aspect + 0.5).to_u64(),1u64,960u64)
+        let slot = ui.ExternalSlot { raw: 2 }
+        if gpu.paint(s.vp.packet,s.vp.rig,s.vp.shading,s.object,accused(s),w,h) && sh.upload_external(slot,gpu.pixels.view_of(),w,h,.Rgba8) {
+            s.vp.surface = ViewportSurface { image: ui.ImageId.external(slot), aspect: w.to_f32()/h.to_f32() }
+            if s.event == "" { s.event = "camera_pose" }
+        } else { s.status = "3D frame failed" }
+        s.vp.dirty = false
+        changed = true
+    }
+    changed
+}

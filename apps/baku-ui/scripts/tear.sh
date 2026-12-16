@@ -9,7 +9,9 @@ scripts/blood --version
 scripts/blood --version | grep -q '^blood 0\.0\.4 '
 ba --version
 mkdir -p target
-scripts/blood test src/studio_tests.blood src/tear_pbt_tests.blood src/tear_mbt_tests.blood \
+tests=(src/studio_tests.blood src/tear_pbt_tests.blood src/tear_mbt_tests.blood)
+if [[ -f deps/engine/src/metal.blood ]]; then tests+=(deps/engine/src/metal.blood); fi
+scripts/blood test "${tests[@]}" \
     --engine native --timeout 900 --show-output
 # FakeShell proves the geometry; also exercise the actual host, offscreen.
 out="$(mktemp -d "$PWD/target/tear-render.XXXXXX")"

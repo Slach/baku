@@ -1,0 +1,60 @@
+namespace engine
+
+// Geometry pass for the studio monitor. UV holds two barycentrics and
+// the three original-edge bits; triangulation diagonals never draw.
+const STUDIO_WGSL: str = "
+struct Camera { vp: mat4x4f, eye: vec4f, key: vec4f }
+struct Item { world: mat4x4f, normal: mat4x4f, color: vec4f, style: vec4f, padding: array<vec4f,4> }
+@group(0) @binding(0) var<uniform> camera: Camera;
+@group(0) @binding(1) var<storage,read> items: array<Item>;
+@group(1) @binding(0) var ao: texture_2d<f32>;
+@group(1) @binding(1) var contact: texture_2d<f32>;
+struct Point {
+    @builtin(position) clip: vec4f,
+    @location(0) normal: vec3f,
+    @location(1) world: vec3f,
+    @location(2) bary: vec3f,
+    @location(3) @interpolate(flat) edges: u32,
+    @location(4) @interpolate(flat) id: u32
+}
+@vertex fn vs_main(@location(0) xyz: vec3f, @location(1) n: vec3f,
+                   @location(2) uv: vec2f, @builtin(instance_index) id: u32) -> Point {
+    let wp = items[id].world * vec4f(xyz,1);
+    let bits = floor(uv.y * 0.5);
+    let v = uv.y - bits * 2.;
+    return Point(camera.vp * wp, n, wp.xyz, vec3f(uv.x,v,1.-uv.x-v), u32(bits),id);
+}
+fn studio(p: Point, ambient: f32, sun: f32) -> vec4f {
+    let obj = items[p.id];
+    let mode = obj.style.z;
+    let selected = obj.style.w;
+    let d = p.bary / max(fwidth(p.bary),vec3f(0.000001));
+    let edge = select(vec3f(100.),d,(vec3u(p.edges) & vec3u(1,2,4)) != vec3u(0));
+    let wire = 1.-smoothstep(0.05,1.12,min(edge.x,min(edge.y,edge.z)));
+    let n = normalize(p.normal);
+    let v = normalize(camera.eye.xyz-p.world);
+    let l = normalize(camera.key.xyz);
+    let rim = pow(1.-max(0.,dot(n,v)),3.);
+    let diffuse = max(0.,dot(l,n)*0.84+0.16);
+    let spec = pow(max(0.,dot(n,normalize(v+l))),35.);
+    let fill = mix(vec3f(.12,.105,.11),vec3f(.45,.52,.64),n.y*0.5+0.5);
+    let tint = mix(obj.color.rgb,vec3f(1.,.46,.08),selected*.55);
+    var c = tint*(fill*ambient*ambient + vec3f(1.,.94,.86)*diffuse*sun*(.55+.34*ambient));
+    c += (rim*.14 + spec*.22)*ambient;
+    c = pow(max(vec3f(0.),c),vec3f(.4545));
+    if mode==1. { c = mix(c,vec3f(.05,.068,.085),wire*.84); }
+    if mode==2. {
+        if wire < .02 { discard; }
+        return vec4f(mix(vec3f(.62,.79,.92),vec3f(1.,.62,.21),selected),wire*.78);
+    }
+    return vec4f(c,1.);
+}
+@fragment fn fs_main(p: Point) -> @location(0) vec4f { return studio(p,1.,1.); }
+@fragment fn fs_screen(p: Point) -> @location(0) vec4f {
+    return studio(p,textureLoad(ao,vec2i(p.clip.xy),0).r,1.);
+}
+@fragment fn fs_combined(p: Point) -> @location(0) vec4f {
+    let xy = vec2i(p.clip.xy);
+    return studio(p,textureLoad(ao,xy,0).r,textureLoad(contact,xy,0).r);
+}
+"

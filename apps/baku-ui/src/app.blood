@@ -6,7 +6,7 @@ pub fn option(args: Vec<str>, name: str, fallback: str) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, std.os.Libc } { run(std.os.args()) }
+    provide { engine.gpu.Dawn, ui.WindowHost, std.sys.Host, std.os.Libc } { run(std.os.args()) }
 }
 
 /// The frame on the monitor: the pick, or the rival take while A/B shows B.
@@ -27,17 +27,28 @@ fn press(mut w: ui.slab.Window<Msg>, mut s: Studio, id: str) -> bool {
     false
 }
 
-fn run(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Time, std.sys.Clock } {
-    if args.len() == 0 { std.sys.Stdio.eprintln("Usage: baku-ui PROJECT_DIR [--frame N] [--tab shot|audio|retakes|farm] [--scene] [--since REV] [--press ID,ID] [--gallery] [--screenshot OUT.png [--scale 2]]"); return 1 }
+fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Time, std.sys.Clock } {
+    if args.len() == 0 { std.sys.Stdio.eprintln("Usage: baku-ui --session NAME | PROJECT_DIR [--session NAME] [--frame N] [--tab shot|audio|retakes|farm] [--scene] [--since REV] [--press ID,ID] [--gallery] [--screenshot OUT.png [--scale 2]]"); return 1 }
     let home = option(args, "--home", "${std.os.env("HOME") ?? "."}/.baku")
     let hex = option(args, "--hex-out", "")
     if hex != "" { return export_hex(args, home, hex) }
     let farm = option(args, "--farm", "$home/farm/status.json")
     let project = load(std.sys.Fs.resolve(args[0]) ?? args[0].clone())
+    let standalone = args[0] == "--session"
+    if standalone {
+        let name = option(args,"--session","")
+        if !engine.HAS_SCENE || name == "" { std.sys.Stdio.eprintln("Supply a session name and build with the Metal scene adapter."); return 2 }
+        project = Project { dir: "$home/sessions/$name", title: name.clone(), revision: 0, fps: 24.0, total: 1, clips: [Clip { shot: name.clone(), end: 1, source: 1 }] }
+    }
     if project.total == 0 { std.sys.Stdio.eprintln("No picture timeline in ${args[0]}"); return 2 }
     let output = option(args, "--screenshot", "")
     let session = option(args, "--session", std.os.env("BAKU_SESSION") ?? "")
-    let s = Studio { project, live: live(home, farm, session), scene: args.contains("--scene") }
+    let s = Studio { project, live: live(home, farm, session), scene: standalone || args.contains("--scene") }
+    s.vp.worker = option(args,"--stream","scripts/scene-stream.py")
+    let gpu = engine.Monitor {}
+    let benchmark = args.contains("--orbit-bench")
+    let started = 0u64
+    let measured = 0u64
     s.span = std.num.clamp(std.num.parse_u64(option(args, "--span", "432")) ?? 432u64, 1u64, s.project.total)
     s.left = std.num.min(s.project.total - s.span, std.num.parse_u64(option(args, "--left", "0")) ?? 0u64)
     seek(mut s, std.num.parse_u64(option(args, "--frame", "0")) ?? 0)
@@ -73,6 +84,7 @@ fn run(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, s
     let text = ui.slab.OutlineText {}
     s.surface = plate(shown_path(s), mut sh)
     if output != "" { while warm(mut s, 8) {} }
+    if output == "" && s.scene { connect(mut s,home) }
     let kind = w.step_host(s, mut sh)
     // A capture can press controls first, by the identity Haunt uses, to show a state. The
     // press runs the real message; nothing is published and `ba` is never launched.
@@ -110,7 +122,7 @@ fn run(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, s
     while open {
         let n = {
             let batch = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 64)
-            sh.poll_window(if s.playing || rolling { 4u64 } else { 30u64 }, mut batch, mut w, text)
+            sh.poll_window(if benchmark && s.vp.version > 0 { 0u64 } else if s.vp.held { 1u64 } else if s.playing || rolling { 4u64 } else { 30u64 }, mut batch, mut w, text)
         }
         let old = s.frame
         let side = s.ab
@@ -124,6 +136,7 @@ fn run(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, s
                 if consumed { continue }
                 let width = w.slab.v.vw
                 let floor = w.slab.v.vh
+                if scene_input(mut s,gpu,input,e.mods,width,floor) { w.invalidate() }
                 let rail = !s.scene && w.eph.pointer_x >= GUTTER && w.eph.pointer_x < width - RIGHT
                 match input {
                     .Down { x, y } => {
@@ -185,7 +198,7 @@ fn run(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, s
         if collect(mut s) { w.invalidate(); next_poll = 0 }
         if now >= next_poll {
             s.live = live(home, farm, session)
-            jobs(mut s.live)
+            if !live_view(s) { jobs(mut s.live) }
             let _ = expire(mut s, now)
             s.wall_ms = (std.sys.Time.now().ns / 1000000).to_u64()
             reload = refresh(mut s) || s.surface.image.is_none()
@@ -205,6 +218,17 @@ fn run(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, s
             if !previous.is_none() && !previous.is_external() { sh.release_image(previous) }
             w.invalidate()
         }
+        if engine.HAS_SCENE && s.vp.session != (if s.scene { s.live.session.clone() } else { "" }) {
+            connect(mut s,home)
+            w.invalidate()
+        }
+        if benchmark && s.vp.version > 0 {
+            if started == 0 { started = now }
+            s.vp.rig.drag(0.002,0.0,false)
+            s.vp.dirty = true
+            measured += 1
+        }
+        if update_scene(mut s,mut gpu,mut sh) { w.invalidate() }
         if s.event != "" { emit(mut s, home, sh) }
         // Envelopes arrive a few cues a turn, so a zoom out never stalls a frame on a hundred WAVs.
         if warm(mut s, 3) { w.invalidate() }
@@ -216,9 +240,15 @@ fn run(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, s
         if rolling { w.invalidate() }
         let update = w.step_host(s, mut sh)
         if !(update is .Idle) { let _ = sh.flush(w.slab.v.decl.bytes.view_of(), update, w.wants_frame()) }
+        if measured == 180 {
+            std.sys.Stdio.eprintln("180 camera frames: ${180000000000.0 / (std.sys.Clock.now()-started).to_f64()} fps")
+            break
+        }
         iterations += 1
         if stop_after > 0 && iterations >= stop_after { break }
     }
+    stop_stream(s.vp)
+    gpu.close()
     sh.close()
     0u8
 }

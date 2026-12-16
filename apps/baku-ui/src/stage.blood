@@ -24,7 +24,7 @@ pub fn stage_view(surface: ViewportSurface, value: str, w: f32, h: f32, k: Kit, 
         v.pad(ui.slab.Insets { left: ((w - iw) / 2.0).floor() - k.hair, top: ((h - ih) / 2.0).floor() - k.hair, right: 0.0, bottom: 0.0 })
         let frame = v.col("monitor", .Fixed(iw + 2.0 * k.hair), .Fixed(ih + 2.0 * k.hair), 0.0)
         v.style(ui.slab.Style { fill_color: .Some(rgb(mix(DEEP, WHITE, 0.12))), pad: ui.slab.Insets.all(k.hair) })
-        ax(mut v, "monitor", "Program monitor", value)
+        ax(mut v, if value.starts_with("3d ") { "viewport.3d" } else { "monitor" }, if value.starts_with("3d ") { "3D scene" } else { "Program monitor" }, value)
         v.image("picture", ui.slab.Size { w: iw, h: ih }, surface.image)
         v.decorative()
         v.end(move frame)
@@ -32,10 +32,10 @@ pub fn stage_view(surface: ViewportSurface, value: str, w: f32, h: f32, k: Kit, 
         v.pad(ui.slab.Insets.all(MATTE))
         let frame = v.col("monitor", .Fill, .Fill, 0.0)
         v.style(ui.slab.Style { radius: R_SM, border_w: k.hair, border_color: .Some(rgb(mix(DEEP, WHITE, EDGE))) })
-        ax(mut v, "monitor", "Program monitor", value)
+        ax(mut v, if value.starts_with("3d ") { "viewport.3d" } else { "monitor" }, if value.starts_with("3d ") { "3D scene" } else { "Program monitor" }, value)
         v.spacer("above", .Fill, .Fill)
-        label_at(mut v, "offline", "Frame unavailable", 0.0, 20.0, 13.0, MEDIUM, MUTED, .Center)
-        label_at(mut v, "hint", "This take has no decodable plate at the playhead", 0.0, 18.0, 11.5, ui.FACE_REGULAR, FAINT, .Center)
+        label_at(mut v, "offline", if value.starts_with("3d ") { "Connecting to session…" } else { "Frame unavailable" }, 0.0, 20.0, 13.0, MEDIUM, MUTED, .Center)
+        label_at(mut v, "hint", if value.starts_with("3d ") { "Waiting for evaluated geometry" } else { "This take has no decodable plate at the playhead" }, 0.0, 18.0, 11.5, ui.FACE_REGULAR, FAINT, .Center)
         v.spacer("below", .Fill, .Fill)
         v.end(move frame)
     }
@@ -131,8 +131,12 @@ fn decode_plate(path: str) -> Option<image.Image> needs { std.sys.Fs } {
 }
 
 pub fn plate(path: str, mut sh: ui.WindowShell) -> ViewportSurface needs { ui.WindowHost, std.sys.Fs } {
+    plate_at(path,mut sh,1)
+}
+
+fn plate_at(path: str, mut sh: ui.WindowShell, raw: u32) -> ViewportSurface needs { ui.WindowHost, std.sys.Fs } {
     let .Some(frame) = decode_plate(path) else { return ViewportSurface {} }
-    let slot = ui.ExternalSlot { raw: 1 }
+    let slot = ui.ExternalSlot { raw }
     if sh.upload_external(slot, frame.pixels.view_of(), frame.w.to_u64(), frame.h.to_u64(), .Rgba8) {
         return ViewportSurface { image: ui.ImageId.external(slot), aspect: frame.w.to_f32() / frame.h.to_f32() }
     }

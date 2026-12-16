@@ -49,10 +49,11 @@ fn check_frame(w: ui.slab.Window<Msg>, s: Studio, verbose: bool) -> str {
     let vp = ui.Rect.new(0.0, 0.0, width, height)
     let items: Vec<ui.AuditItem> = []
     let ids: Vec<str> = []
+    let monitor = if live_view(s) { "baku.viewport.3d" } else { "baku.monitor" }
     for n in w.a11y.curr.nodes {
         let parts = fields(w, n)
         if n.role is .TextField { parts = text_of(w.a11y.curr, n.label_at, n.label_len).split("\t") }
-        else if !(n.role is .Button) && !(parts.len() == 3 && parts[0] == "baku.monitor") { continue }
+        else if !(n.role is .Button) && !(parts.len() == 3 && parts[0] == monitor) { continue }
         if parts.len() != (if n.role is .TextField { 2u64 } else { 3u64 }) || !parts[0].starts_with("baku.") || parts[1].trim() == "" { return "AX metadata" }
         let name = parts[0]
         if ids.contains(name) { return "duplicate $name" }
@@ -65,7 +66,7 @@ fn check_frame(w: ui.slab.Window<Msg>, s: Studio, verbose: bool) -> str {
         let rect = if ui.slab.is_no_clip(clip) { r } else { ui.slab.clip_to(clip, r) }
         if rect.w > 0.0 && rect.h > 0.0 { items.push(ui.AuditItem { ref_id: name.clone(), rect, selected: true }) }
     }
-    if s.project.total > 0 && (!ids.contains("baku.monitor") || !ids.contains("baku.action.cancel")) { return "missing controls" }
+    if s.project.total > 0 && (!ids.contains(monitor) || !ids.contains("baku.action.cancel")) { return "missing controls" }
     let fb = ui.FrameBuffers.new()
     ui.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
     let advances: Vec<f32> = []
@@ -641,5 +642,65 @@ test "Tear regressions: pin after undo, stale displayed job and repeated pre-pai
         s.live.job = "b"
         let _ = ui.slab.App.on(mut s, msg)
         assert s.event == "" && s.armed == 0
+    }
+}
+
+test "P-UI-6 live delta reconciles inventory, selection, lint and Hex state" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.scene = true
+        s.vp.session = "studio"
+        s.live.session = "studio"
+        let d = dice(27)
+        for i in 1..129u64 {
+            let keep = draw(mut d,2) == 1
+            let x = i.to_f32()
+            let p = engine.Packet { objects: if keep { ["Hero","Stand"] } else { ["Stand"] }, bounds: [x,0.0,0.0,x+1.0,2.0,1.0] }
+            let lint = if keep { parse("[{\"severity\":\"error\",\"objects\":[\"Hero\",\"Stand\"],\"kind\":\"clipping\"}]") } else { parse("[]") }
+            s.object = "Hero"
+            adopt_scene(mut s,move p,lint)
+            assert s.vp.version == i && s.vp.packet.bounds[0] == x && s.vp.dirty
+            assert (s.object == "Hero") == keep && (s.finding == 0) == keep
+            let ctx = parse(context(s,1000))
+            assert get(ctx,"viewport_mode") == "scene" && num(ctx,"scene_version") == i
+            assert values(field(ctx,"selected_objects")).len() == s.findings.len()
+            if keep {
+                let _ = ui.slab.App.on(mut s,Msg.Select { i: 1 })
+                assert s.object == "Stand" && s.finding == 0
+            }
+        }
+    }
+}
+
+test "P-UI-6 shading and Cycles transitions keep selection and pass the native layout audit" {
+    provide { std.sys.SystemFs } {
+        let d = dice(6)
+        for i in 0..40u64 {
+            let s = sample()
+            s.scene = true
+            s.live.session = "studio"
+            s.vp.session = "studio"
+            s.vp.packet.objects = ["Hero","Stand"]
+            s.vp.packet.camera = "Main"
+            s.object = "Hero"
+            s.vp.surface = ViewportSurface { image: ui.ImageId.external(ui.ExternalSlot { raw: 2 }), aspect: 1.5 }
+            let labels = ["clay","shaded_wire","wireframe","lint"]
+            for j in 0..12u64 {
+                let n = draw(mut d,4)
+                let _ = ui.slab.App.on(mut s,Msg.Shade { i: n })
+                assert shading(s.vp) == labels[n] && s.vp.dirty && !s.vp.cycles
+                let _ = ui.slab.App.on(mut s,Msg.View { action: "cycles" })
+                assert s.vp.cycles && s.vp.requested
+                s.vp.preview = ViewportSurface { image: ui.ImageId.external(ui.ExternalSlot { raw: 3 }) }
+                assert shading(s.vp) == "cycles"
+                let _ = ui.slab.App.on(mut s,Msg.View { action: "cycles" })
+                assert shading(s.vp) == labels[n] && s.object == "Hero"
+            }
+            lint_report(mut s,parse("[{\"severity\":\"error\",\"objects\":[\"Hero\",\"Stand\"],\"kind\":\"clipping\"}]"))
+            let sh = ui.slab.FakeShell {}
+            let w = ui.slab.Window.open<Msg>(node_budget(s.project),1180.0 + draw(mut d,840).to_f32(),800.0 + draw(mut d,320).to_f32())
+            let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+            assert check_frame(w,s,true) == ""
+        }
     }
 }

@@ -17,4 +17,5 @@ git -C "$repo" archive "$rev" pkg/{abi,image,ui,ui_authority,ui_doc,ui_handoff,u
 (cd "$stage" && patch -p1 < "$OLDPWD/scripts/haunt.diff")
 rm -rf pkg
 mv "$stage/pkg" pkg
+if [[ ! -f deps/engine/package.blood ]]; then scripts/sync-blood-gpu.sh --portable; fi
 scripts/blood load .

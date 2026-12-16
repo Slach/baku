@@ -37,9 +37,10 @@ before shrinking. A smaller explanation must fail for the same reason.
 | P-UI-3 | 300 histories × 6 revisions | Shuffle real `take.add`, `take.pick`, `clip.set`, `stem.set`, insert undo/redo. A separate shot clock predicts touched dots since review and drift since pin. Compare A and B against exact project bytes, pick and published context. |
 | P-UI-4 | 320 × 20 events | Pointer down/up, focus, tabs, job replacement, named keys and ASCII. An independent millisecond deadline model checks event, argv and target. Includes 3,999, 4,000 and 4,001 ms. |
 | P-UI-5 | 16 bursts × 16 frames | AX identity, monitor, atomic snapshot, complete append-only log and replayed Hex fields, including multiple writes per millisecond. Also checks every truncated prefix of project/farm fixtures, invalid input, empty cuts and missing PNGs. |
+| P-UI-6 | 128 revisions + 40 layouts; Metal adds 400 rigs and 201 picks | Reconcile selection, bounds, lint and context across deltas. Cycle every display state and audit frames. Check frustum containment, orbit limits, pan orthogonality, zoom inversion, projected hit/miss rays and nearest-face choice. |
 | M-UI-1 | 100 trials × 25 transitions | A separate director model checks frame, viewport, playback, workspace, inspector, track masks, comparison, picks, revisions, pins, acknowledgement, deadlines, dispatch and dimensions after each step. Replay uses slab Tape, presented controls, Studio messages, the host's wheel and scrub functions, real `ba` commits, external edits, farm/PNG faults and file export. |
 
-Total: **1,708 generated property cases and 2,500 model transitions**,
+Total: **1,876 portable property cases, 601 additional Metal cases and 2,500 model transitions**,
 plus regressions and fault proofs. The fixed traces include 93 UI picks,
 95 external picks, 87 farm faults, 90 PNG removals, 89 file exports and
 44 complete cancellation sequences on each side of the deadline.
@@ -95,3 +96,15 @@ are checked against the window's node reservation, not claimed allocation-free.
   cancel on first click (`op=20`). Each mutant must fail its own oracle,
   shrink to that single action and pass with the mutation removed. Faults
   exist only in the test driver.
+
+## Real session regression (macOS)
+
+Build the [Metal viewer](README.md#live-scene-on-apple-silicon), then run
+`python3 scripts/test-scene.py` on the desktop with screen capture permission,
+Swift, NumPy and Pillow. The test starts its own uniquely named `ba` session
+and an interactive `target/baku-ui` with a disposable UI home. Separate
+`ba script` calls add, move and delete a mesh. Each step checks the published
+world bounds and inventory, captures that PID's WindowServer image, and
+compares changed pixels on each side of the viewport, excluding the UI.
+Latency is measured to the context write following the external-slot upload.
+The test shuts down its own session in a `finally` block.

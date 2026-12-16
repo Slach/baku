@@ -11,7 +11,7 @@ struct Fragment { context: std.json.Value, contextChanges: Vec<Change> }
 fn flatten(doc: std.json.Value) -> std.json.Value {
     let out = std.json.object()
     for name in ["revision", "viewport_mode", "shot_id", "take_id", "clip_id", "blend_path", "source_frame", "frame",
-                 "timecode", "event", "requested_take", "selected_stem", "session", "job_id"] {
+                 "timecode", "event", "requested_take", "selected_stem", "session", "job_id", "shading_mode", "scene_version", "scene_aspect"] {
         out.add("baku.$name", .Str { value: get(doc, name) })
     }
     for name in ["name", "lens_mm"] { out.add("baku.camera.$name", .Str { value: get(field(doc, "camera"), name) }) }
@@ -19,6 +19,9 @@ fn flatten(doc: std.json.Value) -> std.json.Value {
         let entries: Vec<str> = []
         for item in values(field(doc, name)) { entries.push(scalar(item, "")) }
         out.add("baku.$name", .Str { value: std.text.join(entries, ", ") })
+    }
+    for name in ["camera_pose","camera_gate","scene_bounds","scene_objects","lint_findings"] {
+        out.add("baku.$name", .Str { value: std.json.encode(field(doc,name)) })
     }
     // Keep the display summary, plus lossless arrays for recording replay.
     out.add("baku.active_stems_json", .Str { value: std.json.encode(field(doc, "active_stems")) })
@@ -60,7 +63,9 @@ pub fn export_hex(args: Vec<str>, home: str, path: str) -> u8 needs { std.sys.Fs
     }
     let log = std.sys.Fs.read_text("$home/ui-events.jsonl") ?? ""
     if log == "" { std.sys.Stdio.eprintln("Empty or unreadable Baku event log"); return 2 }
-    let fragment = hex_fragment(log, std.sys.Fs.resolve(args[0]) ?? args[0].clone(), start, end)
+    let dir = if args[0] == "--session" { "$home/sessions/${option(args,"--session","")}" }
+        else { std.sys.Fs.resolve(args[0]) ?? args[0].clone() }
+    let fragment = hex_fragment(log,dir,start,end)
     if (try std.sys.Fs.write_atomic(path, fragment)).is_err() { return 3 }
     0u8
 }

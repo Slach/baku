@@ -130,7 +130,12 @@ pub fn workspace(s: Studio, mut v: ui.slab.View<Msg>) {
         v.key(.Char { ch: 45 }, ui.slab.Mods {}, .Out)
         v.key(.Char { ch: 61 }, ui.slab.Mods {}, .In)
         v.key(.Char { ch: 43 }, ui.slab.Mods { shift: true }, .In)
-        v.key(.Char { ch: 48 }, ui.slab.Mods {}, .Fit)
+        if live_view(s) {
+            v.key(.Char { ch: 48 }, ui.slab.Mods {}, .View { action: "reset" })
+            v.key(.Char { ch: 97 }, ui.slab.Mods {}, .View { action: "all" })
+            v.key(.Char { ch: 102 }, ui.slab.Mods {}, .View { action: "frame" })
+            v.key(.Char { ch: 99 }, ui.slab.Mods {}, .View { action: "gate" })
+        } else { v.key(.Char { ch: 48 }, ui.slab.Mods {}, .Fit) }
         v.key(.Char { ch: 96 }, ui.slab.Mods {}, .Compare)
     }
     // Escape only ever relaxes an armed Cancel Job. It never stops anything.
@@ -142,10 +147,18 @@ pub fn workspace(s: Studio, mut v: ui.slab.View<Msg>) {
     rule(mut v, k, "edge", BASE)
     let middle = v.row("stage", .Fill, .Fill, 0.0)
     let main = v.col("viewer", .Fill, .Fill, 0.0)
-    monitor_head(s, mut v, width - SIDE - 1.0)
-    let footer = if s.scene { 0.0f32 } else { FOOT + 1.0 }
-    stage_view(s.surface, monitor_value(s), width - SIDE - 1.0, height - HEADER - 1.0 - MONITOR_HEAD - TRANSPORT - footer, k, mut v)
-    transport(s, mut v)
+    if live_view(s) {
+        scene_head(s,mut v)
+        let picture = if s.vp.cycles && !s.vp.preview.image.is_none() { s.vp.preview } else { s.vp.surface }
+        let value = "3d session=${s.live.session} mode=${shading(s.vp)} selected=${s.object} objects=${s.vp.packet.objects.len()} revision=${s.vp.version} pose=${std.json.encode(scene_pose(s.vp))} findings=${std.json.encode(s.findings)}"
+        stage_view(picture,value,width-SIDE-1.0,height-HEADER-1.0-MONITOR_HEAD-TRANSPORT,k,mut v)
+        scene_foot(s,mut v)
+    } else {
+        monitor_head(s, mut v, width - SIDE - 1.0)
+        let footer = if s.scene { 0.0f32 } else { FOOT + 1.0 }
+        stage_view(s.surface, monitor_value(s), width - SIDE - 1.0, height - HEADER - 1.0 - MONITOR_HEAD - TRANSPORT - footer, k, mut v)
+        transport(s, mut v)
+    }
     v.end(move main)
     vrule(mut v, k, "side", BASE)
     inspector(s, mut v)

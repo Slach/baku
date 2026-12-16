@@ -35,12 +35,67 @@ See [PROPERTIES.md](PROPERTIES.md) for the seeded Tear suite, fault proofs,
 replay instructions and native smoke check. The suite needs `ba` on PATH.
 
 Sync exports `pkg/ui` from a local Blood checkout at `$BLOOD_REPO` (default
-`~/work/blood`, with a private Git clone fallback). It replaces ignored `pkg/`
+`~/work/blood`). It replaces ignored `pkg/`
 and applies `scripts/haunt.diff` there. The small adapter separates native
 AX metadata from displayed text without changing the upstream host ABI.
 Use `BLOOD_UI_REV` to try another compatible upstream commit.
 For the dense-layout tests, optionally symlink a real film directory to
 `target/review` before running the tests. Tests read it without invoking `ba`.
+
+## Live Scene on Apple Silicon
+
+Use Python 3.10+ with NumPy and a local engine checkout with its Dawn and SDL3
+dependencies already prepared. The sync script never fetches dependencies.
+It stages the engine, the app's `viewport/` adapter and the studio shader in
+ignored `deps/engine/`. The manifest patch removes an unused Stdio capability
+that Blood 0.0.4 refuses to delegate from this app. Re-sync after changing the
+adapter. Run these commands **from `apps/baku-ui`** after syncing the UI:
+
+```sh
+BLOOD_GPU_REPO="$HOME/work/blood-gpu" scripts/sync-blood-gpu.sh
+scripts/blood load .
+scripts/blood build baku.main -o target/baku-ui
+target/baku-ui --session my-session
+# Or keep the film timeline available in Edit:
+target/baku-ui /absolute/path/to/film --scene --session my-session
+```
+
+Start or open the named `ba` session first. The viewer uses `--no-start`;
+it does not reset, open or save a scene. From a different directory pass
+`--stream /absolute/path/to/apps/baku-ui/scripts/scene-stream.py`.
+The default UI-only setup uses `scripts/sync-blood-gpu.sh --portable`
+when no engine has been staged. That build retains the film monitor and
+project inventory on Linux and macOS.
+
+- Drag to orbit, Shift-drag or middle-drag to pan, scroll to dolly. Click
+  geometry to select its nearest front face. **F** frames the selection,
+  **A** fits the scene and **0** resets the orbit. **C** switches between
+  the orbit and the active perspective camera with safe area and thirds.
+- **Clay** uses studio illumination, screen-space AO and contact shadows.
+  **Shaded + Wire** reads material base colors. Both wire modes mask out
+  triangulation diagonals using original polygon loops. **Lint** marks
+  offending objects, triangle crossings and individual UV triangles when
+  reported. Select a finding or an outliner row to follow it in the view.
+- **Cycles Check** requests a four-sample PNG from the session camera.
+  **Back to 3D** restores the interactive view. The preview is a still.
+- `scripts/scene-stream.py` checks the daemon PID and command counter every
+  250 ms when idle. Changes trigger an evaluated mesh read, including corner
+  normals, world transforms and material slots. The worker stages binary
+  triangles before atomically publishing the manifest. A fingerprint skips
+  identical frames. Lint runs afterward; results belong to the corresponding
+  geometry digest. **Refresh** requests another sample. The worker log lives
+  under `~/.baku/viewport-<pid>-<clock>/log` while connected.
+- The renderer keeps its headless Dawn device and pipelines across edits.
+  `read_pixels` supplies RGBA to `upload_external` in slot 2, separate from
+  film plates (1) and Cycles (3). `--orbit-bench` measures 180 camera updates,
+  including readback, slot upload and UI submission, then exits.
+- Haunt exposes `baku.viewport.3d`, `baku.viewport.shading.*`, and
+  `baku.viewport.{gate,cycles,orbit,frame,all,reset,refresh}`. The Hex
+  fragment includes `shading_mode`, `camera_gate`, `camera_pose`, scene
+  inventory and bounds, selection and findings. Pose is `[eye.xyz,
+  target.xyz, up.xyz, vertical_fov_radians, near, far]` in renderer space
+  (Blender `(x,y,z)` maps to `(x,z,-y)`). Use the same `--session NAME`
+  in place of the film path when exporting a standalone recording.
 
 ## Review
 
@@ -89,9 +144,8 @@ For the dense-layout tests, optionally symlink a real film directory to
 - **Scene**: the same `ViewportSurface` at full size beside the scene's
   objects, the camera's lens and the lint findings; an object a finding names
   carries its mark. `stage_view` only consumes an image handle and aspect
-  ratio. The current producer decodes frames into a reusable external slot on
-  Metal or an uploaded GPU image on Linux. Replace that producer for a native
-  target or IPC stream. There is no modeling engine.
+  ratio. With a connected session and the Metal adapter it displays
+  [live 3D](#live-scene-on-apple-silicon); otherwise it displays the plate.
 - **Farm**: choose the live session matching the shot. Lint checks that
   session at the local source frame. Cancel Job targets the displayed session
   job via `ba job.cancel`, not an `edit build` subprocess. The UI never opens
