@@ -65,6 +65,7 @@ fn signature_and_archive_tampering_leave_the_install_untouched() {
         channel: "dev".into(),
         check: false,
         force: true,
+        notes: false,
     };
     for (bad_sig, message) in [
         (true, "Invalid SHA256SUMS signature"),
@@ -89,6 +90,7 @@ fn check_only_reads_and_verifies_signed_metadata() {
         channel: "dev".into(),
         check: true,
         force: false,
+        notes: false,
     };
     let fetch = source(false);
     let checked = options
@@ -99,5 +101,84 @@ fn check_only_reads_and_verifies_signed_metadata() {
         .unwrap();
     assert_eq!(checked["latest"], "0.0.0-dev-39");
     assert_eq!(checked["signature_verified"], true);
+    assert!(checked.get("new_versions").is_none());
+    assert!(checked.get("changelog_cmd").is_none());
+    assert!(checked.get("changelog").is_none());
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn updated_receipt_bounds_notes_and_keeps_markdown_opt_in() {
+    use super::super::{add_notes, release_notes};
+    // A release without a changelog command uses the updater's own catalog.
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("ba");
+    let changes = |prev: Option<&str>, installed: &str, notes| {
+        let mut result = json!({"previous": prev, "installed": installed, "updated": true});
+        add_notes(&mut result, release_notes(&missing, prev, installed), notes);
+        result
+    };
+    let compact = changes(Some("0.6.0"), "0.6.1", false);
+    assert_eq!(compact["new_versions"], json!(["0.6.1"]));
+    assert_eq!(compact["changelog_cmd"], "ba changelog --since 0.6.0");
+    assert!(compact.get("changelog").is_none());
+    let detailed = changes(Some("0.6.1"), "0.7.0", true);
+    assert_eq!(detailed["new_versions"], json!(["0.7.0"]));
+    assert_eq!(detailed["changelog"][0]["version"], "0.7.0");
+    assert!(
+        detailed["changelog"][0]["markdown"]
+            .as_str()
+            .unwrap()
+            .starts_with("# Baku 0.7.0")
+    );
+    let dev = changes(Some("0.6.1"), "0.0.0-dev-42", false);
+    assert!(
+        dev["new_versions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("0.7.0"))
+    );
+    for prev in [None, Some("0.7.0"), Some("1.0.0"), Some("unknown")] {
+        let unchanged = changes(prev, "0.7.0", false);
+        assert_eq!(unchanged["new_versions"], json!([]));
+        assert!(unchanged.get("changelog_cmd").is_none());
+    }
+}
+
+#[test]
+fn notes_option_is_accepted_in_json_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options::parse(&[
+        "--prefix".into(),
+        dir.path().display().to_string(),
+        "--install-dir".into(),
+        dir.path().join("bin").display().to_string(),
+        "--notes".into(),
+        "--json".into(),
+    ])
+    .unwrap();
+    assert!(options.notes);
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_cli_supplies_releases_newer_than_the_updater_knows() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("ba");
+    fs::write(
+        &cli,
+        r#"#!/bin/sh
+[ "$*" = "changelog --since 12.0.0 --json" ] || exit 1
+echo '{"entries":[{"version":"12.2.0","markdown":"Next"},{"version":"12.1.0","markdown":"New"}]}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    let stable = super::super::release_notes(&cli, Some("12.0.0"), "12.1.0");
+    assert_eq!(stable.len(), 1);
+    assert_eq!(stable[0].markdown, "New");
+    let dev = super::super::release_notes(&cli, Some("12.0.0"), "0.0.0-dev-44");
+    assert_eq!(dev.len(), 2);
+    assert_eq!(dev[0].version, "12.2.0");
 }

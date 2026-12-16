@@ -180,6 +180,7 @@ dependencies = [
  "lzma-rust2",
  "rpassword",
  "ruzstd",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

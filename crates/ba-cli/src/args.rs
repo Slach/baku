@@ -70,6 +70,7 @@ pub enum Invocation {
     Version,
     Guide,
     Update(Vec<String>),
+    Changelog(Vec<String>),
     /// "ba describe" / "ba help" (no argument means help).
     Describe(Vec<String>),
     Commands(Vec<String>),
@@ -305,7 +306,9 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
 
         // Keep payload-bearing command flags paired with their value so a raw
         // JSON payload or path is never scanned as a global flag.
-        if matches!(arg.as_str(), "--json" | "--params" | "--file" | "-f") {
+        if matches!(arg.as_str(), "--params" | "--file" | "-f")
+            || (arg == "--json" && !matches!(command.as_deref(), Some("changelog" | "update")))
+        {
             rest.push(arg.clone());
             if let Some(next) = argv.get(i + 1) {
                 rest.push(next.clone());
@@ -351,6 +354,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         }
         "guide" => Invocation::Guide,
         "update" => Invocation::Update(rest),
+        "changelog" => Invocation::Changelog(rest),
         "search" => Invocation::Search(rest),
         "daemon" => Invocation::Daemon(rest),
         "session.list" => Invocation::SessionList(rest),
@@ -426,10 +430,18 @@ fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
 pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str> {
     let bare = first.is_none_or(|arg| arg.starts_with('-'));
     Some(match command {
+        "changelog" => concat!(
+            "Usage: ba changelog [--json]       current release (latest on dev); --json works with any form\n",
+            "       ba changelog --since VER    releases newer than VER, newest first\n",
+            "       ba changelog --version VER  show one release\n",
+            "       ba changelog --check VER    fail if release notes are missing\n",
+            "       ba changelog --all | --list all notes or just versions, newest first\n"
+        ),
         "update" => concat!(
-            "Usage: ba update [--channel stable|dev] [--check | --force] [--prefix DIR] [--install-dir DIR]\n",
+            "Usage: ba update [--channel stable|dev] [--check | --force] [--notes] [--prefix DIR] [--install-dir DIR]\n",
             "Verify the signed release checksums and install the latest build for this platform.\n",
             "--check verifies metadata and reports versions without writing files. --force reinstalls the same version.\n",
+            "--notes includes the new changelog entries in the JSON receipt. --json is optional.\n",
             "Channel: --channel, BAKU_CHANNEL, install.json, then stable. Paths override BAKU_PREFIX and BAKU_INSTALL.\n",
             "The previous version stays available to running sessions. Restart clients to reload the bundled skill.\n"
         ),

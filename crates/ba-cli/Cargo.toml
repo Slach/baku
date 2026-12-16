@@ -18,6 +18,7 @@ name = "ba"
 path = "src/main.rs"
 
 [dependencies]
+semver = "1"
 ba-edit = { path = "../ba-edit" }
 ba-ext = { path = "../ba-ext" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
@@ -47,6 +48,9 @@ lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "x
 junction = { version = "2", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+
+[build-dependencies]
+semver = "1"
 
 [dev-dependencies]
 ba-test-support = { path = "../ba-test-support" }

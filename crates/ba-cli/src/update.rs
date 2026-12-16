@@ -3,6 +3,7 @@ pub mod install;
 mod release;
 
 use crate::args::Globals;
+use crate::changelog::Entry;
 use crate::{error::CliError, output};
 use anyhow::{Context, Result, bail, ensure};
 use ba_protocol::platform::expand_home;
@@ -22,6 +23,7 @@ pub struct Options {
     channel: String,
     check: bool,
     force: bool,
+    notes: bool,
 }
 
 fn variable(key: &str) -> Option<String> {
@@ -70,6 +72,7 @@ fn default_prefix() -> Result<PathBuf> {
 impl Options {
     pub fn parse(args: &[String]) -> Result<Self> {
         let (mut check, mut force) = (false, false);
+        let mut notes = false;
         let (mut channel, mut prefix, mut bin) = (None, None, None);
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
@@ -77,6 +80,11 @@ impl Options {
                 .split_once('=')
                 .map_or((arg.as_str(), None), |(a, b)| (a, Some(b)));
             let option = match flag {
+                "--json" if inline.is_none() => continue,
+                "--notes" if inline.is_none() => {
+                    notes = true;
+                    continue;
+                }
                 "--check" if inline.is_none() => {
                     check = true;
                     continue;
@@ -147,6 +155,7 @@ impl Options {
             channel,
             check,
             force,
+            notes,
         })
     }
 
@@ -155,17 +164,71 @@ impl Options {
         let current = install::current(&self.prefix)?;
         let required = current.as_deref() != Some(&latest.version);
         let install = !self.check && (required || self.force);
+        let mut result = json!({"channel":self.channel,"platform":latest.platform,"previous":current,
+            "installed":if install{Some(&latest.version)}else{current.as_ref()},
+            "latest":latest.version,"signature_verified":true,"update_available":required && !install,
+            "updated":install,"prefix":self.prefix,"install_dir":self.bin});
         if install {
-            install::apply(self, &latest, fetch)?;
+            let entries = install::apply(self, &latest, fetch, current.as_deref())?;
+            add_notes(&mut result, entries, self.notes);
         } else if !self.check {
             install::cleanup(&self.prefix)?;
         }
-        Ok(
-            json!({"channel":self.channel,"platform":latest.platform,"previous":current,
-            "installed":if install{Some(&latest.version)}else{current.as_ref()},
-            "latest":latest.version,"signature_verified":true,"update_available":required && !install,
-            "updated":install,"prefix":self.prefix,"install_dir":self.bin}),
-        )
+        Ok(result)
+    }
+}
+
+// The running updater predates the release it is installing. Ask the verified
+// staged CLI for its notes, falling back to our own for pre-changelog builds.
+fn release_notes(cli: &Path, previous: Option<&str>, installed: &str) -> Vec<Entry<String>> {
+    use crate::changelog::{parse_version, since};
+    let Some(previous) = previous.and_then(|s| parse_version(s).ok()) else {
+        return vec![];
+    };
+    let Ok(upper) = parse_version(installed) else {
+        return vec![];
+    };
+    if upper == previous {
+        return vec![];
+    }
+    #[derive(serde::Deserialize)]
+    struct Notes {
+        entries: Vec<Entry<String>>,
+    }
+    let mut entries = std::process::Command::new(cli)
+        .args(["changelog", "--since", &previous.to_string(), "--json"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| serde_json::from_slice::<Notes>(&out.stdout).ok())
+        .map(|notes| notes.entries)
+        .unwrap_or_else(|| {
+            since(&previous)
+                .iter()
+                .map(|e| Entry {
+                    version: e.version.to_owned(),
+                    markdown: e.markdown.to_owned(),
+                })
+                .collect()
+        });
+    entries.retain(|e| {
+        parse_version(&e.version).is_ok_and(|v| {
+            v.cmp_precedence(&previous).is_gt()
+                && (installed.starts_with("0.0.0-dev-") || !v.cmp_precedence(&upper).is_gt())
+        })
+    });
+    entries
+}
+
+fn add_notes(receipt: &mut Value, entries: Vec<Entry<String>>, notes: bool) {
+    receipt["new_versions"] = entries.iter().map(|entry| json!(entry.version)).collect();
+    if !entries.is_empty()
+        && let Some(prev) = receipt["previous"].as_str()
+    {
+        receipt["changelog_cmd"] = json!(format!("ba changelog --since {prev}"));
+    }
+    if notes {
+        receipt["changelog"] = json!(entries);
     }
 }
 

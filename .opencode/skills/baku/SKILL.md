@@ -7,6 +7,7 @@ description: Drive headless Blender 5.3 with Baku (the `ba` CLI). Open a .blend 
 
 **Updates (CLI only):** `ba update --check` checks the signed release without writing files.
 Run `ba update` to install, `--channel stable|dev` to switch or `--force` to reinstall.
+After updating, run `ba changelog --since <prev>` for release notes, or use `ba update --notes`.
 For custom locations use `--prefix DIR --install-dir DIR` (`BAKU_PREFIX`, `BAKU_INSTALL`).
 Refresh this skill from `current/skills/baku` after updating.
 

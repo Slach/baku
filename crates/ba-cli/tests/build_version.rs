@@ -1,8 +1,8 @@
 //! The version a build reports comes from BAKU_VERSION when it is set at build time (CI stamps a
-//! build without editing Cargo.toml), else from the package (build.rs's build_version).
+//! build without editing Cargo.toml), else from the package (build_identity.rs's build_version).
 
 #[allow(dead_code)]
-#[path = "../build.rs"]
+#[path = "../build_identity.rs"]
 mod build_script;
 
 #[test]

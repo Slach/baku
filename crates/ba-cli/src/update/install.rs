@@ -303,7 +303,12 @@ pub(super) fn cleanup(_prefix: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn apply(options: &Options, release: &Verified, fetch: &Fetch<'_>) -> Result<()> {
+pub(super) fn apply(
+    options: &Options,
+    release: &Verified,
+    fetch: &Fetch<'_>,
+    previous: Option<&str>,
+) -> Result<Vec<super::Entry<String>>> {
     let prefix = &options.prefix;
     let versions = prefix.join("versions");
     let managed = receipt(prefix)?.is_some();
@@ -329,6 +334,11 @@ pub(super) fn apply(options: &Options, release: &Verified, fetch: &Fetch<'_>) ->
     fs::create_dir(&unpacked)?;
     let new = extract(archive, &unpacked, release).context("Extracting verified release")?;
     validate(&new, &release.version)?;
+    let notes = super::release_notes(
+        &new.join("bin").join(binary("ba")),
+        previous,
+        &release.version,
+    );
     let lock = File::options()
         .read(true)
         .write(true)
@@ -366,7 +376,7 @@ pub(super) fn apply(options: &Options, release: &Verified, fetch: &Fetch<'_>) ->
     for (tmp, path) in links {
         fs::rename(tmp, path)?;
     }
-    Ok(())
+    Ok(notes)
 }
 
 #[cfg(test)]

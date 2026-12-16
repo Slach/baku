@@ -1,7 +1,7 @@
 // Same build identity as the ba CLI (BA_BUILD_COMMIT, BA_BUILD_DATE), and the runtime search
 // path for libbaku (blender-sys/rpath.rs).
 mod identity {
-    include!("../ba-cli/build.rs");
+    include!("../ba-cli/build_identity.rs");
 }
 include!("../blender-sys/rpath.rs");
 

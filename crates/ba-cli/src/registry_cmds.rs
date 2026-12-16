@@ -33,6 +33,7 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("\nUsage:\n");
     text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");
     text.push_str("  ba update [--channel stable|dev] [--check | --force]   verify and update this installation\n");
+    text.push_str("  ba changelog [--since VER | --version VER | --check VER | --all | --list] [--json]   read release notes\n");
     text.push_str("  ba [GLOBAL FLAGS] script <FILE | -> [--params OBJ] [--module_paths DIRS]\n");
     text.push_str(
         "  ba gpu status | gpu run -- PROGRAM [ARG...]   share GPU admission with external jobs\n",

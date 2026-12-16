@@ -7,6 +7,7 @@
 //!   * job passthrough aliases
 //!   * mcp stdio handoff
 
+mod changelog;
 mod client;
 mod edit;
 mod extension_cmd;
@@ -83,6 +84,7 @@ fn dispatch(argv: &[String]) -> i32 {
         }
         Invocation::Version => version(),
         Invocation::Update(args) => update::run(&globals, &args),
+        Invocation::Changelog(args) => changelog::run(&globals, &args),
         Invocation::Guide => {
             out::print_text(&ba_spec::guide::guide());
             0

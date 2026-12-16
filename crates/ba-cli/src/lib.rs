@@ -7,6 +7,8 @@ pub mod params;
 
 // Let Tear drive the same offline transport seam as the binary's update tests.
 #[cfg(feature = "test-hooks")]
+pub mod changelog;
+#[cfg(feature = "test-hooks")]
 pub mod extension_cmd;
 #[cfg(feature = "test-hooks")]
 pub mod output;
