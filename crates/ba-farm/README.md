@@ -156,8 +156,14 @@ and sheet cells retain the default matching rules. See the
 [live Linux/M4 validation](../../CROSS-OS-VALIDATION.md) for results.
 
 `workers.json` holds public identities, grants, revocations and invite digests.
-Private key storage uses a separate owner-only file on Linux, Keychain on macOS,
-or user-scope DPAPI on Windows. The CAS and journals live under the local state
+Linux and macOS store the private key in `identity.key` (0600) in the private
+config directory (0700, normally `~/.config/baku`). Windows uses user-scope DPAPI.
+On macOS, only a missing key with an old `identity.id` triggers a non-interactive
+login Keychain read. If it fails, run `security unlock-keychain` and retry. If
+access is still denied, stop the broker, back up and move aside `identity.id`
+and `workers.json`, then re-pair with a new invitation and `ba worker join`.
+
+The CAS and journals live under the local state
 directory's `farm` folder. The bounded status snapshot is stale after 10 s.
 `ba status` can display just the farm with tasks disabled. MCP status reports
 ID prefixes; there are no worker MCP tools.

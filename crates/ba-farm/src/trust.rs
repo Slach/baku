@@ -27,11 +27,8 @@ use subtle::ConstantTimeEq;
 use crate::invite::{self, Invite};
 use crate::{Hash, Id};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 mod keychain;
-/// macOS never writes the endpoint secret to disk: it lives in the user Keychain.
-#[cfg(target_os = "macos")]
-use keychain::load_or_create_key;
 
 /// Version of the on-disk trust store.
 const STORE_VERSION: u8 = 1;
@@ -41,13 +38,10 @@ const KEY_FILE: &str = "identity.key";
 const LOCK_FILE: &str = "lock";
 /// Largest accepted state file, checked before parsing.
 const MAX_STATE_BYTES: usize = 256 * 1024;
-/// Largest accepted key file, checked before parsing. macOS keeps the secret in the Keychain.
-#[cfg(not(target_os = "macos"))]
+/// Largest accepted key file, checked before parsing.
 const MAX_KEY_BYTES: usize = 512;
-/// Header and checksum of the identity key file. macOS keeps the secret in the Keychain.
-#[cfg(not(target_os = "macos"))]
+/// Header and checksum of the identity key file.
 const KEY_MAGIC: &[u8] = b"baku.farm.identity.v1\n";
-#[cfg(not(target_os = "macos"))]
 const KEY_SECRET_LEN: usize = 32;
 /// Bounds on a single store, far above anything an operator pairs.
 const MAX_GRANTS: usize = 64;
@@ -192,10 +186,14 @@ impl Trust {
     /// corrupt file, a key that does not match the store, or a store of the other role are all
     /// errors. Pending invitations from an earlier process are invalidated here.
     pub fn open(dir: &Path, role: Role) -> Result<Self> {
-        Self::open_with(dir, role, load_or_create_key)
+        #[cfg(target_os = "macos")]
+        let migrate = || keychain::migrate(dir, role, keychain::read_item);
+        #[cfg(not(target_os = "macos"))]
+        let migrate = || Ok(None);
+        Self::open_with(dir, role, |dir| load_or_create_key(dir, migrate))
     }
 
-    /// Tear owns the fixture key, not the user's Keychain. The real store,
+    /// Tear supplies the fixture key. The real store,
     /// exclusive lock and identity/role checks still run on every reopen.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
@@ -767,12 +765,17 @@ fn invite_digest(id: &Id, token: &Hash) -> Hash {
 
 /// Load this installation's endpoint key from its private file, or create it on a fresh install.
 ///
-/// A trust store without its key is an identity loss, never a reason to mint a replacement: an
-/// existing store and a missing key file is an error, and nothing is written.
-#[cfg(not(target_os = "macos"))]
-fn load_or_create_key(dir: &Path) -> Result<SecretKey> {
+/// Only absence permits migration. An unreadable or corrupt key must never fall back to a
+/// different identity, even if a legacy marker survived an interrupted migration.
+fn load_or_create_key(
+    dir: &Path,
+    migrate: impl FnOnce() -> Result<Option<SecretKey>>,
+) -> Result<SecretKey> {
     if let Some(bytes) = secure::read(dir, KEY_FILE, MAX_KEY_BYTES)? {
-        return parse_key(&bytes);
+        return parse_key(&bytes, KEY_MAGIC);
+    }
+    if let Some(key) = migrate()? {
+        return Ok(key);
     }
     ensure!(
         !has_store(dir)?,
@@ -781,12 +784,15 @@ fn load_or_create_key(dir: &Path) -> Result<SecretKey> {
         dir.join(STATE_FILE).display(),
         dir.join(KEY_FILE).display()
     );
-    let key = SecretKey::generate();
-    secure::create_new(dir, KEY_FILE, &encode_key(&key))?;
+    create_key(dir, &SecretKey::generate())
+}
+
+fn create_key(dir: &Path, key: &SecretKey) -> Result<SecretKey> {
+    secure::create_new(dir, KEY_FILE, &encode_key(key))?;
     let path = dir.join(KEY_FILE);
     let stored = secure::read(dir, KEY_FILE, MAX_KEY_BYTES)?
         .ok_or_else(|| anyhow!("{} vanished after it was written", path.display()))?;
-    let parsed = parse_key(&stored)?;
+    let parsed = parse_key(&stored, KEY_MAGIC)?;
     ensure!(
         parsed.to_bytes() == key.to_bytes(),
         "{} does not hold the key that was just written",
@@ -796,12 +802,10 @@ fn load_or_create_key(dir: &Path) -> Result<SecretKey> {
 }
 
 /// Whether a trust store exists in `dir`, read through the private storage checks.
-#[cfg(not(target_os = "macos"))]
 fn has_store(dir: &Path) -> Result<bool> {
     Ok(secure::read(dir, STATE_FILE, MAX_STATE_BYTES)?.is_some())
 }
 
-#[cfg(not(target_os = "macos"))]
 fn encode_key(key: &SecretKey) -> Vec<u8> {
     let secret = key.to_bytes();
     let mut bytes = Vec::with_capacity(KEY_MAGIC.len() + KEY_SECRET_LEN + 32);
@@ -812,26 +816,25 @@ fn encode_key(key: &SecretKey) -> Vec<u8> {
     bytes
 }
 
-#[cfg(not(target_os = "macos"))]
-fn parse_key(bytes: &[u8]) -> Result<SecretKey> {
-    let expected = KEY_MAGIC.len() + KEY_SECRET_LEN + 32;
+fn parse_key(bytes: &[u8], magic: &[u8]) -> Result<SecretKey> {
+    let expected = magic.len() + KEY_SECRET_LEN + 32;
     ensure!(
         bytes.len() == expected,
-        "the identity key file has {} bytes, expected {expected}",
+        "the identity key has {} bytes, expected {expected}",
         bytes.len()
     );
     ensure!(
-        bytes.starts_with(KEY_MAGIC),
-        "the identity key file has a foreign header"
+        bytes.starts_with(magic),
+        "the identity key has a foreign header"
     );
-    let (body, digest) = bytes.split_at(KEY_MAGIC.len() + KEY_SECRET_LEN);
+    let (body, digest) = bytes.split_at(magic.len() + KEY_SECRET_LEN);
     ensure!(
         bool::from(crate::sha256(body).as_slice().ct_eq(digest)),
-        "the identity key file is corrupt (checksum mismatch); restore the original key or start a new installation"
+        "the identity key is corrupt (checksum mismatch); restore the original key or start a new installation"
     );
-    let secret: [u8; KEY_SECRET_LEN] = body[KEY_MAGIC.len()..]
+    let secret: [u8; KEY_SECRET_LEN] = body[magic.len()..]
         .try_into()
-        .map_err(|_| anyhow!("the identity key file is truncated"))?;
+        .map_err(|_| anyhow!("the identity key is truncated"))?;
     Ok(SecretKey::from_bytes(&secret))
 }
 
@@ -850,7 +853,11 @@ fn load_state(dir: &Path, role: Role, self_id: EndpointId) -> Result<Stored> {
         secure::create_new(dir, STATE_FILE, &encoded)?;
         return Ok(state);
     };
-    let state: Stored = serde_json::from_slice(&bytes).with_context(|| {
+    parse_state(&bytes, dir, role, self_id)
+}
+
+fn parse_state(bytes: &[u8], dir: &Path, role: Role, self_id: EndpointId) -> Result<Stored> {
+    let state: Stored = serde_json::from_slice(bytes).with_context(|| {
         format!(
             "the farm trust store {} is corrupt; refusing to guess at it",
             dir.join(STATE_FILE).display()
@@ -1030,7 +1037,7 @@ mod secure {
     use std::fs::{File, OpenOptions};
     use std::io::{self, Read, Write};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
 
     #[cfg(target_os = "linux")]
@@ -1049,7 +1056,10 @@ mod secure {
 
     /// Create the directory if needed and make it owner-only, local and owned by this user.
     pub fn prepare_dir(dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(dir)
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(PRIVATE_DIR)
+            .create(dir)
             .with_context(|| format!("create the farm trust directory {}", dir.display()))?;
         let meta =
             std::fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
@@ -1069,7 +1079,7 @@ mod secure {
                 dir.display()
             );
         }
-        if meta.permissions().mode() & 0o777 != PRIVATE_DIR {
+        if meta.permissions().mode() & 0o7777 != PRIVATE_DIR {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(PRIVATE_DIR))
                 .with_context(|| format!("restrict {} to its owner", dir.display()))?;
         }
@@ -1109,7 +1119,8 @@ mod secure {
         let path = dir.join(name);
         let file = match OpenOptions::new()
             .read(true)
-            .custom_flags(PRIVATE_OPEN)
+            // A FIFO must reach the regular-file check without waiting for a writer.
+            .custom_flags(PRIVATE_OPEN | libc::O_NONBLOCK)
             .open(&path)
         {
             Ok(file) => file,
@@ -1290,9 +1301,8 @@ mod secure {
         bail!(UNSUPPORTED)
     }
 }
-/// These tests drive the file-backed store, so they run where that is the storage: Unix without
-/// the macOS Keychain (which has its own tests) and not Windows.
-#[cfg(all(test, unix, not(target_os = "macos")))]
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1354,6 +1364,36 @@ mod tests {
         let second = Trust::open(tmp.path(), Role::Home).expect("reopen");
         assert_eq!(second.id(), id);
         assert!(second.epoch() >= epoch);
+    }
+
+    #[test]
+    fn reuses_identity_from_a_replaced_executable() {
+        const CHILD_ID: &str = "BA_FARM_TEST_EXPECTED_ID";
+        let exe = std::env::current_exe().unwrap();
+        if let Ok(expected) = std::env::var(CHILD_ID) {
+            let root = exe.parent().unwrap().join("config");
+            let worker = Trust::open(&root, Role::Worker).unwrap();
+            assert_eq!(worker.id().to_string(), expected);
+            return;
+        }
+
+        let tmp = dir();
+        let root = tmp.path().join("config");
+        let id = Trust::open(&root, Role::Worker).unwrap().id();
+        let replacement = tmp.path().join("updated-broker");
+        std::fs::copy(exe, &replacement).unwrap();
+        let output = std::process::Command::new(replacement)
+            .env(CHILD_ID, id.to_string())
+            .args([
+                "--exact",
+                "trust::tests::reuses_identity_from_a_replaced_executable",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
     }
 
     #[test]
@@ -1623,7 +1663,25 @@ mod tests {
         assert!(error.to_string().contains("owner-only"), "{error}");
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn refuses_exposed_and_symlinked_keys_without_fallback() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = dir();
+        let root = tmp.path();
+        drop(Trust::open(root, Role::Worker).unwrap());
+        let key = root.join(KEY_FILE);
+        let backup = root.join("original");
+        let open = || load_or_create_key(root, || panic!("must not attempt migration"));
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(open().unwrap_err().to_string().contains("owner-only"));
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&key, &backup).unwrap();
+        symlink(&backup, &key).unwrap();
+        assert!(open().is_err());
+        assert!(key.is_symlink());
+    }
+
     #[test]
     fn never_regenerates_a_damaged_key() {
         let tmp = dir();
