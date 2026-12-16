@@ -520,6 +520,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "  .bfluid = Baku Fluid, the generic binary fluid cache. Liquid: frame_0001.bfluid; spray: spray_0001.bfluid.\n",
             "  Water, beer, espresso, honey and blood use the same format. Smoke/fire volumes: frame_0001.vdb.\n",
             "  Farm: set a mesh's baku_fluid_sequence_dir to //take and baku_fluid_layer to liquid, spray, wetting, thin_film or shallow_water.\n",
+            "  Local and farm: optional baku_fluid_frames JSON string (e.g. [1,4,7,8,9]) maps scene frames 1..N to solver frames before cache stride.\n",
             "  wetting_0001.ba_mseq: local contact trails on sticky colliders; --receivers none disables.\n",
             "  thin_film_0001.ba_mseq: closed wall mesh with thickness (m) + wet_mask;\n",
             "  shallow_water_0001.ba_mseq: displaced wave grid with height (m) + foam crest mask.\n",
