@@ -64,11 +64,14 @@ fn frames(params: &Value) -> Result<Option<Vec<i64>>, CommandError> {
 // Fixed output slots preserve input order, including floating-point ties.
 // Keep small scans on the caller and never send a Blender handle to a worker.
 fn parallel_mut<T: Send>(items: &mut [T], grain: usize, f: impl Fn(usize, &mut T) + Sync) {
-    let run = |start: usize, chunk: &mut [T]| {
+    parallel_chunks(items, grain, |start, chunk| {
         for (i, item) in chunk.iter_mut().enumerate() {
             f(start + i, item);
         }
-    };
+    });
+}
+
+fn parallel_chunks<T: Send>(items: &mut [T], grain: usize, run: impl Fn(usize, &mut [T]) + Sync) {
     if items.len() <= grain {
         return run(0, items);
     }
@@ -333,16 +336,48 @@ impl Scan {
                 .iter()
                 .map(|&((i, j), _)| [meshes[i].name.as_str(), meshes[j].name.as_str()])
                 .collect();
-            let rows = exact_pairs(engine, names, None)?;
+            // The native overlap call does not use our CPU index. Hide
+            // expensive builds behind it, without sending RNA to workers.
+            let rows = if candidates
+                .iter()
+                .any(|&((i, j), _)| meshes[i].faces.len().max(meshes[j].faces.len()) >= 32768)
+            {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        for &((i, j), _) in &candidates {
+                            for m in [&meshes[i], &meshes[j]] {
+                                if m.faces.len() >= 32768 {
+                                    m.surface();
+                                }
+                            }
+                        }
+                    });
+                    exact_pairs(engine, names, None)
+                })?
+            } else {
+                exact_pairs(engine, names, None)?
+            };
             let mut results: Vec<_> = (0..rows.len()).map(|_| None).collect();
             let grain = if meshes.iter().any(|m| m.faces.len() > 4096) {
                 1
             } else {
                 8
             };
-            parallel_mut(&mut results, grain, |n, result| {
-                let (i, j) = candidates[n].0;
-                *result = pair(&meshes[i], &meshes[j], frame, mm, &rows[n]);
+            parallel_chunks(&mut results, grain, |start, chunk| {
+                let mut scratch = geometry::Scratch::default();
+                for (offset, result) in chunk.iter_mut().enumerate() {
+                    let n = start + offset;
+                    let (i, j) = candidates[n].0;
+                    *result = pair(
+                        &meshes[i],
+                        &meshes[j],
+                        frame,
+                        mm,
+                        &rows[n],
+                        &mut scratch,
+                        candidates.len() <= 4,
+                    );
+                }
             });
             for ((ids, key), hit) in candidates.into_iter().zip(results) {
                 if let Some(key) = key {
@@ -369,8 +404,10 @@ impl Scan {
     ) -> Result<(), CommandError> {
         let mut targets = vec![];
         for m in &meshes {
-            let first = self.signatures.entry(m.name.clone()).or_insert(m.signature);
-            if (self.samples.len() == 1 && m.animated) || *first != m.signature {
+            if m.animated
+                || m.signature
+                    .is_some_and(|sig| *self.signatures.entry(m.name.clone()).or_insert(sig) != sig)
+            {
                 self.moving.insert(m.name.clone());
             }
             if m.missing {
@@ -538,9 +575,19 @@ impl Scan {
     }
 }
 
-fn pair(a: &Mesh, b: &Mesh, frame: i64, mm: f64, row: &Value) -> Option<Hit> {
+fn pair(
+    a: &Mesh,
+    b: &Mesh,
+    frame: i64,
+    mm: f64,
+    row: &Value,
+    scratch: &mut geometry::Scratch,
+    parallel: bool,
+) -> Option<Hit> {
     let crossings = row["intersecting_tris"].as_u64()?;
-    let m = a.surface().measure(b.surface(), crossings, mm)?;
+    let m = a
+        .surface()
+        .measure(b.surface(), crossings, mm, scratch, parallel)?;
     let bounds = if let Some((lo, hi)) =
         super::v3_of(row.get("intersection_min")).zip(super::v3_of(row.get("intersection_max")))
     {

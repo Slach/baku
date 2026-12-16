@@ -1,6 +1,6 @@
 //! The shim reports crossing counts and bounds, not segments or distances.
 //! Index the same evaluated triangles lazily for those measurements.
-use glam::DVec3 as Point;
+use glam::{DVec3 as Point, DVec4};
 
 pub(super) type Tri = [Point; 3];
 
@@ -19,78 +19,140 @@ impl Bounds {
     pub fn overlaps(self, other: Self) -> bool {
         self.0.cmple(other.1).all() && self.1.cmpge(other.0).all()
     }
-
-    fn distance_squared(self, p: Point) -> f64 {
-        p.distance_squared(p.clamp(self.0, self.1))
-    }
 }
 
+// Four consecutive binary grandchildren share one cache-aligned node.
+// The lanes are in traversal order. Keep the old median partitions and
+// leaf size: both the stride samples and outline sum depend on tri order.
+#[derive(Clone, Copy, Default)]
+#[repr(align(64))]
 struct Node {
-    bounds: Bounds,
-    children: Option<Box<[Node; 2]>>,
-    range: std::ops::Range<usize>,
+    lo: [DVec4; 3],
+    hi: [DVec4; 3],
+    ranges: [(usize, usize); 4],
+}
+
+fn split(tris: &mut [Tri], bounds: Bounds) -> (&mut [Tri], &mut [Tri]) {
+    let axis = (bounds.1 - bounds.0).max_position();
+    let mid = tris.len() / 2;
+    let key = |t: &Tri| t[0][axis] + t[1][axis] + t[2][axis];
+    tris.select_nth_unstable_by(mid, |a, b| key(a).total_cmp(&key(b)));
+    tris.split_at_mut(mid)
 }
 
 impl Node {
-    fn build(tris: &mut [Tri], start: usize, depth: usize) -> Self {
-        let bounds = Bounds::of(tris.as_flattened());
-        let range = start..start + tris.len();
-        let children = (tris.len() > 8).then(|| {
-            let axis = (bounds.1 - bounds.0).max_position();
-            let mid = tris.len() / 2;
-            let key = |t: &Tri| t[0][axis] + t[1][axis] + t[2][axis];
-            tris.select_nth_unstable_by(mid, |a, b| key(a).total_cmp(&key(b)));
-            let (left, right) = tris.split_at_mut(mid);
-            // Partition first: the traversal order determines both the sample
-            // stride and the order of floating-point outline additions.
-            let mut build = || Self::build(left, start, depth + 1);
-            let mut right = || Self::build(right, start + mid, depth + 1);
-            Box::new(if mid >= 32768 && depth < 2 {
-                std::thread::scope(|s| {
-                    let left = s.spawn(build);
-                    let right = right();
-                    [left.join().unwrap(), right]
-                })
-            } else {
-                [build(), right()]
+    // A balanced median split needs at most ceil(n/4) triangles per child.
+    // Allocate each subtree as one contiguous slice so workers never have
+    // to synchronize on an arena or fix up pointers after construction.
+    fn capacity(n: usize) -> usize {
+        if n <= 8 {
+            0
+        } else {
+            1 + 4 * Self::capacity(n.div_ceil(4))
+        }
+    }
+
+    fn build(nodes: &mut [Self], tris: &mut [Tri], start: usize, bounds: Bounds, parallel: bool) {
+        let Some((node, rest)) = nodes.split_first_mut() else {
+            return;
+        };
+        if tris.len() <= 8 {
+            return;
+        }
+        let (left, right) = split(tris, bounds);
+        let half = rest.len() / 2;
+        let (l, r) = rest.split_at_mut(half);
+        let (ln, rn) = node.ranges.split_at_mut(2);
+        let mid = start + left.len();
+        let build =
+            |slice: &mut [Tri], nodes: &mut [Node], first, ranges: &mut [(usize, usize)]| {
+                let bounds = Bounds::of(slice.as_flattened());
+                if slice.len() <= 8 {
+                    ranges[0] = (first, slice.len());
+                    return [bounds, bounds];
+                }
+                let (a, b) = split(slice, bounds);
+                let (an, bn) = nodes.split_at_mut(nodes.len() / 2);
+                let ab = Bounds::of(a.as_flattened());
+                let bb = Bounds::of(b.as_flattened());
+                ranges[0] = (first, a.len());
+                ranges[1] = (first + a.len(), b.len());
+                Self::build(an, a, first, ab, false);
+                Self::build(bn, b, first + a.len(), bb, false);
+                [ab, bb]
+            };
+        let parallel = left.len() >= 32768 && parallel;
+        let mut lhs = || build(left, l, start, ln);
+        let mut rhs = || build(right, r, mid, rn);
+        let ([a, b], [c, d]) = if parallel {
+            std::thread::scope(|s| {
+                let left = s.spawn(lhs);
+                let right = rhs();
+                (left.join().unwrap(), right)
             })
-        });
-        Self {
-            bounds,
-            children,
-            range,
+        } else {
+            (lhs(), rhs())
+        };
+        let bounds = [a, b, c, d];
+        node.lo = std::array::from_fn(|k| DVec4::from(bounds.map(|b| b.0[k])));
+        node.hi = std::array::from_fn(|k| DVec4::from(bounds.map(|b| b.1[k])));
+    }
+
+    fn child<'a>(&self, rest: &'a [Self], tris: &'a [Tri], i: usize) -> (&'a [Self], &'a [Tri]) {
+        let (start, len) = self.ranges[i];
+        let width = rest.len() / 4;
+        let nodes = if len <= 8 {
+            &[][..]
+        } else {
+            &rest[i * width..(i + 1) * width]
+        };
+        (nodes, &tris[start..start + len])
+    }
+
+    fn visit(
+        nodes: &[Self],
+        tris: &[Tri],
+        leaf: &[Tri],
+        test: &impl Fn(&Self) -> u32,
+        f: &mut impl FnMut(&[Tri]),
+    ) {
+        let Some((node, rest)) = nodes.split_first() else {
+            return f(leaf);
+        };
+        let mut mask = test(node);
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (children, chunk) = node.child(rest, tris, i);
+            if !chunk.is_empty() {
+                Self::visit(children, tris, chunk, test, f);
+            }
         }
     }
 
-    fn visit(&self, tris: &[Tri], test: &impl Fn(Bounds) -> bool, f: &mut impl FnMut(Tri)) {
-        if !test(self.bounds) {
-            return;
-        }
-        if let Some(children) = &self.children {
-            for child in children.iter() {
-                child.visit(tris, test, f);
-            }
-        } else {
-            for &t in &tris[self.range.clone()] {
-                f(t);
-            }
-        }
-    }
-
-    fn nearest(&self, tris: &[Tri], p: Point, best: &mut f64) {
-        if self.bounds.distance_squared(p) >= *best {
-            return;
-        }
-        if let Some(children) = &self.children {
-            let i = usize::from(
-                children[0].bounds.distance_squared(p) > children[1].bounds.distance_squared(p),
-            );
-            children[i].nearest(tris, p, best);
-            children[1 - i].nearest(tris, p, best);
-        } else {
-            for &t in &tris[self.range.clone()] {
+    fn nearest(nodes: &[Self], tris: &[Tri], leaf: &[Tri], p: Point, best: &mut f64) {
+        let Some((node, rest)) = nodes.split_first() else {
+            for &t in leaf {
                 *best = best.min(distance_squared(t, p));
             }
+            return;
+        };
+        let delta = |i: usize| {
+            let x = DVec4::splat(p[i]);
+            let d = x - x.max(node.lo[i]).min(node.hi[i]);
+            d * d
+        };
+        let mut distances = delta(0) + delta(1) + delta(2);
+        loop {
+            let i = distances.min_position();
+            if distances[i] >= *best {
+                return;
+            }
+            let (children, chunk) = node.child(rest, tris, i);
+            if !chunk.is_empty() {
+                Self::nearest(children, tris, chunk, p, best);
+            }
+            distances[i] = f64::INFINITY;
         }
     }
 }
@@ -125,13 +187,18 @@ fn distance_squared(t: Tri, p: Point) -> f64 {
 // Slice each triangle by the other's plane, then overlap the two intervals
 // along the line common to both planes. Strict straddling excludes touch.
 fn segment(a: Tri, b: Tri) -> Option<(Point, Point)> {
-    let dir = normal(a).cross(normal(b)).try_normalize()?;
-    let slice = |t: Tri, plane: Tri| {
-        let n = normal(plane);
-        let d = t.map(|p| (p - plane[0]).dot(n));
-        if !d.iter().any(|&x| x < 0.) || !d.iter().any(|&x| x > 0.) {
-            return None;
-        }
+    // Most leaf candidates do not straddle both planes. Reject them
+    // before normalizing the intersection line or interpolating its ends.
+    let signed = |t: Tri, origin: Point, n: Point| {
+        let d = t.map(|p| (p - origin).dot(n));
+        (d.iter().any(|&x| x < 0.) && d.iter().any(|&x| x > 0.)).then_some(d)
+    };
+    let nb = normal(b);
+    let da = signed(a, b[0], nb)?;
+    let na = normal(a);
+    let db = signed(b, a[0], na)?;
+    let dir = na.cross(nb).try_normalize()?;
+    let slice = |t: Tri, d: [f64; 3]| {
         let mut pts = [Point::ZERO; 2];
         let mut count = 0;
         for i in 0..3 {
@@ -144,17 +211,25 @@ fn segment(a: Tri, b: Tri) -> Option<(Point, Point)> {
         if pts[0].dot(dir) > pts[1].dot(dir) {
             pts.swap(0, 1);
         }
-        Some(pts)
+        pts
     };
-    let [a0, a1] = slice(a, b)?;
-    let [b0, b1] = slice(b, a)?;
+    let [a0, a1] = slice(a, da);
+    let [b0, b1] = slice(b, db);
     let lo = if a0.dot(dir) > b0.dot(dir) { a0 } else { b0 };
     let hi = if a1.dot(dir) < b1.dot(dir) { a1 } else { b1 };
     ((hi - lo).dot(dir) > 0.).then_some((lo, hi))
 }
 
+#[derive(Default)]
+pub(super) struct Scratch {
+    depths: Vec<f64>,
+    forward: Vec<f64>,
+    reverse: Vec<f64>,
+}
+
 pub(super) struct Surface {
-    root: Node,
+    bounds: Bounds,
+    nodes: Vec<Node>,
     tris: Vec<Tri>,
     closed: bool,
 }
@@ -174,52 +249,88 @@ impl Surface {
             edges.sort_unstable();
             edges.chunk_by(|a, b| a == b).all(|group| group.len() == 2)
         };
-        let (root, closed) = if faces.len() >= 32768 {
+        let mut nodes = vec![Node::default(); Node::capacity(tris.len())];
+        let mut build = || {
+            let bounds = Bounds::of(tris.as_flattened());
+            Node::build(&mut nodes, &mut tris, 0, bounds, true);
+            bounds
+        };
+        let (bounds, closed) = if faces.len() >= 32768 {
             std::thread::scope(|s| {
                 let check = s.spawn(closed);
-                (Node::build(&mut tris, 0, 0), check.join().unwrap())
+                (build(), check.join().unwrap())
             })
         } else {
-            (Node::build(&mut tris, 0, 0), closed())
+            (build(), closed())
         };
-        Self { root, closed, tris }
+        Self {
+            bounds,
+            nodes,
+            closed,
+            tris,
+        }
     }
 
     // Signed exits minus entries: an inward shell subtracts a cavity rather
     // than filling it. Discard ambiguous rays instead of merging nearby hits
     // (which would lose real intersections through very thin walls).
     fn winding(&self, p: Point, dir: Point) -> Option<i64> {
-        let intersects = |Bounds(lo, hi): Bounds| {
-            ((lo - p) / dir).max_element().max(0.) <= ((hi - p) / dir).min_element()
+        let intersects = |node: &Node| {
+            let entry = |k: usize| (node.lo[k] - p[k]) / dir[k];
+            let exit = |k: usize| (node.hi[k] - p[k]) / dir[k];
+            let lo = entry(0).max(entry(1).max(entry(2))).max(DVec4::ZERO);
+            let hi = exit(0).min(exit(1).min(exit(2)));
+            lo.cmple(hi).bitmask()
         };
         let mut winding = 0;
         let mut grazed = false;
-        self.root.visit(&self.tris, &intersects, &mut |[a, b, c]| {
-            let h = dir.cross(c - a);
-            let det = (b - a).dot(h);
-            if det == 0. {
-                return;
-            }
-            let u = (p - a).dot(h) / det;
-            let q = (p - a).cross(b - a);
-            let v = dir.dot(q) / det;
-            let edge = u.min(v).min(1. - u - v);
-            if edge >= -1e-10 && (c - a).dot(q) / det > 0. {
-                if edge <= 1e-10 {
-                    grazed = true;
-                } else {
-                    winding += if det < 0. { 1 } else { -1 };
+        Node::visit(
+            &self.nodes,
+            &self.tris,
+            &self.tris,
+            &intersects,
+            &mut |leaf| {
+                for chunk in leaf.chunks(4) {
+                    // Transpose just the active leaf. Padding is a degenerate
+                    // triangle, so it can never contribute a crossing.
+                    let mut batch = [[Point::ZERO; 3]; 4];
+                    batch[..chunk.len()].copy_from_slice(chunk);
+                    let col = |j: usize, k: usize| DVec4::from(batch.map(|t| t[j][k]));
+                    let [x, y, z] = std::array::from_fn(|k| col(0, k));
+                    let (ax, ay, az) = (col(1, 0) - x, col(1, 1) - y, col(1, 2) - z);
+                    let (bx, by, bz) = (col(2, 0) - x, col(2, 1) - y, col(2, 2) - z);
+                    let (hx, hy, hz) = (
+                        dir.y * bz - dir.z * by,
+                        dir.z * bx - dir.x * bz,
+                        dir.x * by - dir.y * bx,
+                    );
+                    let det = ax * hx + ay * hy + az * hz;
+                    let (sx, sy, sz) = (p.x - x, p.y - y, p.z - z);
+                    let u = (sx * hx + sy * hy + sz * hz) / det;
+                    let (qx, qy, qz) = (sy * az - sz * ay, sz * ax - sx * az, sx * ay - sy * ax);
+                    let v = (dir.x * qx + dir.y * qy + dir.z * qz) / det;
+                    let edge = u.min(v).min(1. - u - v);
+                    let distance = (bx * qx + by * qy + bz * qz) / det;
+                    let hit = det.cmpne(DVec4::ZERO)
+                        & edge.cmpge(DVec4::splat(-1e-10))
+                        & distance.cmpgt(DVec4::ZERO);
+                    grazed |= (hit & edge.cmple(DVec4::splat(1e-10))).any();
+                    let exits = (hit & det.cmplt(DVec4::ZERO)).bitmask().count_ones();
+                    winding += 2 * i64::from(exits) - i64::from(hit.bitmask().count_ones());
                 }
-            }
-        });
+            },
+        );
         (!grazed).then_some(winding)
     }
 
     fn depth(&self, p: Point) -> Option<f64> {
-        if !self.closed || !p.cmpge(self.root.bounds.0).all() || !p.cmple(self.root.bounds.1).all()
-        {
+        if !self.closed || !p.cmpge(self.bounds.0).all() || !p.cmple(self.bounds.1).all() {
             return None;
         }
+        self.depth_inside_bounds(p)
+    }
+
+    fn depth_inside_bounds(&self, p: Point) -> Option<f64> {
         let winding = [
             Point::new(1., 0.61982371, 0.37139531),
             Point::new(0.27182818, 1., 0.73205081),
@@ -231,8 +342,8 @@ impl Surface {
             return None;
         }
         let mut d = f64::INFINITY;
-        self.root.nearest(&self.tris, p, &mut d);
-        let eps = (self.root.bounds.1 - self.root.bounds.0).max_element() * 1e-8;
+        Node::nearest(&self.nodes, &self.tris, &self.tris, p, &mut d);
+        let eps = (self.bounds.1 - self.bounds.0).max_element() * 1e-8;
         (d > eps * eps).then(|| d.sqrt())
     }
 
@@ -244,52 +355,70 @@ impl Surface {
         // Vertices, edge midpoints and face interiors also cover coarse boxes
         // with no strictly interior vertices. Bound work on dense meshes.
         let stride = self.tris.len().div_ceil(4096).max(1);
+        // Neighbouring triangles repeatedly query the very same vertex
+        // and midpoint. Keep a small direct-mapped cache local to this
+        // direction of the pair. Hits still contribute their full weight
+        // to p95; never merge nearby but distinct samples.
+        let mut recent = [(Point::NAN, None); 128];
+        let mut probe = |p: Point| {
+            if !p.cmpge(other.bounds.0).all() || !p.cmple(other.bounds.1).all() {
+                return None;
+            }
+            let hash =
+                p.x.to_bits() ^ p.y.to_bits().rotate_left(21) ^ p.z.to_bits().rotate_left(42);
+            let slot = &mut recent[(hash.wrapping_mul(0x9e3779b97f4a7c15) >> 57) as usize];
+            if slot.0 != p {
+                *slot = (p, other.depth_inside_bounds(p));
+            }
+            slot.1
+        };
         for &t in self.tris.iter().step_by(stride) {
             for (a, b) in edges(t) {
-                depths.extend(other.depth(a));
-                depths.extend(other.depth((a + b) * 0.5));
+                depths.extend(probe(a));
+                depths.extend(probe((a + b) * 0.5));
             }
             depths.extend(other.depth((t[0] + t[1] + t[2]) / 3.));
         }
         depths.len() > start
     }
 
-    pub fn measure(&self, other: &Self, crossings: u64, mm: f64) -> Option<Measurement> {
-        let mut depths = vec![];
-        let a_in_b = self.sample_inside(other, &mut depths);
-        let b_in_a = other.sample_inside(self, &mut depths);
+    pub fn measure(
+        &self,
+        other: &Self,
+        crossings: u64,
+        mm: f64,
+        scratch: &mut Scratch,
+        parallel: bool,
+    ) -> Option<Measurement> {
+        let Scratch {
+            depths,
+            forward,
+            reverse,
+        } = scratch;
+        depths.clear();
+        // One dense pair can dominate an otherwise small batch. Both
+        // sample sets are independent of the ordered seam traversal.
+        let (a_in_b, b_in_a, outline, contacts) =
+            if parallel && self.tris.len().min(other.tris.len()) >= 512 {
+                forward.clear();
+                reverse.clear();
+                let result = std::thread::scope(|s| {
+                    let a = s.spawn(|| self.sample_inside(other, forward));
+                    let b = s.spawn(|| other.sample_inside(self, reverse));
+                    let (outline, contacts) = self.seams(other, crossings, depths);
+                    (a.join().unwrap(), b.join().unwrap(), outline, contacts)
+                });
+                depths.append(forward);
+                depths.append(reverse);
+                result
+            } else {
+                let a = self.sample_inside(other, depths);
+                let b = other.sample_inside(self, depths);
+                let (outline, contacts) = self.seams(other, crossings, depths);
+                (a, b, outline, contacts)
+            };
         if crossings == 0 && !a_in_b && !b_in_a {
             return None;
-        }
-        let mut outline = 0.;
-        let mut contacts = vec![];
-        if crossings > 0 {
-            for &a in &self.tris {
-                let bounds = Bounds::of(&a);
-                other
-                    .root
-                    .visit(&other.tris, &|b| bounds.overlaps(b), &mut |b| {
-                        if let Some((lo, hi)) = segment(a, b) {
-                            outline += lo.distance(hi);
-                            // Probe just inside narrow crossings that miss the regular samples.
-                            let mid = (lo + hi) * 0.5;
-                            // Probe actual seams, not empty corners of their bounding box.
-                            if contacts.len() < 48 {
-                                contacts.extend([lo, mid, hi]);
-                            }
-                            for (t, solid) in [(a, other), (b, self)] {
-                                for p in t {
-                                    for f in [0.5, 0.125, 0.03125, 0.0078125] {
-                                        if let Some(d) = solid.depth(mid.lerp(p, f)) {
-                                            depths.push(d);
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
-            }
         }
         let p95 = depths.len().saturating_sub(1) * 95 / 100;
         let (max, p95) = if depths.is_empty() {
@@ -307,6 +436,64 @@ impl Surface {
             max,
             p95,
         })
+    }
+
+    fn seams(&self, other: &Self, crossings: u64, depths: &mut Vec<f64>) -> (f64, Vec<Point>) {
+        let mut outline = 0.;
+        let mut contacts = Vec::with_capacity(if crossings > 0 { 48 } else { 0 });
+        let mut segments = 0;
+        if crossings > 0 {
+            for &a in &self.tris {
+                let bounds = Bounds::of(&a);
+                let overlaps = |node: &Node| {
+                    let axis = |k: usize| {
+                        node.lo[k].cmple(DVec4::splat(bounds.1[k]))
+                            & node.hi[k].cmpge(DVec4::splat(bounds.0[k]))
+                    };
+                    (axis(0) & axis(1) & axis(2)).bitmask()
+                };
+                if !bounds.overlaps(other.bounds) {
+                    continue;
+                }
+                Node::visit(
+                    &other.nodes,
+                    &other.tris,
+                    &other.tris,
+                    &overlaps,
+                    &mut |leaf| {
+                        for &b in leaf {
+                            if let Some((lo, hi)) = segment(a, b) {
+                                outline += lo.distance(hi);
+                                // Probe just inside narrow crossings that miss the regular samples.
+                                let mid = (lo + hi) * 0.5;
+                                // Probe actual seams, not empty corners of their bounding box.
+                                // Keep the same first 16 segments, but a
+                                // shared endpoint needs only one visibility ray.
+                                if segments < 16 {
+                                    segments += 1;
+                                    for p in [lo, mid, hi] {
+                                        if !contacts.contains(&p) {
+                                            contacts.push(p);
+                                        }
+                                    }
+                                }
+                                for (t, solid) in [(a, other), (b, self)] {
+                                    for p in t {
+                                        for f in [0.5, 0.125, 0.03125, 0.0078125] {
+                                            if let Some(d) = solid.depth(mid.lerp(p, f)) {
+                                                depths.push(d);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+            }
+        }
+        (outline, contacts)
     }
 }
 
@@ -397,5 +584,28 @@ mod tests {
         assert!((lo.distance(hi) - 1.5).abs() < 1e-9);
         assert!(segment(a, a).is_none());
         assert_eq!(distance_squared(a, Point::new(2., 2., 1.)), 3.);
+    }
+
+    #[test]
+    fn disjoint_shells_across_uneven_subtrees() {
+        let (mut points, mut faces) = (vec![], vec![]);
+        // 132 triangles split across an incomplete last level, including
+        // both 8-triangle leaves and 9-triangle internal subtrees.
+        for i in 0..11 {
+            let center = Point::X * (4 * i) as f64;
+            shell(
+                center - Point::ONE,
+                center + Point::ONE,
+                false,
+                &mut points,
+                &mut faces,
+            );
+        }
+        let surface = Surface::new(&points, &faces);
+        for i in 0..11 {
+            let center = Point::X * (4 * i) as f64;
+            assert_eq!(surface.depth(center + Point::Y * 0.25), Some(0.75));
+            assert_eq!(surface.depth(center + Point::X * 2.), None);
+        }
     }
 }

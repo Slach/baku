@@ -4,7 +4,7 @@ use crate::handlers::asset::{Handles, rna::R, shader, unit_scale_cm};
 use ba_protocol::{CommandError, ErrorCode};
 use glam::{DVec2, DVec3};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, OnceLock},
 };
 
@@ -14,11 +14,11 @@ pub(super) struct Mesh {
     pub static_id: Option<usize>,
     pub bounds: Bounds,
     pub animated: bool,
-    pub signature: blake3::Hash,
+    pub signature: Option<blake3::Hash>,
     pub missing: bool,
     pub issues: Vec<(Option<String>, Vec<uv::Issue>)>,
     points: Vec<DVec3>,
-    pub faces: Vec<[usize; 3]>,
+    pub faces: Arc<Vec<[usize; 3]>>,
     quad_first: Vec<bool>,
     surface: OnceLock<Surface>,
 }
@@ -52,22 +52,20 @@ impl Mesh {
     }
 }
 
-struct Pending {
-    mesh: Mesh,
-    corners: Vec<i32>,
-    layers: Vec<(Option<String>, Vec<f32>)>,
-    reflected: bool,
+// Reuse bulk buffers for adjacent instances of the same evaluated
+// datablock. The RNA handle identifies the actual mesh, not its original
+// (which can evaluate differently per object). Drop it before each seek.
+struct Local {
+    mesh: R,
+    coords: Vec<f32>,
+    indices: Vec<i32>,
+    corners: Arc<Vec<i32>>,
+    faces: Arc<Vec<[usize; 3]>>,
+    active: Option<(R, Arc<Vec<f32>>)>,
 }
 
-impl Pending {
-    fn read(
-        name: &str,
-        object: R,
-        evaluated: R,
-        mesh: R,
-        world: glam::Mat4,
-        comparing: bool,
-    ) -> Result<Option<Self>, String> {
+impl Local {
+    fn read(mesh: R) -> Result<Option<Self>, String> {
         mesh.invoke("calc_loop_triangles")?;
         let corners = mesh.ptr("loop_triangles")?.ints("loops", 3)?;
         if corners.is_empty() {
@@ -75,60 +73,98 @@ impl Pending {
         }
         let coords = mesh.ptr("vertices")?.floats("co", 3)?;
         let indices = mesh.ptr("loops")?.ints("vertex_index", 1)?;
-        let points: Vec<_> = coords
+        let faces = corners
             .as_chunks::<3>()
             .0
             .iter()
-            .map(|v| {
-                world
-                    .as_dmat4()
-                    .transform_point3(glam::Vec3::from_slice(v).as_dvec3())
+            .map(|t| t.map(|i| indices[i as usize] as usize))
+            .collect();
+        let active = mesh
+            .ptr("uv_layers")?
+            .opt("active")?
+            .map(|layer| {
+                layer
+                    .ptr("uv")?
+                    .floats("vector", 2)
+                    .map(|uv| (layer, Arc::new(uv)))
             })
-            .collect();
-        let faces: Vec<_> = corners
+            .transpose()?;
+        Ok(Some(Self {
+            mesh,
+            coords,
+            indices,
+            corners: Arc::new(corners),
+            faces: Arc::new(faces),
+            active,
+        }))
+    }
+}
+
+struct Pending {
+    mesh: Mesh,
+    corners: Arc<Vec<i32>>,
+    layers: Vec<(Option<String>, Arc<Vec<f32>>)>,
+    reflected: bool,
+}
+
+impl Pending {
+    fn read(
+        src: &Source,
+        evaluated: R,
+        local: &Local,
+        world: glam::Mat4,
+        comparing: bool,
+        multiple: bool,
+        materials: &mut Materials,
+    ) -> Result<Self, String> {
+        let mesh = local.mesh;
+        let transform = world.as_dmat4();
+        let points: Vec<_> = local
+            .coords
             .as_chunks::<3>()
             .0
             .iter()
-            .map(|t| std::array::from_fn(|i| indices[t[i] as usize] as usize))
+            .map(|v| transform.transform_point3(glam::Vec3::from_slice(v).as_dvec3()))
             .collect();
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(bytemuck::cast_slice(&world.to_cols_array()));
-        hasher.update(bytemuck::cast_slice(&coords));
-        hasher.update(bytemuck::cast_slice(&indices));
-        hasher.update(bytemuck::cast_slice(&corners));
+        // A single pose uses the animation hint only. A sweep determines
+        // motion solely by comparing the evaluated geometry digests.
+        let signature = multiple.then(|| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(bytemuck::cast_slice(&world.to_cols_array()));
+            hasher.update(bytemuck::cast_slice(&local.coords));
+            hasher.update(bytemuck::cast_slice(&local.indices));
+            hasher.update(bytemuck::cast_slice(&local.corners));
+            hasher.finalize()
+        });
         let mut out = Mesh {
             static_id: None,
-            name: name.into(),
+            name: src.name.clone(),
             bounds: Bounds::of(&points),
             points,
-            faces,
-            animated: animated(object)?,
-            signature: hasher.finalize(),
+            faces: Arc::clone(&local.faces),
+            animated: !multiple && animated(src.object)?,
+            signature,
             quad_first: vec![],
             surface: OnceLock::new(),
             missing: false,
             issues: vec![],
         };
-        let layers = mesh.ptr("uv_layers")?;
-        let active = layers.opt("active")?;
-        let required = required_uvs(evaluated, mesh)?;
-        out.missing = required.contains("") && active.is_none();
-        let mut check = vec![];
-        if let Some(layer) = active {
-            check.push((None, layer));
+        let required = required_uvs(evaluated, mesh, materials)?;
+        out.missing = required.contains("") && local.active.is_none();
+        let mut layers = Vec::with_capacity(usize::from(local.active.is_some()) + required.len());
+        if let Some((_, uv)) = &local.active {
+            layers.push((None, Arc::clone(uv)));
         }
         for name in required.into_iter().filter(|s| !s.is_empty()) {
-            match layers.named(&name)? {
+            match mesh.ptr("uv_layers")?.named(&name)? {
                 None => out.missing = true,
-                Some(layer) if Some(layer.0) != active.map(|a| a.0) => {
-                    check.push((Some(name), layer))
+                Some(layer)
+                    if Some(layer.0) != local.active.as_ref().map(|(active, _)| active.0) =>
+                {
+                    layers.push((Some(name), Arc::new(layer.ptr("uv")?.floats("vector", 2)?)))
                 }
                 _ => {}
             }
-        }
-        let mut layers = Vec::with_capacity(check.len());
-        for (name, layer) in check {
-            layers.push((name, layer.ptr("uv")?.floats("vector", 2)?));
         }
         if comparing && !layers.is_empty() {
             // Blender emits n-2 consecutive loop triangles per polygon.
@@ -138,21 +174,20 @@ impl Pending {
                     .extend((2..n).map(|corner| n == 4 && corner == 2));
             }
         }
-        Ok(Some(Self {
+        Ok(Self {
             mesh: out,
-            corners,
+            corners: Arc::clone(&local.corners),
             layers,
             reflected: world.determinant() < 0.,
-        }))
+        })
     }
 
     // No RNA handles cross into worker threads.
     fn analyze(&mut self, compact: bool) {
         let out = &mut self.mesh;
         for (name, uv) in self.layers.drain(..) {
-            let mut issues = vec![];
             let corners = self.corners.as_chunks::<3>().0;
-            uv::analyze(
+            let issues = uv::analyze(
                 corners.len(),
                 |i| {
                     let tex = corners[i].map(|j| {
@@ -161,19 +196,16 @@ impl Pending {
                     });
                     (out.triangle(i), tex)
                 },
-                |issue| issues.push(issue),
+                compact,
             );
             if !issues.is_empty() {
-                if compact {
-                    uv::compact(&mut issues);
-                }
                 out.issues.push((name, issues));
             }
         }
         // A reflected object transform reverses world winding, not the
         // authored solid. Preserve loop order until after the UV checks.
         if self.reflected {
-            for face in &mut out.faces {
+            for face in Arc::make_mut(&mut out.faces) {
                 face.swap(1, 2);
             }
         }
@@ -277,7 +309,11 @@ fn vector_sources(vector: R, required: &mut BTreeSet<String>) -> Result<(), Stri
     Ok(())
 }
 
-fn required_uvs(ob: R, mesh: R) -> Result<BTreeSet<String>, String> {
+// Material overrides are per object. Memoize only the traversal of the
+// very same evaluated shader tree, and only for this pose.
+type Materials = HashMap<u64, BTreeSet<String>>;
+
+fn required_uvs(ob: R, mesh: R, materials: &mut Materials) -> Result<BTreeSet<String>, String> {
     let mut required = BTreeSet::new();
     let slots = ob.ptr("material_slots")?;
     if slots.len()? == 0 {
@@ -294,31 +330,41 @@ fn required_uvs(ob: R, mesh: R) -> Result<BTreeSet<String>, String> {
         let Some(tree) = mat.opt("node_tree")? else {
             continue;
         };
-        let mut pending: Vec<_> = shader::sockets(tree, "nodes")
-            .into_iter()
-            .filter(|&n| {
-                shader::node_kind(n) == "ShaderNodeOutputMaterial"
-                    && n.boolean("is_active_output").unwrap_or(false)
-            })
-            .flat_map(|n| shader::sockets(n, "inputs"))
-            .collect();
-        let mut seen = std::collections::HashSet::new();
-        while let Some(socket) = pending.pop() {
-            let Some(feed) = shader::trace_back(socket) else {
-                continue;
-            };
-            let node = feed.node;
-            if !seen.insert(node.0.to_bits()) || node.boolean("mute").unwrap_or(false) {
-                continue;
-            }
-            if shader::node_kind(node) == "ShaderNodeTexImage"
-                && node.opt("image")?.is_some()
-                && let Some(v) = shader::input(node, "Vector")
-            {
-                vector_sources(v, &mut required)?;
-            }
-            pending.extend(shader::sockets(node, "inputs"));
+        let names = match materials.entry(tree.0.to_bits()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(shader_uvs(tree)?),
+        };
+        required.extend(names.iter().cloned());
+    }
+    Ok(required)
+}
+
+fn shader_uvs(tree: R) -> Result<BTreeSet<String>, String> {
+    let mut required = BTreeSet::new();
+    let mut pending: Vec<_> = shader::sockets(tree, "nodes")
+        .into_iter()
+        .filter(|&n| {
+            shader::node_kind(n) == "ShaderNodeOutputMaterial"
+                && n.boolean("is_active_output").unwrap_or(false)
+        })
+        .flat_map(|n| shader::sockets(n, "inputs"))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(socket) = pending.pop() {
+        let Some(feed) = shader::trace_back(socket) else {
+            continue;
+        };
+        let node = feed.node;
+        if !seen.insert(node.0.to_bits()) || node.boolean("mute").unwrap_or(false) {
+            continue;
         }
+        if shader::node_kind(node) == "ShaderNodeTexImage"
+            && node.opt("image")?.is_some()
+            && let Some(v) = shader::input(node, "Vector")
+        {
+            vector_sources(v, &mut required)?;
+        }
+        pending.extend(shader::sockets(node, "inputs"));
     }
     Ok(required)
 }
@@ -384,11 +430,13 @@ pub(super) struct Sweep {
     original: (i32, f32),
     camera: Option<R>,
     restore: bool,
+    multiple: bool,
     sources: Vec<Source>,
 }
 
 impl Sweep {
     pub fn select(&mut self, frame: &Frame, multiple: bool) -> Result<(), String> {
+        self.multiple = multiple;
         let objects = self.scene.ptr("objects")?;
         for obj in frame.objects.iter().filter(|o| o.kind == "MESH") {
             let object = objects
@@ -433,7 +481,9 @@ impl Sweep {
     ) -> Result<(Vec<Arc<Mesh>>, f64), String> {
         let graph = R::context()?.call("evaluated_depsgraph_get", &[])?;
         let mut meshes = Vec::with_capacity(self.sources.len());
-        let mut pending = vec![];
+        let mut pending = Vec::with_capacity(self.sources.len());
+        let mut local: Option<Local> = None;
+        let mut materials = Materials::new();
         for (id, src) in self.sources.iter().enumerate() {
             let evaluated = src.object.call("evaluated_get", &[graph])?;
             if evaluated.boolean("hide_render")? || !evaluated.boolean("visible_camera")? {
@@ -451,12 +501,23 @@ impl Sweep {
                 meshes.push(Arc::clone(cached));
                 continue;
             }
-            if let Some(data) =
-                Pending::read(&src.name, src.object, evaluated, mesh, world, comparing)?
-            {
+            if local.as_ref().is_none_or(|l| l.mesh.0 != mesh.0) {
+                local = Local::read(mesh)?;
+            }
+            if let Some(local) = &local {
+                let data = Pending::read(
+                    src,
+                    evaluated,
+                    local,
+                    world,
+                    comparing,
+                    self.multiple,
+                    &mut materials,
+                )?;
                 pending.push((id, stamp, data));
             }
         }
+        drop(local);
         let total = pending
             .iter()
             .map(|(_, _, p)| p.mesh.faces.len())
@@ -512,6 +573,7 @@ pub(super) fn with_sweep(
         ),
         camera: scene.opt("camera").map_err(failed)?,
         restore: false,
+        multiple: false,
         sources: vec![],
     };
     let result = scan(&mut sweep);
