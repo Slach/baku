@@ -1,4 +1,0 @@
---- a/package.blood
-+++ b/package.blood
-@@ -5 +4,0 @@
--    caps: [.Stdio]

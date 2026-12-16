@@ -6,7 +6,7 @@ pub fn option(args: Vec<str>, name: str, fallback: str) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { engine.gpu.Dawn, ui.WindowHost, std.sys.Host, std.os.Libc } { run(std.os.args()) }
+    provide { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc } { run(std.os.args()) }
 }
 
 /// The frame on the monitor: the pick, or the rival take while A/B shows B.
@@ -27,7 +27,7 @@ fn press(mut w: ui.slab.Window<Msg>, mut s: Studio, id: str) -> bool {
     false
 }
 
-fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Time, std.sys.Clock } {
+fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Time, std.sys.Clock } {
     if args.len() == 0 { std.sys.Stdio.eprintln("Usage: baku-ui --session NAME | PROJECT_DIR [--session NAME] [--frame N] [--tab shot|audio|retakes|farm] [--scene] [--since REV] [--press ID,ID] [--gallery] [--screenshot OUT.png [--scale 2]]"); return 1 }
     let home = option(args, "--home", "${std.os.env("HOME") ?? "."}/.baku")
     let hex = option(args, "--hex-out", "")
@@ -45,8 +45,17 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, std.sys.Fs,
     let session = option(args, "--session", std.os.env("BAKU_SESSION") ?? "")
     let s = Studio { project, live: live(home, farm, session), scene: standalone || args.contains("--scene") }
     s.vp.worker = option(args,"--stream","scripts/scene-stream.py")
-    let gpu = engine.Monitor {}
-    let benchmark = args.contains("--orbit-bench")
+    let gpu = engine.Monitor { shared: engine.HAS_SCENE && !args.contains("--rgba") }
+    // Benchmark the full orbit loop, including context publication and UI submission.
+    let resize = args.contains("--resize-bench")
+    let benchmark = args.contains("--orbit-bench") || resize
+    if benchmark && (!s.scene || output != "" || session == "" || !engine.HAS_SCENE) {
+        std.sys.Stdio.eprintln("Scene benchmark requires an interactive Metal window and --session NAME.")
+        return 2
+    }
+    let submit_ns: Vec<u64> = []
+    let flush_ns: Vec<u64> = []
+    let failed = false
     let started = 0u64
     let measured = 0u64
     s.span = std.num.clamp(std.num.parse_u64(option(args, "--span", "432")) ?? 432u64, 1u64, s.project.total)
@@ -219,11 +228,16 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, std.sys.Fs,
             w.invalidate()
         }
         if engine.HAS_SCENE && s.vp.session != (if s.scene { s.live.session.clone() } else { "" }) {
+            sh.clear_external(SCENE_SLOT)
             connect(mut s,home)
             w.invalidate()
         }
-        if benchmark && s.vp.version > 0 {
-            if started == 0 { started = now }
+        let before_frame = s.vp.presented
+        let orbiting = benchmark && s.vp.version > 0
+        let begin = if orbiting { std.sys.Clock.now() } else { 0u64 }
+        if orbiting {
+            if resize { s.vp.max_width = [640u64,1280,961,1152][measured % 4] }
+            if measured == 20 { started = begin }
             s.vp.rig.drag(0.002,0.0,false)
             s.vp.dirty = true
             measured += 1
@@ -239,18 +253,38 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, std.sys.Fs,
         for i in 0..s.clock.digits.len() { if s.clock.digits[i].advance(dt) { rolling = true } }
         if rolling { w.invalidate() }
         let update = w.step_host(s, mut sh)
+        let flush_start = if orbiting { std.sys.Clock.now() } else { 0u64 }
         if !(update is .Idle) { let _ = sh.flush(w.slab.v.decl.bytes.view_of(), update, w.wants_frame()) }
-        if measured == 180 {
-            std.sys.Stdio.eprintln("180 camera frames: ${180000000000.0 / (std.sys.Clock.now()-started).to_f64()} fps")
-            break
+        if orbiting {
+            let end = std.sys.Clock.now()
+            if update is .Idle || s.vp.presented != before_frame + 1 {
+                std.sys.Stdio.eprintln("Missing scene frame $measured")
+                failed = true
+                break
+            }
+            if measured > 20 {
+                submit_ns.push(end-begin)
+                flush_ns.push(end-flush_start)
+            }
+            if measured == 260 {
+                submit_ns.sort()
+                flush_ns.sort()
+                let interval_ms = (end-started).to_f64() / 240000000.0
+                let fps = 1000.0 / interval_ms
+                let path = if gpu.shared { "IOSurface" } else { "RGBA" }
+                std.sys.Stdio.eprintln("$path resize=$resize frames=240 fps=$fps interval_ms=$interval_ms readback_bytes=${gpu.pixels.len()}")
+                std.sys.Stdio.eprintln("Frame to submit ms p50=${submit_ns[119].to_f64()/1e6} p95=${submit_ns[227].to_f64()/1e6}; flush ms p50=${flush_ns[119].to_f64()/1e6} p95=${flush_ns[227].to_f64()/1e6}")
+                break
+            }
         }
         iterations += 1
         if stop_after > 0 && iterations >= stop_after { break }
     }
     stop_stream(s.vp)
+    sh.clear_external(SCENE_SLOT)
     gpu.close()
     sh.close()
-    0u8
+    if failed || (benchmark && measured < 260) { 5u8 } else { 0u8 }
 }
 
 // The slab normally activates a focused button on Enter or Space. A destructive

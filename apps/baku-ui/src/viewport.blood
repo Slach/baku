@@ -2,6 +2,7 @@ namespace baku
 
 pub struct SceneView {
     packet: engine.Packet = engine.Packet {}, rig: engine.Rig = engine.Rig {}
+    max_width: u64 = 1280, presented: u64 = 0
     shading: u64 = 0, version: u64 = 0, dirty: bool = false
     surface: ViewportSurface = ViewportSurface {}, preview: ViewportSurface = ViewportSurface {}
     key: str = "", mailbox: str = "", session: str = "", worker: str = "scripts/scene-stream.py"
@@ -188,7 +189,26 @@ fn adopt_scene(mut s: Studio, move p: engine.Packet, lint: std.json.Value) {
     s.status = ""
 }
 
-fn update_scene(mut s: Studio, mut gpu: engine.Monitor, mut sh: ui.WindowShell) -> bool needs { engine.gpu.Dawn, std.sys.Fs, ui.WindowHost } {
+const SCENE_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 2 }
+
+// take_frame waits for Dawn's producer queue. Metal retains the surface on
+// success, including for in-flight draws. Always drop our owned reference.
+fn present_scene(s: Studio, mut gpu: engine.Monitor, mut sh: ui.WindowShell, w: u64, h: u64) -> bool
+    needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
+    let flagged = accused(s)
+    if !gpu.paint(s.vp.packet,s.vp.rig,s.vp.shading,s.object,flagged,w,h) { return false }
+    if engine.HAS_SCENE && gpu.shared {
+        if gpu.take_frame() is .Some(frame) {
+            let bound = sh.bind_external(SCENE_SLOT,.Surface,frame.raw,false)
+            frame.release()
+            if bound { return true }
+        }
+        if !gpu.fallback(w,h) || !gpu.paint(s.vp.packet,s.vp.rig,s.vp.shading,s.object,flagged,w,h) { return false }
+    }
+    sh.upload_external(SCENE_SLOT,gpu.pixels.view_of(),w,h,.Rgba8)
+}
+
+fn update_scene(mut s: Studio, mut gpu: engine.Monitor, mut sh: ui.WindowShell) -> bool needs { engine.gpu.Dawn, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost } {
     let box = s.vp.mailbox.clone()
     if !live_view(s) || box == "" { return false }
     let changed = false
@@ -243,11 +263,11 @@ fn update_scene(mut s: Studio, mut gpu: engine.Monitor, mut sh: ui.WindowShell) 
         let _ = try std.sys.Fs.remove("$box/preview")
     }
     if s.vp.dirty && s.vp.version > 0 {
-        let w = std.num.clamp((960.0*s.vp.packet.aspect).to_u64(),1u64,1280u64)
+        let w = std.num.clamp((960.0*s.vp.packet.aspect).to_u64(),1u64,s.vp.max_width)
         let h = std.num.clamp((w.to_f32()/s.vp.packet.aspect + 0.5).to_u64(),1u64,960u64)
-        let slot = ui.ExternalSlot { raw: 2 }
-        if gpu.paint(s.vp.packet,s.vp.rig,s.vp.shading,s.object,accused(s),w,h) && sh.upload_external(slot,gpu.pixels.view_of(),w,h,.Rgba8) {
-            s.vp.surface = ViewportSurface { image: ui.ImageId.external(slot), aspect: w.to_f32()/h.to_f32() }
+        if present_scene(s,mut gpu,mut sh,w,h) {
+            s.vp.presented += 1
+            s.vp.surface = ViewportSurface { image: ui.ImageId.external(SCENE_SLOT), aspect: w.to_f32()/h.to_f32() }
             if s.event == "" { s.event = "camera_pose" }
         } else { s.status = "3D frame failed" }
         s.vp.dirty = false

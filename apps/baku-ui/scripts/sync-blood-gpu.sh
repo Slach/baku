@@ -18,11 +18,14 @@ else
     echo 'Set BLOOD_GPU_REPO to a local checkout with engine dependencies installed.' >&2
     exit 1
   }
+  grep -q 'fn App.headless_iosurface(' "$repo/engine/src/app.blood" || {
+    echo 'Update the local engine checkout: headless IOSurface export is required.' >&2
+    exit 1
+  }
   cp -R "$repo/engine/"{src,gpu,third_party,package.blood} "$stage/"
   # Keep the codec author and license, omit checkout provenance from local staging.
   sed -E 's/ \([^()]*, MIT\)/ (MIT)/' "$stage/src/png.blood" >"$stage/png"
   mv "$stage/png" "$stage/src/png.blood"
-  patch -d "$stage" -p1 <scripts/blood-gpu.diff
   cp viewport/{metal,studio_shader}.blood "$stage/src/"
 fi
 cp viewport/packet.blood "$stage/src/"

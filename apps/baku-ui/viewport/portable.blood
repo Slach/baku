@@ -1,7 +1,12 @@
 namespace engine
 
 pub const HAS_SCENE: bool = false
-pub struct Monitor { pixels: Vec<u8> = [] }
+// The portable adapter never produces a native frame.
+pub struct NoFrame { raw: u64 = 0 }
+pub fn NoFrame.release(move frame: NoFrame) {}
+pub fn Monitor.take_frame(m: Monitor) -> Option<NoFrame> { .None }
+pub fn Monitor.fallback(mut m: Monitor, w: u64, h: u64) -> bool { false }
+pub struct Monitor { shared: bool = false, pixels: Vec<u8> = [] }
 pub fn Monitor.upload(mut m: Monitor, p: Packet, bytes: [u8]) -> bool needs { engine.gpu.Dawn } { false }
 pub fn Monitor.paint(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flagged: Vec<str>, w: u64, h: u64) -> bool needs { engine.gpu.Dawn } { false }
 pub fn Monitor.pick(m: Monitor, p: Packet, c: Rig, u: f32, v: f32) -> str { "" }

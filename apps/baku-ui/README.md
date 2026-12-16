@@ -47,9 +47,9 @@ For the dense-layout tests, optionally symlink a real film directory to
 Use Python 3.10+ with NumPy and a local engine checkout with its Dawn and SDL3
 dependencies already prepared. The sync script never fetches dependencies.
 It stages the engine, the app's `viewport/` adapter and the studio shader in
-ignored `deps/engine/`. The manifest patch removes an unused Stdio capability
-that Blood 0.0.4 refuses to delegate from this app. Re-sync after changing the
-adapter. Run these commands **from `apps/baku-ui`** after syncing the UI:
+ignored `deps/engine/`. Use an engine with `App.headless_iosurface` and
+Blood 0.0.4 support. Re-sync after updating the checkout or adapter. Run
+these commands **from `apps/baku-ui`** after syncing the UI:
 
 ```sh
 BLOOD_GPU_REPO="$HOME/work/blood-gpu" scripts/sync-blood-gpu.sh
@@ -85,10 +85,22 @@ project inventory on Linux and macOS.
   identical frames. Lint runs afterward; results belong to the corresponding
   geometry digest. **Refresh** requests another sample. The worker log lives
   under `~/.baku/viewport-<pid>-<clock>/log` while connected.
-- The renderer keeps its headless Dawn device and pipelines across edits.
-  `read_pixels` supplies RGBA to `upload_external` in slot 2, separate from
-  film plates (1) and Cycles (3). `--orbit-bench` measures 180 camera updates,
-  including readback, slot upload and UI submission, then exits.
+- On Metal, Dawn renders directly into a new IOSurface for each update.
+  `take_iosurface()` waits for the producer queue. `bind_external` retains
+  the completed surface in slot 2, and the viewer immediately releases its
+  own reference, even on bind failure. Replacing the slot lets in-flight
+  Metal work finish with the prior texture. Switching sessions or closing
+  the window clears the slot. Film plates (1) and Cycles (3) are separate.
+- If native sharing is unavailable, the viewer uses an ordinary headless
+  renderer with `read_pixels` and `upload_external`. A failed take or bind
+  migrates the resident mesh bank and redraws on this path. `--rgba` forces
+  the fallback for comparison.
+- Add `--orbit-bench` to an interactive session launch for 20 warmup frames
+  and 240 timed orbit frames, or `--resize-bench` to change the render
+  target size on each frame. Both print the active path, frame interval,
+  CPU time through UI submission and time in `flush` (p50/p95), then exit.
+  These timers measure submission, not when the display scans out a frame.
+  Expect `IOSurface` and `readback_bytes=0` on a sharing-capable device.
 - Haunt exposes `baku.viewport.3d`, `baku.viewport.shading.*`, and
   `baku.viewport.{gate,cycles,orbit,frame,all,reset,refresh}`. The Hex
   fragment includes `shading_mode`, `camera_gate`, `camera_pose`, scene
