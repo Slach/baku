@@ -1,6 +1,7 @@
 //! Ordered stereo inserts, before the cue fader or the master loudness pass.
 //! Coefficients are block-local; only the delay elements cross a cache boundary.
 mod spectral;
+pub(crate) use spectral::LOOKAHEAD;
 #[cfg(test)]
 mod tests;
 
@@ -134,6 +135,12 @@ pub enum Fx {
     },
 }
 
+impl Fx {
+    pub(crate) fn looks_ahead(&self) -> bool {
+        matches!(self, Fx::Denoise { strength, .. } if *strength > 0.)
+    }
+}
+
 pub(crate) fn validate(fx: &[Fx]) -> Result<()> {
     use Fx::*;
     let frequency = |hz: f32| (1.0..=23999.).contains(&hz);
@@ -150,7 +157,12 @@ pub(crate) fn validate(fx: &[Fx]) -> Result<()> {
     for (i, &effect) in fx.iter().enumerate() {
         let valid = match effect {
             Highpass { hz, order, q } | Lowpass { hz, order, q } => {
-                frequency(hz) && matches!(order, 2 | 4) && q.is_none_or(quality)
+                frequency(hz)
+                    && match order {
+                        2 => q.is_none_or(quality),
+                        4 => q.is_none(),
+                        _ => false,
+                    }
             }
             Bandpass { hz, q } => frequency(hz) && quality(q),
             Notch { hz, q, harmonics } => {
@@ -240,7 +252,6 @@ pub(crate) struct Chain {
 struct Memory {
     z: [[u64; 2]; 2],
     level: u64,
-    release: u64,
     reduction: u64,
     held: u32,
     open: bool,
@@ -393,20 +404,15 @@ impl Dynamics {
             _ => unreachable!(),
         };
         let previous = f64::from_bits(m.reduction);
-        let reduction = if matches!(self.effect, Gate { .. }) {
-            let c = if target < previous {
-                self.attack
-            } else {
-                self.release
-            };
-            target + c * (previous - target)
+        // Branch on the reduction actually reached, not an instantaneous
+        // latch ahead of the attack. For a gate, attack opens the gain.
+        let attacking = if matches!(self.effect, Gate { .. }) {
+            target < previous
         } else {
-            // Decoupled log-domain release follower, then attack integrator.
-            let release =
-                target.max(self.release * f64::from_bits(m.release) + (1. - self.release) * target);
-            m.release = normal(release).to_bits();
-            release + self.attack * (previous - release)
+            target > previous
         };
+        let c = if attacking { self.attack } else { self.release };
+        let reduction = target + c * (previous - target);
         m.reduction = normal(reduction).to_bits();
         let gain = linear(makeup - reduction);
         if let Some([l, r]) = band {
@@ -496,6 +502,11 @@ fn tick(stages: &[Stage], memory: &mut [Memory], mut x: [f64; 2]) -> [f64; 2] {
     x
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Chain {
     pub(crate) fn render(
         &mut self,
@@ -503,15 +514,33 @@ impl Chain {
         len: usize,
         read: impl Fn(usize) -> Option<[f64; 2]>,
     ) -> Result<Vec<[f64; 2]>> {
+        #[cfg(test)]
+        RENDERS.with(|n| n.set(n.get() + 1));
         validate(fx)?;
-        let split = fx
-            .iter()
-            .position(|f| matches!(f,Fx::Denoise{strength,..} if *strength>0.))
-            .unwrap_or(fx.len());
+        let split = fx.iter().position(Fx::looks_ahead).unwrap_or(fx.len());
         let before = compile(&fx[..split]);
         let after = compile(&fx[split..]);
-        self.stages
-            .resize(before.len() + after.len(), Memory::default());
+        if self.stages.is_empty() {
+            self.stages = before
+                .iter()
+                .chain(&after)
+                .map(|stage| {
+                    let mut m = Memory::default();
+                    if let Stage::Dynamics(Dynamics {
+                        effect: Fx::Gate { floor_db, .. },
+                        ..
+                    }) = stage
+                    {
+                        m.reduction = (-f64::from(*floor_db)).to_bits();
+                    }
+                    m
+                })
+                .collect();
+        }
+        ensure!(
+            self.stages.len() == before.len() + after.len(),
+            "incompatible insert checkpoint"
+        );
         let (pre, post) = self.stages.split_at_mut(before.len());
         let source = |i| read(i).map_or([0.; 2], |x| tick(&before, pre, x));
         let mut output: Vec<_> = if let Some(&Fx::Denoise {

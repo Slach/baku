@@ -57,6 +57,8 @@ fn checkpoint(state: &MixState) -> Checkpoint {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Envelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    master: Option<crate::dsp::Chain>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     fx: BTreeMap<String, crate::dsp::Chain>,
     detectors: BTreeMap<String, mix::Detector>,
@@ -180,6 +182,51 @@ pub(crate) fn decode_with_channels(bytes: &[u8]) -> Result<(Vec<f32>, usize)> {
     Ok((stereo, usize::from(spec.channels)))
 }
 
+// Cache the calibration-independent print. Keep the end checkpoint with
+// each block so a partial eviction can resume below a warm prefix, even
+// when the STFT has read into the next block.
+fn master_inserts(
+    project: &Project,
+    pcm: &mut [f32],
+    blocks: &[String],
+    fx: &[crate::dsp::Fx],
+) -> Result<()> {
+    let recipe = key("master-inserts:v1", &(blocks, fx))?;
+    let mut chain = crate::dsp::Chain::default();
+    let frames = pcm.as_chunks_mut::<2>().0;
+    for (i, start) in (0..frames.len()).step_by(BLOCK).enumerate() {
+        let id = key("master-insert-block:v1", &(&recipe, i))?;
+        let rest = &mut frames[start..];
+        let len = BLOCK.min(rest.len());
+        let cached = cache::cached(&project.state, &id, || {
+            let result = chain.render(fx, len, |offset| {
+                rest.get(offset).map(|pair| pair.map(f64::from))
+            })?;
+            Ok(Block {
+                samples: result.into_iter().flatten().map(|x| x as f32).collect(),
+                envelope: Some(Envelope {
+                    master: Some(std::mem::take(&mut chain)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        })?;
+        let block = cached.value;
+        ensure!(
+            block.samples.len() == len * 2,
+            "invalid master insert block length"
+        );
+        chain = block
+            .envelope
+            .and_then(|e| e.master)
+            .context("missing master insert checkpoint")?;
+        rest[..len]
+            .as_flattened_mut()
+            .copy_from_slice(&block.samples);
+    }
+    Ok(())
+}
+
 pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) -> Result<Sound> {
     let n = usize::try_from(t.samples()?)?;
     let mut media = BTreeMap::new();
@@ -218,11 +265,18 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
             .fx
             .retain(|id, _| active.iter().any(|s| !s.fx.is_empty() && &s.id == id));
         let id = if active.iter().any(|s| !s.fx.is_empty()) {
+            // A picture edit can expose new samples ahead of a denoiser,
+            // even if this block's duration and active cues didn't change.
+            let edge = active
+                .iter()
+                .any(|s| s.fx.iter().any(crate::dsp::Fx::looks_ahead))
+                .then(|| n.min(start as usize + len + crate::dsp::LOOKAHEAD));
             key(
-                "pcm48.stereo:fx1",
+                "pcm48.stereo:fx2",
                 &(
                     start,
                     len,
+                    edge,
                     &active,
                     checkpoint(&state),
                     &state.detectors,
@@ -257,6 +311,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
                 |s| media.get(&s.sha256).map(Vec::as_slice),
                 start,
                 len,
+                n as u64,
                 &mut state,
             )?;
             Ok(Block {
@@ -266,6 +321,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
                     || !state.detectors.is_empty()
                     || b.duck_events > 0)
                     .then(|| Envelope {
+                        master: None,
                         fx: std::mem::take(&mut state.fx),
                         events: b.duck_events,
                         detectors: std::mem::take(&mut state.detectors),
@@ -295,11 +351,19 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
             .map(|(k, x)| (k, f64::from_bits(x)))
             .collect();
     }
+    if !t.mastering.fx.is_empty() {
+        master_inserts(project, &mut pcm, &blocks, &t.mastering.fx)?;
+    }
     let print = master::process(&mut pcm, &t.mastering, calibration)?;
     // A time-varying gain cannot be reconstructed by multiplying a seek
     // range by a scalar. Pin the actual mastered blocks for random reads.
     if t.mastering.limiter() || !t.mastering.fx.is_empty() {
-        let recipe = key("master48:v1", &(&blocks, &t.mastering, calibration))?;
+        let domain = if t.mastering.fx.is_empty() {
+            "master48:v1"
+        } else {
+            "master48:fx2"
+        };
+        let recipe = key(domain, &(&blocks, &t.mastering, calibration))?;
         for (i, samples) in pcm.chunks(2 * BLOCK).enumerate() {
             let id = key("master-block:v1", &(&recipe, i))?;
             let block = cache::cached(&project.state, &id, || {
@@ -315,16 +379,30 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
     let [n_gain, d_gain] = t.mastering.gain_ratio;
     let master = n_gain as f32 / d_gain as f32;
     let reduction_db = print.reduction_db;
-    let id = key(
-        "aac-lc.192k:v1",
-        &(
-            codec::identity()?,
-            n,
-            &blocks,
-            master.to_bits(),
-            reduction_db.to_bits(),
-        ),
-    )?;
+    let print_key = (
+        codec::identity()?,
+        n,
+        &blocks,
+        master.to_bits(),
+        reduction_db.to_bits(),
+    );
+    let mut inserts: Vec<_> = t
+        .stems
+        .iter()
+        .filter(|s| !s.fx.is_empty() && mix::active(s, 0, n))
+        .map(|s| (&s.id, &s.fx))
+        .collect();
+    inserts.sort_unstable_by_key(|(id, _)| *id);
+    // Legacy digests may describe untrimmed samples, while master FX
+    // digests always describe the final PCM. Never share those namespaces.
+    let id = if inserts.is_empty() && t.mastering.fx.is_empty() {
+        key("aac-lc.192k:v1", &print_key)?
+    } else {
+        key(
+            "aac-lc.192k:fx2",
+            &(print_key, &t.mastering, calibration, inserts),
+        )?
+    };
     let aac = cache::cached(&project.state, &id, || codec::audio(&pcm))?;
     let proof = SoundProof {
         mastering: t.mastering.clone(),
@@ -394,5 +472,133 @@ impl AudioSource {
             pos += count;
         }
         Ok(dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn fixture(
+        root: &std::path::Path,
+        samples: usize,
+        signal: impl Fn(usize) -> i16,
+    ) -> Result<Project> {
+        let p = Project::open(root)?;
+        let mut wav = hound::WavWriter::create(
+            root.join("input.wav"),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48000,
+                bits_per_sample: 16,
+                sample_format: SampleFormat::Int,
+            },
+        )?;
+        for i in 0..samples {
+            wav.write_sample(signal(i))?;
+        }
+        wav.finalize()?;
+        p.init(serde_json::from_value(json!({
+            "schema":"baku.edit/1","rate":[24,1],"canvas":[64,64],
+            "shots":{"a":{"pick":"v","takes":{"v":{"available":[0,30],"source":{"kind":"solid","rgb":[80,90,100]}}}}},
+            "clips":[{"id":"a","shot":"a","at":[0,12]}],
+            "stems":[{"id":"vo","source":"input.wav"}],
+            "mastering":{"gain_ratio":[1,2]}
+        }))?)?;
+        Ok(p)
+    }
+
+    #[test]
+    #[ignore = "requires bundled edit SDK"]
+    fn review_raw_and_mastered_blocks_cannot_alias_aac() -> Result<()> {
+        let warm = tempfile::tempdir()?;
+        let cold = tempfile::tempdir()?;
+        let square = |i: usize| {
+            if (i / 24).is_multiple_of(2) {
+                4096
+            } else {
+                -4096
+            }
+        };
+        let a = fixture(warm.path(), BLOCK, square)?;
+        let b = fixture(cold.path(), BLOCK, square)?;
+        let raw = a.build(None)?;
+        let ops = json!([{"op":"mastering.set","mastering":{"gain_ratio":[1,2],"fx":[
+            {"kind":"compressor","threshold_db":-20,"ratio":1,"attack_ms":1,"release_ms":1,"makeup_db":6.0206}
+        ]}}]);
+        for p in [&a, &b] {
+            p.apply(0, "master", serde_json::from_value(ops.clone())?)?;
+        }
+        let edited = a.build(None)?;
+        let reference = b.build(None)?;
+        assert_eq!(raw.sound.blocks, edited.sound.blocks);
+        assert_ne!(raw.sound.aac, edited.sound.aac);
+        assert_eq!(edited.sound.aac, reference.sound.aac);
+        assert_eq!(
+            edited.movies[0].qa.decoded_sound.rms_dbfs,
+            reference.movies[0].qa.decoded_sound.rms_dbfs
+        );
+        assert_eq!(a.audio_source(None)?.read(0, 1)?, [0.125; 2]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires bundled edit SDK"]
+    fn review_parameter_only_insert_edit_invalidates_aac() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = fixture(dir.path(), BLOCK, |_| 4096)?;
+        let mut t = p.snapshot()?;
+        for floor in [-24, -36] {
+            t.stems[0].fx =
+                serde_json::from_value(json!([{"kind":"denoise","strength":0,"floor_db":floor}]))?;
+            assert!(render(&p, &t, Calibration::default())?.encoded);
+            assert!(!render(&p, &t, Calibration::default())?.encoded);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires bundled edit SDK"]
+    fn review_master_fx_runs_once_across_calibration_retries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = fixture(dir.path(), BLOCK * 2, |i| {
+            if i % 48 < 24 { 4096 } else { -4096 }
+        })?;
+        let mut t = p.snapshot()?;
+        t.clips[0].at[1] = 24;
+        t.mastering =
+            serde_json::from_value(json!({"true_peak_dbtp":-1.5,"fx":[{"kind":"denoise"}]}))?;
+        let mut cal = Calibration::default();
+        crate::dsp::RENDERS.set(0);
+        let mut meter = render(&p, &t, cal)?.proof.meter;
+        let calls = crate::dsp::RENDERS.get();
+        assert!(calls > 0);
+        meter.true_peak_dbtp = Some(0.);
+        assert!(cal.adjust(&meter, &t.mastering)?);
+        render(&p, &t, cal)?;
+        assert_eq!(crate::dsp::RENDERS.get(), calls);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires bundled edit SDK"]
+    fn review_picture_end_bounds_lookahead_and_invalidates_padding() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = fixture(dir.path(), 24401, |i| {
+            if i == 24000 || i == 24400 { 16384 } else { 0 }
+        })?;
+        p.apply(0,"fx",serde_json::from_value(json!([{"op":"stem.set","stem":{"id":"vo","source":"input.wav","fx":[{"kind":"denoise","strength":1}]}}]))?)?;
+        let mut t = p.snapshot()?;
+        let short = render(&p, &t, Calibration::default())?;
+        assert!(short.pcm.iter().all(|x| *x == 0.));
+        let path = dir.path().join("out");
+        p.export_take(&path, None)?;
+        let mut wav = WavReader::open(path.join("stem-0.wav"))?;
+        assert!(wav.samples::<i32>().all(|x| x.unwrap() == 0));
+        t.clips[0].at[1] = 13;
+        let extended = render(&p, &t, Calibration::default())?;
+        assert_ne!(short.proof.pcm_keys[0], extended.proof.pcm_keys[0]);
+        assert!(extended.pcm[48000] > 0.1);
+        Ok(())
     }
 }

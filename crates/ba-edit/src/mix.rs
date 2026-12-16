@@ -412,6 +412,7 @@ pub fn mix_block(
         |s| media.get(&s.id).map(Vec::as_slice),
         start,
         len,
+        u64::MAX,
         state,
     )
 }
@@ -421,9 +422,10 @@ pub(crate) fn mix_with<'a>(
     media: impl Fn(&Stem) -> Option<&'a [f32]>,
     start: u64,
     len: usize,
+    end: u64,
     state: &mut MixState,
 ) -> Result<MixBlock> {
-    mix_tapped(stems, media, start, len, state, |_, _, _| Ok(()))
+    mix_tapped(stems, media, start, len, end, state, |_, _, _| Ok(()))
 }
 
 // Observe each post-fader stereo pair before summation. Detectors still see
@@ -433,6 +435,7 @@ pub(crate) fn mix_tapped<'a>(
     media: impl Fn(&Stem) -> Option<&'a [f32]>,
     start: u64,
     len: usize,
+    end: u64,
     state: &mut MixState,
     mut tap: impl FnMut(&Stem, u64, [f64; 2]) -> Result<()>,
 ) -> Result<MixBlock> {
@@ -464,7 +467,7 @@ pub(crate) fn mix_tapped<'a>(
                 (to - from) as usize,
                 |i| {
                     let t = from.checked_add(i as u64)?;
-                    if t as i128 >= s.at as i128 + s.samples as i128 {
+                    if t >= end || t as i128 >= s.at as i128 + s.samples as i128 {
                         return None;
                     }
                     let (l, r) = source_sample(buf, s, t);
@@ -574,6 +577,10 @@ pub(crate) fn mix_tapped<'a>(
     state
         .fx
         .retain(|id, _| order.iter().any(|s| !s.fx.is_empty() && &s.id == id));
+    ensure!(
+        acc.iter().all(|x| x.abs() <= f64::from(f32::MAX)),
+        "post-fader mix overflow"
+    );
     Ok(MixBlock {
         duck_events,
         pcm: acc.into_iter().map(|x| x as f32).collect(),

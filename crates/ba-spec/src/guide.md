@@ -280,13 +280,13 @@ edit
   Native film mix (ba edit help mix). Use ba edit alone, including inspection. No Python, ffprobe, external mixer or manual project-file edits.
   NEVER rm -rf an existing ba edit project between retakes. Keep project.json, history and caches.
   For WAV length and levels: ba edit get --project reel --args '{"wav":"music.wav"}'
-  WAV get also reports clipped_samples (|x| ≥ .999), clipped_runs per channel, dc_offset (largest absolute channel mean, signed), noise_floor_p10_dbfs and estimated_snr_db (P90−P10 of 50 ms RMS, including last partial frame; silence/undefined = null). Use "analyze":false for levels only.
-  bands_dbfs edges: 40/160/300/3000/8000 Hz. hum_peaks: strongest 30–1000 Hz Welch peaks (Hz, main-lobe RMS dBFS, prominence ≥8 dB over local median). warnings are advisory: speech and music can also produce peaks; compare before cutting.
-  Optional ordered fx on stem.set (after source mapping, before trim/duck/pan; duck keys stay dry) or mastering.set (after sum, before mastering). Blood Motion prints stem fx only. Max 16 inserts per chain, one denoise.
+  WAV get also reports clipped_samples (|x| ≥ .999), clipped_runs per channel, dc_offset (largest absolute channel mean, signed), noise_floor_p10_dbfs and estimated_snr_db (P90−P10 of 50 ms RMS, ignore a tail under 25 ms after a full frame; silence/undefined = null). Use "analyze":false for levels only.
+  bands_dbfs edges: 40/160/300/3000/8000 Hz. hum_peaks: strongest 30–1000 Hz DC-removed Blackman-Harris Welch peaks (Hz, main-lobe RMS dBFS, prominence ≥8 dB over local median). warnings are advisory: speech and music can also produce peaks; compare before cutting.
+  Optional ordered fx on stem.set (after source mapping, before trim/duck/pan; duck keys stay dry) or mastering.set (after sum, before mastering). ba edit export --out prints stem fx only. Max 16 inserts per chain, one denoise.
   Example stem field: "fx":[{"kind":"highpass","hz":80,"order":4},{"kind":"notch","hz":60,"q":24,"harmonics":3},{"kind":"denoise","strength":0.6}]
-  kind highpass/lowpass: hz 1..23999, order 2 (default) or 4 Butterworth; optional q overrides each section. bandpass/notch: hz, q 0.1..100; notch harmonics 1..6 including fundamental, all below 24 kHz. peaking/low_shelf/high_shelf: hz, q, gain_db ±24.
+  kind highpass/lowpass: hz 1..23999, order 2 (default) or 4 Butterworth; optional q for order 2 only. bandpass/notch: hz, q 0.1..100; notch harmonics 1..6 including fundamental, all below 24 kHz. peaking/low_shelf/high_shelf: hz, q, gain_db ±24.
   gate/compressor/deesser: threshold_db -120..0, ratio 1..100, attack_ms and release_ms 0.01..10000. Linked stereo. Gate also needs floor_db -120..0, hold_ms 0..10000, hysteresis_db 0..36. Compressor options: detector rms (default) or peak, knee_db 0..48 and makeup_db ±24 (both default 0). Deesser needs max_reduction_db 0..60, defaults hz 6500, q 2.
-  soft_clip: drive_db ±24 and ceiling_db -60..0 (both default 0). denoise: mode spectral, strength 0..1 (0.8), floor_db -80..0 (-24). Adaptive noise tracking works best with room tone at the start; use a notch for steady hum.
+  soft_clip: drive_db ±24 and ceiling_db -60..0 (both default 0). denoise: mode spectral, strength 0..1 (0.8), floor_db -80..0 (-24). Adaptive noise tracking waits for diffuse audio before learning a noise floor; use a notch for steady hum.
   For all pinned cues and mastering settings: ba edit get --project reel --args '{"mix":true}'
   Read ba edit get --project reel (current revision, shots, source handles); apply only changes at that revision with a fresh --id, then build and verify. Don't reconform a multistem timeline.
   Example: existing 2-second picture at revision 1; put 48 kHz mono/stereo WAVs in reel/ (music ≥2 s).

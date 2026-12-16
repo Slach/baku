@@ -399,3 +399,185 @@ fn strict_insert_validation() {
     assert!(serde_json::from_str::<Fx>(r#"{"kind":"gate","hz":50}"#).is_err());
     assert!(serde_json::from_str::<Fx>(r#"{"kind":"lowpass","hz":50,"typo":1}"#).is_err());
 }
+
+#[test]
+fn review_compressor_does_not_latch_a_click() {
+    let c = Compressor {
+        threshold_db: -20.,
+        ratio: 4.,
+        knee_db: 0.,
+        attack_ms: 50.,
+        release_ms: 500.,
+        makeup_db: 0.,
+        detector: Detector::Peak,
+    };
+    let y = render(&[c], 12000, |i| if i < 48 { 0.398 } else { 0.0891 });
+    let loss = |i: usize| -20. * (y[i] / 0.0891).log10();
+    assert!(loss(6143) < 1.2, "{} dB after click", loss(6143));
+    assert!((800..11999).all(|i| loss(i) >= loss(i + 1)));
+}
+
+#[test]
+fn review_deesser_releases_after_sibilant_tick() {
+    let fx = Deesser {
+        hz: 7000.,
+        q: 2.,
+        threshold_db: -20.,
+        ratio: 6.,
+        max_reduction_db: 18.,
+        attack_ms: 50.,
+        release_ms: 500.,
+    };
+    let mut chain = Chain::default();
+    let mut losses = vec![];
+    for block in 0..15 {
+        chain
+            .render(&[fx], 480, |i| {
+                let t = block * 480 + i;
+                Some([sine(t, 7000.) * if t < 48 { 1. } else { 0.01 }; 2])
+            })
+            .unwrap();
+        losses.push(f64::from_bits(chain.stages[0].reduction));
+    }
+    assert!(losses[2..].windows(2).all(|p| p[0] >= p[1]), "{losses:?}");
+}
+
+#[test]
+fn review_gate_is_closed_from_first_sample_and_on_reentry() {
+    let fx = Gate {
+        threshold_db: -30.,
+        ratio: 4.,
+        floor_db: -40.,
+        attack_ms: 2.,
+        hold_ms: 10.,
+        release_ms: 200.,
+        hysteresis_db: 6.,
+    };
+    let stems = [Stem {
+        id: "room".into(),
+        samples: 1000,
+        fx: vec![fx],
+        ..Default::default()
+    }];
+    let media = BTreeMap::from([("room".into(), vec![0.0056234; 2000])]);
+    let mut state = MixState::default();
+    for _ in 0..2 {
+        let y = mix_block(&stems, &media, 0, 1000, &mut state).unwrap();
+        assert!(
+            y.pcm.iter().all(|x| (*x - 0.000056234).abs() < 1e-10),
+            "{}",
+            y.pcm[0]
+        );
+        mix_block(&stems, &media, 1000, 1, &mut state).unwrap();
+    }
+}
+
+#[test]
+fn review_fourth_order_rejects_duplicate_resonance() {
+    for kind in ["highpass", "lowpass"] {
+        let fx: Fx =
+            serde_json::from_value(serde_json::json!({"kind":kind,"order":4,"hz":1000,"q":100}))
+                .unwrap();
+        assert!(validate(&[fx]).is_err());
+    }
+}
+
+#[test]
+fn review_post_fader_overflow_is_rejected() {
+    let stem = Stem {
+        id: "loud".into(),
+        samples: 1,
+        gain_ratio: [64, 1],
+        gain_db: 36.,
+        fx: vec![Peaking {
+            hz: 1000.,
+            q: 1.,
+            gain_db: 0.,
+        }],
+        ..Default::default()
+    };
+    let media = BTreeMap::from([("loud".into(), vec![f32::MAX / 4.; 2])]);
+    assert!(mix_block(&[stem], &media, 0, 1, &mut MixState::default()).is_err());
+}
+
+#[test]
+fn review_digital_lead_in_does_not_disable_noise_tracking() {
+    let mut seed = 123u32;
+    let noise: Vec<_> = (0..72000)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            f64::from(seed as i32) / 214748364800.
+        })
+        .collect();
+    for lead in [24000, 512, 2048] {
+        let y = render(&[denoise()], lead + noise.len(), |i| {
+            if i < lead { 0. } else { noise[i - lead] }
+        });
+        let energy = |x: &[f64]| x[24000..].iter().map(|v| v * v).sum::<f64>();
+        let attenuation = 10. * (energy(&noise) / energy(&y[lead..])).log10();
+        assert!(attenuation > 10., "lead {lead}: {attenuation} dB");
+        let mut chain = Chain::default();
+        for (block, expected) in y.chunks(24000).enumerate() {
+            let split = chain
+                .render(&[denoise()], expected.len(), |i| {
+                    let t = block * 24000 + i;
+                    if t < lead {
+                        Some([0.; 2])
+                    } else {
+                        noise.get(t - lead).map(|&v| [v; 2])
+                    }
+                })
+                .unwrap();
+            assert!(
+                split
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a[0].to_bits() == b.to_bits())
+            );
+            chain = serde_json::from_slice(&serde_json::to_vec(&chain).unwrap()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn review_silent_history_preserves_isolated_impact() {
+    for first in [0., 2f64.powi(-23)] {
+        let y = render(&[denoise()], 2049, |i| match i {
+            0 => first,
+            2048 => 0.5,
+            _ => 0.,
+        });
+        assert!((y[2048] - 0.5).abs() < 0.005, "{first}: {}", y[2048]);
+    }
+}
+
+fn voiced_gain(lead: usize, duration: usize, voice: impl Fn(usize) -> f64) -> f64 {
+    let y = render(&[denoise()], lead + duration, |i| {
+        if i < lead { 0. } else { voice(i - lead) }
+    });
+    let input = (0..duration).map(|i| voice(i).powi(2)).sum::<f64>();
+    10. * (y[lead..].iter().map(|x| x * x).sum::<f64>() / input).log10()
+}
+
+#[test]
+fn review_voice_after_digital_silence_keeps_attack() {
+    let gain = voiced_gain(9728, 512, |i| 0.5 * sine(i, 1968.75));
+    assert!(gain.abs() < 0.25, "{gain} dB");
+}
+
+#[test]
+fn review_cold_start_does_not_learn_sustained_vowel() {
+    let gain = voiced_gain(0, 144000, |i| 0.5 * sine(i, 1968.75));
+    assert!(gain.abs() < 0.25, "{gain} dB");
+}
+
+#[test]
+fn review_trimmed_syllable_keeps_first_120_ms() {
+    let gain = voiced_gain(0, 5760, |i| {
+        (1..=12)
+            .map(|k| 0.16 * sine(i, 150. * k as f64) / k as f64)
+            .sum::<f64>()
+            * (TAU * 2. * i as f64 / RATE).cos()
+    });
+    assert!(gain.abs() < 1., "{gain} dB");
+}

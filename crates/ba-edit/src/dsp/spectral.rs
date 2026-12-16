@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 
 const N: usize = 2048;
 const HOP: usize = N / 4;
+pub(crate) const LOOKAHEAD: usize = N - 1;
 const OVERLAP: usize = N - HOP;
 const BINS: usize = N / 2 + 1;
 const EPS: f64 = 1e-24;
@@ -18,6 +19,8 @@ pub(super) struct Spectral {
     pending: Vec<[u64; 2]>,
     bins: Vec<Bin>,
     hops: usize,
+    #[serde(default)]
+    active: usize,
 }
 
 // Store IEEE bits, including the decision-directed prior, across cache hits.
@@ -38,11 +41,6 @@ struct Minimum {
 
 impl Minimum {
     fn update(&mut self, power: f64, age: usize) -> f64 {
-        let age = if f64::from_bits(self.smoothed) < EPS {
-            0
-        } else {
-            age
-        };
         let smooth = if age == 0 {
             power
         } else {
@@ -151,35 +149,25 @@ impl Spectral {
                 }
                 forward.process_with_scratch(data, &mut scratch);
             }
-            // Correct startup power for zero extension at the left edge.
+            let lead = if self.active < 3 {
+                self.input
+                    .iter()
+                    .take_while(|pair| pair.iter().all(|&x| f64::from_bits(x).abs() < 1e-15))
+                    .count()
+            } else {
+                0
+            };
+            // Normalize by the window support since actual signal entry,
+            // not the global hop clock (which includes any digital silence).
             let scale = 0.5 * (N as f64 / 4.)
-                / window[N.saturating_sub(offset)..]
+                / window[lead.min(OVERLAP)..]
                     .iter()
                     .map(|w| w * w)
                     .sum::<f64>();
             let power: [f64; BINS] = std::array::from_fn(|k| {
                 scale * (channels[0][k].norm_sqr() + channels[1][k].norm_sqr())
             });
-            let mut quiet = [false; BINS];
-            for (k, b) in self.bins.iter_mut().enumerate() {
-                quiet[k] = b.first.update(smooth(&power, k), self.hops) < 3.;
-            }
-            let mut gains = [0.; BINS];
-            for (k, b) in self.bins.iter_mut().enumerate() {
-                let (mut sum, mut count) = (0., 0.);
-                for j in k.saturating_sub(1)..=(k + 1).min(BINS - 1) {
-                    if quiet[j] {
-                        sum += power[j];
-                        count += 1.;
-                    }
-                }
-                let background = if count > 0. {
-                    sum / count
-                } else {
-                    smooth(&power, k)
-                };
-                gains[k] = b.gain(power[k], background, self.hops, floor);
-            }
+            let gains = self.mask(&power, lead, floor);
             for (c, data) in channels.iter_mut().enumerate() {
                 for (i, v) in data.iter_mut().enumerate() {
                     let k = i.min(N - i);
@@ -206,6 +194,56 @@ impl Spectral {
             self.sum[OVERLAP..].fill([0; 2]);
         }
         output
+    }
+
+    fn mask(&mut self, power: &[f64; BINS], lead: usize, floor: f64) -> [f64; BINS] {
+        let total = power.iter().sum::<f64>();
+        if total < EPS {
+            self.active = 0;
+            return [1.; BINS];
+        }
+        if self.active == 0 {
+            // Bootstrap only on diffuse audio. A partial hop, isolated
+            // transient or tonal attack is not a noise profile. Flatness is
+            // geometric/arithmetical mean power; use crest for flat impulses.
+            let mean = total / BINS as f64;
+            let flatness =
+                (power.iter().map(|&p| p.max(EPS).ln()).sum::<f64>() / BINS as f64).exp() / mean;
+            let mut peak = 0f64;
+            let mut energy = 0.;
+            for pair in &self.input[lead..] {
+                let p = pair.iter().map(|&v| f64::from_bits(v).powi(2)).sum::<f64>();
+                peak = peak.max(p);
+                energy += p;
+            }
+            if lead > OVERLAP || flatness < 0.12 || peak * (N - lead) as f64 > 64. * energy {
+                return [1.; BINS];
+            }
+            self.bins.fill(Bin::default());
+        }
+        let age = self.active;
+        self.active += 1;
+        let mut quiet = [false; BINS];
+        for (k, b) in self.bins.iter_mut().enumerate() {
+            quiet[k] = b.first.update(smooth(power, k), age) < 3.;
+        }
+        let mut gains = [0.; BINS];
+        for (k, b) in self.bins.iter_mut().enumerate() {
+            let (mut sum, mut count) = (0., 0.);
+            for j in k.saturating_sub(1)..=(k + 1).min(BINS - 1) {
+                if quiet[j] {
+                    sum += power[j];
+                    count += 1.;
+                }
+            }
+            let background = if count > 0. {
+                sum / count
+            } else {
+                smooth(power, k)
+            };
+            gains[k] = b.gain(power[k], background, age, floor);
+        }
+        gains
     }
 }
 

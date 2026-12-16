@@ -6,32 +6,39 @@ use std::f64::consts::TAU;
 
 const FFT: usize = 32768;
 const WINDOW: usize = FFT / 2;
-const HOP: usize = WINDOW / 2;
+const HOP: usize = WINDOW / 4;
 const HZ: f64 = 48000. / FFT as f64;
 
 fn db(power: f64) -> Option<f64> {
     (power > 0.).then(|| 10. * power.log10())
 }
 
-// Hann, 50% overlap, 2x zero padding. Include partial windows centred
-// outside the recording, normalizing by the actual sum of window squares.
-fn welch(pcm: &[f32], channels: usize) -> Vec<f64> {
+// Full four-term Blackman-Harris windows suppress the sidelobes of
+// steady tones. Taper both ends, shortening the window for short WAVs;
+// distribute the starts evenly so the final window ends at the cut.
+fn welch(pcm: &[f32], means: &[f64]) -> Vec<f64> {
     let frames = pcm.len() / 2;
+    let len = frames.min(WINDOW);
     let fft = Radix4::new(FFT, FftDirection::Forward);
     let mut data = vec![Complex64::default(); FFT];
     let mut scratch = vec![Complex64::default(); fft.get_inplace_scratch_len()];
-    let window: Vec<_> = (0..WINDOW)
-        .map(|i| 0.5 - 0.5 * (TAU * i as f64 / WINDOW as f64).cos())
+    let window: Vec<_> = (0..len)
+        .map(|i| {
+            let phase = TAU * (i as f64 + 0.5) / len as f64;
+            0.35875 - 0.48829 * phase.cos() + 0.14128 * (2. * phase).cos()
+                - 0.01168 * (3. * phase).cos()
+        })
         .collect();
     let mut power = vec![0.; FFT / 2 + 1];
-    let mut norm = 0.;
-    for center in (0..frames + HOP).step_by(HOP) {
-        for c in 0..channels {
+    let span = frames - len;
+    let steps = span.div_ceil(HOP);
+    let norm = window.iter().map(|v| v * v).sum::<f64>() * ((steps + 1) * means.len()) as f64;
+    for step in 0..=steps {
+        let start = span * step / steps.max(1);
+        for (c, mean) in means.iter().enumerate() {
             data.fill(Complex64::default());
-            for i in center.saturating_sub(HOP)..frames.min(center + HOP) {
-                let k = i + HOP - center;
-                data[k].re = f64::from(pcm[i * 2 + c]) * window[k];
-                norm += window[k] * window[k];
+            for (i, &w) in window.iter().enumerate() {
+                data[i].re = (f64::from(pcm[2 * (start + i) + c]) - mean) * w;
             }
             fft.process_with_scratch(&mut data, &mut scratch);
             for (p, x) in power.iter_mut().zip(&data) {
@@ -47,28 +54,46 @@ fn welch(pcm: &[f32], channels: usize) -> Vec<f64> {
     power
 }
 
-fn peaks(power: &[f64]) -> Vec<Value> {
+fn peaks(power: &[f64], support: usize) -> Vec<Value> {
+    // First null is four native bins out. Zero padding increases the
+    // number of bins under the peak, not the resolving power of the WAV.
+    let radius = (4 * FFT).div_ceil(support);
     let mut peaks = vec![];
     for k in 2..power.len() - 1 {
         let hz = k as f64 * HZ;
-        if !(28.0..=1002.).contains(&hz) || power[k] <= power[k - 1] || power[k] < power[k + 1] {
+        if k + 3 * radius >= power.len()
+            || !(28.0..=1002.).contains(&hz)
+            || power[k] <= power[k - 1]
+            || power[k] < power[k + 1]
+        {
             continue;
         }
         // Relative to the local median, excluding the main lobe.
-        let mut side: Vec<_> = (k.saturating_sub(24)..=k + 24)
-            .filter(|j| j.abs_diff(k) > 5)
+        let mut side: Vec<_> = (k.saturating_sub(3 * radius)..=k + 3 * radius)
+            .filter(|j| j.abs_diff(k) > radius)
             .map(|j| power[j])
             .collect();
         side.sort_unstable_by(f64::total_cmp);
         let prominence = 10. * (power[k] / side[side.len() / 2].max(1e-24)).log10();
-        let level = 10. * power[k - 3..=k + 3].iter().sum::<f64>().log10();
-        if prominence < 8. || level < -80. {
+        // Stop at a valley before a neighbouring tone. Check the peak
+        // bin as well so a weak sidelobe cannot borrow its parent's energy.
+        let mut lo = k;
+        let mut hi = k;
+        while lo > k.saturating_sub(radius) && power[lo - 1] <= power[lo] {
+            lo -= 1;
+        }
+        while hi < k + radius && power[hi + 1] <= power[hi] {
+            hi += 1;
+        }
+        let level = 10. * power[lo..=hi].iter().sum::<f64>().log10();
+        if prominence < 8. || level < -80. || power[k] * (radius as f64 / 2.) < 1e-8 {
             continue;
         }
         let [a, b, c] = [k - 1, k, k + 1].map(|i| power[i].max(1e-30).ln());
         let hz = hz + HZ * 0.5 * (a - c) / (a - 2. * b + c);
-        if (30.0..=1000.).contains(&hz) {
-            peaks.push((level, hz, prominence));
+        // Allow sub-bin interpolation error at both inclusive endpoints.
+        if (30. - 0.05 * HZ..=1000. + 0.05 * HZ).contains(&hz) {
+            peaks.push((level, hz.clamp(30., 1000.), prominence));
         }
     }
     peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -90,7 +115,8 @@ pub(crate) fn inspect(pcm: &[f32], channels: usize) -> Value {
     let mut clipped_samples = 0u64;
     let mut clipped_runs = 0u64;
     let mut dc = 0f64;
-    for c in 0..channels {
+    let mut means = [0.; 2];
+    for (c, channel_mean) in means[..channels].iter_mut().enumerate() {
         let mut sum = 0.;
         let mut run = false;
         for &x in pcm.iter().skip(c).step_by(2) {
@@ -101,26 +127,28 @@ pub(crate) fn inspect(pcm: &[f32], channels: usize) -> Value {
             run = hot;
         }
         let mean = sum / (pcm.len() / 2) as f64;
+        *channel_mean = mean;
         if mean.abs() > dc.abs() {
             dc = mean;
         }
     }
     let mut levels: Vec<_> = pcm
         .chunks(4800)
+        .filter(|chunk| pcm.len() < 4800 || chunk.len() >= 2400)
         .map(|chunk| chunk.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / chunk.len() as f64)
         .collect();
     levels.sort_unstable_by(f64::total_cmp);
     let percentile = |p: usize| db(levels[(levels.len() * p).div_ceil(100) - 1]);
     let floor = percentile(10);
     let snr = percentile(90).zip(floor).map(|(high, low)| high - low);
-    let power = welch(pcm, channels);
+    let power = welch(pcm, &means[..channels]);
     let mut bands = [0.; 6];
     for (k, p) in power.iter().enumerate() {
         let hz = k as f64 * HZ;
         let band = [40., 160., 300., 3000., 8000.].partition_point(|&edge| edge <= hz);
         bands[band] += p;
     }
-    let hum = peaks(&power);
+    let hum = peaks(&power, WINDOW.min(pcm.len() / 2));
     let mut warnings = vec![];
     if clipped_samples > 0 {
         warnings.push("hard_clipping");
@@ -186,5 +214,70 @@ mod tests {
         assert_eq!(mono["clipped_runs"], 1);
         assert!((mono["dc_offset"].as_f64().unwrap() - 2. / 3.).abs() < 1e-10);
         assert_eq!(inspect(&[0.; 2], 1)["warnings"], json!([]));
+    }
+    fn tone(frames: usize, hz: f64, phase: f64) -> Value {
+        let pcm: Vec<_> = (0..frames)
+            .flat_map(|i| [(0.2 * (TAU * i as f64 * hz / 48000. + phase).sin()) as f32; 2])
+            .collect();
+        inspect(&pcm, 1)
+    }
+
+    #[test]
+    fn review_hann_sidelobes_are_not_mains_hum() {
+        let result = tone(60 * 48000, 60., 0.);
+        let peaks = result["hum_peaks"].as_array().unwrap();
+        assert_eq!(peaks.len(), 1, "{peaks:?}");
+        assert!((peaks[0]["hz"].as_f64().unwrap() - 60.).abs() < 0.05);
+    }
+
+    #[test]
+    fn review_short_wav_integrates_entire_main_lobe() {
+        let result = tone(1920, 50., 0.);
+        let p = &result["hum_peaks"][0];
+        assert!(
+            (p["level_dbfs"].as_f64().unwrap() + 16.99).abs() < 0.4,
+            "{p}"
+        );
+        assert!((p["hz"].as_f64().unwrap() - 50.).abs() < 1.);
+    }
+
+    #[test]
+    fn review_hum_limits_include_both_phases() {
+        for (hz, n) in [(30., 96000), (1000., 4800)] {
+            for phase in [0., TAU / 4.] {
+                let result = tone(n, hz, phase);
+                let f = result["hum_peaks"][0]["hz"].as_f64().unwrap_or_default();
+                assert!(
+                    (30.0..=1000.).contains(&f) && (f - hz).abs() < 0.1,
+                    "{hz}: {result}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn review_partial_zero_crossing_does_not_set_noise_floor() {
+        let result = tone(2401, 100., 0.);
+        assert!(
+            (result["noise_floor_p10_dbfs"].as_f64().unwrap() + 16.99).abs() < 0.01,
+            "{result}"
+        );
+        assert_eq!(result["estimated_snr_db"], 0.);
+    }
+
+    #[test]
+    fn review_dc_is_not_low_end_boom() {
+        let result = inspect(&vec![0.05; 96000], 2);
+        let warnings = result["warnings"].as_array().unwrap();
+        assert!(warnings.contains(&json!("dc_offset")));
+        assert!(
+            !warnings.contains(&json!("low_end_boom_over_speech")),
+            "{result}"
+        );
+        assert!(
+            result["bands_dbfs"]["low_40_160hz"]
+                .as_f64()
+                .is_none_or(|p| p < -100.)
+        );
     }
 }

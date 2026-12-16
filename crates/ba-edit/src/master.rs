@@ -112,21 +112,6 @@ pub(crate) fn process(
     settings: &Mastering,
     calibration: Calibration,
 ) -> Result<Print> {
-    if !settings.fx.is_empty() {
-        // Mastering is always a continuous offline pass. Pin the processed
-        // blocks (as for a limiter) rather than replaying inserts on seek.
-        let frames = pcm.as_chunks_mut::<2>().0;
-        let mut chain = crate::dsp::Chain::default();
-        for start in (0..frames.len()).step_by(crate::sound::BLOCK) {
-            let rest = &mut frames[start..];
-            let len = rest.len().min(crate::sound::BLOCK);
-            let result =
-                chain.render(&settings.fx, len, |i| rest.get(i).map(|x| x.map(f64::from)))?;
-            for (dst, src) in rest.iter_mut().zip(result) {
-                *dst = src.map(|x| x as f32);
-            }
-        }
-    }
     let [num, den] = settings.gain_ratio;
     let master = num as f32 / den as f32;
     if master != 1. {

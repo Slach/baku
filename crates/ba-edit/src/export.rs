@@ -90,6 +90,7 @@ fn stems(project: &Project, t: &Timeline, dir: &Path) -> Result<Vec<Value>> {
             |s| waves.get(&s.sha256).map(Vec::as_slice),
             start as u64,
             (n - start).min(sound::BLOCK),
+            n as u64,
             &mut state,
             |s, _, pair| {
                 let w = &mut writers.get_mut(s.id.as_str()).unwrap().0;

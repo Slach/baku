@@ -19,9 +19,20 @@ fn checkpoint_restores_sample_clock() {
                 {"kind":"compressor","threshold_db":-24,"ratio":3,"attack_ms":2,"release_ms":80}
             ]}))
             .unwrap();
+            // Exercise warm spectral histories as well as dry tonal starts.
+            let mut seed = 42u32;
             let media = BTreeMap::from([(
                 "vo".to_string(),
-                (0..11200).map(|i| (i as f32 * 0.123).sin() * 0.2).collect(),
+                (0..11200)
+                    .map(|i| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        if i < 4000 && split % 2 == 0 {
+                            seed as i32 as f32 * 1e-11
+                        } else {
+                            (i as f32 * 0.123).sin() * 0.2
+                        }
+                    })
+                    .collect(),
             )]);
             let render = |start: usize, len: usize, s: &mut MixState| {
                 mix::mix_block(std::slice::from_ref(&stem), &media, start as u64, len, s)
