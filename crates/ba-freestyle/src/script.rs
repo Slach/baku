@@ -2349,6 +2349,25 @@ export const Operators = Object.freeze({
         }
 
         #[test]
+        fn cached_style_keeps_written_columns_after_named_imports() {
+            let mods = modules_system();
+            let runtime = Runtime::make()
+                .globals(|_| [("__frs", host_frs_object())])
+                .extension(mods.clone())
+                .offload(false);
+            let source = "import { Operators } from 'freestyle'; const op = Operators; null.x;";
+            for _ in 0..2 {
+                let compiled = compiled_entry(&runtime, mods, source, "style.js").unwrap();
+                let err = runtime.execute(&compiled).result.unwrap_err();
+                assert_eq!(
+                    err.location,
+                    Some((1, source.find("null.x").unwrap() as u32 + 1)),
+                    "{err:?}"
+                );
+            }
+        }
+
+        #[test]
         fn python_detector_flags_py_and_allows_js() {
             assert!(looks_like_python(
                 "from freestyle.types import Operators\n",

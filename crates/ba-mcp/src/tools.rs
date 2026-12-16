@@ -476,6 +476,7 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         // Keep the published tools/list annotations stable for existing clients. Omitted
         // budgets are resolved by script.run; ba_describe reports the current limits.
         if spec.name == "script.run" {
+            props.remove("typescript");
             for (key, value) in [
                 ("max_heap_mb", 1024),
                 ("max_objects", 2_000_000),

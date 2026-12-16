@@ -26,6 +26,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+pub(super) fn is_typescript(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("ts" | "mts")
+    )
+}
+
 /// Canonical module roots.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Roots(pub Vec<PathBuf>);
@@ -672,10 +679,7 @@ impl ModuleLoader for Loader {
         }
         let code = Files::read_capped(&path, self.max_source_bytes)?;
         self.charge(&id, code.len())?;
-        let typescript = matches!(
-            path.extension().and_then(|extension| extension.to_str()),
-            Some("ts" | "mts")
-        );
+        let typescript = is_typescript(&path);
         let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         stats.seen.entry(id.clone()).or_insert(false);
         stats.compiling.insert(id.clone(), Instant::now());

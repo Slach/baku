@@ -34,6 +34,7 @@ Model
   rewritten file is read anew. A module imports what it uses (import bpy from 'bpy';
   import { Vector } from 'mathutils'; import data from './look.json' with { type: 'json' });
   programs also have D, C, bpy and the mathutils names as globals.
+  Use .ts/.mts files or typescript:true for erasable TypeScript (no type checking).
   An absolute script path may be outside root. Sibling imports do not grant fs access.
   script.run takes the program inline as code, path for an existing file, or text, the name of
   a Text datablock; session.open {run_scripts: true} runs a .blend's registered (use_module) ones.
@@ -175,7 +176,7 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   bulk.mesh_upload({object:'Cloth', positions:new Float32Array(b.buffer,b.byteOffset,b.byteLength/4), face_vertices, face_sizes});
   bulk.mesh_read    {object:'Cube'} returns evaluated typed arrays; evaluated:false reads the base mesh
   bulk.*            typed arrays: mesh_upload, vertex_groups, vertex_group_weights;
-                    mesh_upload takes Float32Array positions, Int32Array face_vertices and face_sizes.
+                    mesh_upload takes Float32Array positions, Int32Array or Uint32Array face_vertices and face_sizes.
                     Optional: Int32Array material_indices per face, Float32Array uvs per corner,
                     Float32Array linear RGBA colors (color_domain:"CORNER" or "POINT"). ba describe bulk.<name>
   bl_ops.warnings() the warnings a bl_ops JavaScript operator just reported (a mesh with no

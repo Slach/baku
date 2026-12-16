@@ -1,6 +1,6 @@
 //! bulk.*: script.run's functions that take or give typed arrays without JSON. They are script
 //! functions, not commands: `ba describe` and `ba.describe` resolve them, and the script
-//! validates each call's argument against these schemas. "Float32Array" and "Int32Array" are
+//! validates each call's argument against these schemas. "Float32Array", "Uint32Array" and "Int32Array" are
 //! the typed-array types.
 
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
@@ -31,9 +31,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "object": {"type": "string", "description": "Mesh object name."},
                     "positions": {"type": "Float32Array", "description": "x, y, z per vertex."},
-                    "face_vertices": {"type": "Int32Array", "description": "Every face's vertex indices, face after face."},
-                    "face_sizes": {"type": "Int32Array", "description": "Vertices per face, at least 3 each, summing to face_vertices' length."},
-                    "material_indices": {"type": "Int32Array", "description": "One non-negative material slot index per face."},
+                    "face_vertices": {"type": ["Int32Array", "Uint32Array"], "description": "Every face's vertex indices, face after face."},
+                    "face_sizes": {"type": ["Int32Array", "Uint32Array"], "description": "Vertices per face, at least 3 each, summing to face_vertices' length."},
+                    "material_indices": {"type": ["Int32Array", "Uint32Array"], "description": "One non-negative material slot index per face."},
                     "uvs": {"type": "Float32Array", "description": "UV pairs in face_vertices order (two floats per corner)."},
                     "uv_name": {"type": "string", "default": "UVMap", "description": "UV layer for uvs."},
                     "colors": {"type": "Float32Array", "description": "Linear FLOAT_COLOR RGBA, four floats per face corner or vertex."},

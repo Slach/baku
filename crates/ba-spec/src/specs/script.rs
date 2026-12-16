@@ -27,6 +27,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "minLength": 1,
                     "description": "JavaScript source, run as the body of an async function: use await and return. Exactly one of code, path or text."
                 },
+                "typescript": {
+                    "type": "boolean",
+                    "description": "Strip erasable TypeScript in the entry program. Defaults to true for .ts and .mts paths; imports use their own extensions."
+                },
                 "params": {
                     "title": "JSON the program reads as the global params",
                     "type": "object",

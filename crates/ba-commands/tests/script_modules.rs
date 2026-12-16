@@ -874,3 +874,116 @@ fn an_imported_call_on_its_own_line_after_no_semicolon_is_its_own_statement() {
         assert_eq!(out["result"], json!(1), "{out}");
     });
 }
+
+#[test]
+fn written_positions_survive_import_lowering_and_type_erasure() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("value.ts"), "export const x: number = 7;").unwrap();
+        // Each edit precedes the fault on the *same* line. Checking just
+        // line numbers would also pass if we recompiled the lowered JS.
+        let check = |err: CommandError, file: &str, source: &str| {
+            let (index, line) = source
+                .lines()
+                .enumerate()
+                .find(|(_, l)| l.contains("null.x"))
+                .unwrap();
+            let column = line.find("null.x").unwrap() + 1;
+            let site = format!("{file}:{}:{column}", index + 1);
+            let d = err.details.as_ref().unwrap();
+            assert_eq!(d["file"], file, "{err:?}");
+            assert_eq!(d["line"], index + 1, "{err:?}");
+            assert_eq!(d["column"], column, "{site} {err:?}");
+            assert!(err.message.starts_with(&site), "{err:?}");
+            assert!(d["stack"][0].as_str().unwrap().contains(&site), "{err:?}");
+        };
+        for (name, source) in [
+            (
+                "main.js",
+                "import { x } from './value.ts'; const y = x; return null.x;",
+            ),
+            (
+                "dynamic.js",
+                "// entry\nconst m = await import('./value.ts'); return null.x;",
+            ),
+            (
+                "main.ts",
+                "interface V { n: number }\nimport { x } from './value.ts'; const v: V = {n:x}; return null.x;",
+            ),
+        ] {
+            let path = root.join(name);
+            fs::write(&path, source).unwrap();
+            check(
+                s.call("script.run", json!({"path":path})).unwrap_err(),
+                path.to_str().unwrap(),
+                source,
+            );
+            let params = json!({
+                "module_paths": [root], "code": source, "typescript": name.ends_with(".ts")
+            });
+            check(
+                s.call("script.run", params).unwrap_err(),
+                "<program>",
+                source,
+            );
+        }
+        let code = "import { x } from './value.ts';\nconst n = x; try { await ba.scene.object_inspect({name:'Missing'}); } catch {}";
+        let out = s.run(&root, code).unwrap();
+        assert_eq!(out["first_error"]["line"], 2, "{out}");
+        assert_eq!(out["first_error"]["column"], 26, "{out}");
+
+        let module = "import { x } from './value.ts';\nexport function boom(): number { const n = x; return null.x; }";
+        fs::write(root.join("fail.mts"), module).unwrap();
+        for code in [
+            "import { boom } from './fail.mts'; boom();",
+            "const m = await import('./fail.mts'); m.boom();",
+        ] {
+            check(s.run(&root, code).unwrap_err(), "fail.mts", module);
+        }
+    });
+}
+
+#[test]
+fn erasable_typescript_is_opt_in_per_entry() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let dir = tempfile::tempdir().unwrap();
+        let code =
+            "type Id = number; function id<T>(v: T): T { return v; } return id<Id>(42 as const);";
+        for ext in ["ts", "mts"] {
+            let path = dir.path().join(format!("entry.{ext}"));
+            fs::write(&path, code).unwrap();
+            assert_eq!(
+                s.call("script.run", json!({"path":path})).unwrap()["result"],
+                42
+            );
+            assert!(
+                s.call("script.run", json!({"path":path, "typescript":false}))
+                    .is_err()
+            );
+        }
+        assert!(s.call("script.run", json!({"code":code})).is_err());
+        assert_eq!(
+            s.call("script.run", json!({"code":code, "typescript":true}))
+                .unwrap()["result"],
+            42
+        );
+        let error = s
+            .call(
+                "script.run",
+                json!({"code":"type Id = number;\nconst x: Id = ;","typescript":true}),
+            )
+            .unwrap_err();
+        assert!(error.message.starts_with("<program>:2:15:"), "{error:?}");
+
+        // Non-erasable syntax reaches the compiler, after import lowering.
+        let code = "import { Vector } from 'mathutils'; const a = Vector; enum E { X }";
+        let error = s
+            .call("script.run", json!({"code":code, "typescript":true}))
+            .unwrap_err();
+        assert_eq!(error.details.as_ref().unwrap()["kind"], "UnsupportedSyntax");
+        assert!(error.message.starts_with("<program>:1:55:"), "{error:?}");
+    });
+}

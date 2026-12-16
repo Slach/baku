@@ -866,3 +866,123 @@ fn a_4k_rgba_buffer_fits_the_default_array_length() {
         );
     });
 }
+
+#[test]
+fn packed_mesh_views_round_trip_through_files_bulk_and_rna() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let dir = tempfile::tempdir().unwrap();
+        let code = r#"
+            const me = D.meshes.new("Packed");
+            C.scene.collection.objects.link(D.objects.new("Packed", me));
+            const buf = new ArrayBuffer(60);
+            new Float32Array(buf, 4, 9).set([0,0,0,1,0,0,0,1,0]);
+            new Uint32Array(buf, 40, 4).set([0,1,2,3]);
+            fs.write_bytes("frame.bin",buf);
+            const raw = fs.read_bytes("frame.bin");
+            const pos = new Float32Array(raw.buffer, 4, 9);
+            const ids = new Uint32Array(raw.buffer, 40, 3);
+            const sizes = new Int32Array(raw.buffer, 52, 1);
+            bulk.mesh_upload({object:"Packed",positions:pos,face_vertices:ids,face_sizes:sizes});
+            pos[2] = 5;
+            me.vertices.foreach_set("co", pos);
+            me.polygons.foreach_set("vertices", ids);
+            me.polygons.foreach_set("use_smooth", new Uint8Array([1]));
+            const out = Array(9), indices = new Uint32Array(3), smooth = new Uint8Array(1);
+            me.vertices.foreach_get("co",out);
+            me.polygons.foreach_get("vertices",indices);
+            me.polygons.foreach_get("use_smooth",smooth);
+            const r = bulk.mesh_read({object:"Packed",evaluated:false});
+            return [raw instanceof Uint8Array, r.positions instanceof Float32Array,
+                    r.face_vertices instanceof Int32Array, out, [...indices], smooth[0],
+                    [...r.positions], [...r.face_vertices]];
+        "#;
+        let out = s.ok("script.run", json!({"code":code,"root":dir.path()}));
+        let xyz = [0, 0, 5, 1, 0, 0, 0, 1, 0];
+        assert_eq!(
+            out["result"],
+            json!([true, true, true, xyz, [0, 1, 2], 1, xyz, [0, 1, 2]])
+        );
+        let err = s
+            .script(
+                r#"bulk.mesh_upload({object:"Packed",positions:new Float32Array(9),
+            face_vertices:new Uint32Array([0,1,0xffffffff]),face_sizes:new Uint32Array([3])})"#,
+            )
+            .unwrap_err();
+        assert!(err.message.contains("index outside positions"), "{err:?}");
+    });
+}
+
+/// Same 25k independent quads and native upload. The Array path needs a
+/// conversion at the boundary; the typed path fills the final columns directly.
+/// cargo test --release -p ba-commands --features script --test script_run mesh_upload_100k -- --ignored --nocapture
+#[test]
+#[ignore = "100k vertex construction + upload benchmark"]
+fn mesh_upload_100k() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        s.script("C.scene.collection.objects.link(D.objects.new('Grid', D.meshes.new('Grid')));")
+            .unwrap();
+        let code = r#"
+            const n = 100000, typed = params.typed;
+            const xyz = typed ? new Float32Array(n*3) : new Array(n*3);
+            const ids = typed ? new Uint32Array(n) : new Array(n);
+            const sizes = typed ? new Uint32Array(n/4) : new Array(n/4);
+            for (let i=0; i<n; i++) {
+                const q = i >> 2, c = i & 3;
+                xyz[3*i] = (q % 250)*2 + (c === 1 || c === 2 ? 1 : 0);
+                xyz[3*i+1] = Math.floor(q/250)*2 + (c >= 2 ? 1 : 0);
+                xyz[3*i+2] = q * 0.125;
+                ids[i] = i;
+                if (!c) sizes[q] = 4;
+            }
+            return bulk.mesh_upload({object:"Grid",smooth:true,
+                positions:typed ? xyz : new Float32Array(xyz),
+                face_vertices:typed ? ids : new Uint32Array(ids),
+                face_sizes:typed ? sizes : new Uint32Array(sizes)});
+        "#;
+        let mut run = |typed, mb| {
+            let out = s.call(
+                "script.run",
+                json!({"code":code,"params":{"typed":typed},
+                "atomic":false,"max_heap_mb":mb}),
+            )?;
+            assert_eq!(out["result"]["vertices"], 100000);
+            assert_eq!(out["result"]["polygons"], 25000);
+            Ok::<_, CommandError>(out["summary"]["elapsed_ms"].as_f64().unwrap())
+        };
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..12 {
+            for typed in [round % 2 == 0, round % 2 != 0] {
+                let ms = run(typed, 256).unwrap();
+                if round > 0 {
+                    times[typed as usize].push(ms);
+                }
+            }
+        }
+        for (typed, mut samples) in [false, true].into_iter().zip(times) {
+            samples.sort_by(f64::total_cmp);
+            // Find the smallest whole-MiB VM budget that completes this
+            // workload. This is not the process RSS or native mesh memory.
+            let (mut low, mut high) = (0, 256);
+            while high - low > 1 {
+                let mid = (low + high) / 2;
+                match run(typed, mid) {
+                    Ok(_) => high = mid,
+                    Err(e) => {
+                        assert_eq!(
+                            e.details.as_ref().unwrap()["kind"],
+                            "MemoryLimitExceeded",
+                            "{e:?}"
+                        );
+                        low = mid;
+                    }
+                }
+            }
+            println!(
+                "typed={typed} median_ms={} min_heap_mb={high} samples={samples:?}",
+                samples[5]
+            );
+        }
+    });
+}

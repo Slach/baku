@@ -909,10 +909,11 @@ mod vm {
     use crate::handlers::script_modules::{self, Roots};
     use blender_sys::{BlenderEngine, app, rna};
     use psychoscript::{
-        Args, DiagnosticKind, HostCtx, HostError, HostFunction, HostResult, HostValue, LimitNames,
-        Limits, Outcome, RunOutcome, Runtime, Suspender, TypedArray, TypedKind, Val,
+        Args, Compiled, DiagnosticKind, HostCtx, HostError, HostFunction, HostResult, HostValue,
+        LimitNames, Limits, Outcome, ProgramOptions, RunOutcome, Runtime, Suspender, TypedArray,
+        TypedKind, Val,
     };
-    use psychoscript_std::modules::{ModuleError, Modules, PreparedEntry};
+    use psychoscript_std::modules::{ModuleError, Modules};
     use serde_json::{Map, json};
     use std::cell::Cell;
     use std::collections::BTreeMap;
@@ -1244,7 +1245,8 @@ function __wrap(e) { if (e === null || e === undefined || e < 0) return null; co
    new epoch's new handle, so the cache never resurrects one. */
 function __out(k, x) { return k === "p" ? __wrap(x) : k === "m" ? __Matrix(x) : k === "V" ? __Vector(x) : k === "u" ? __Euler(x) : k === "q" ? __Quaternion(x) : k === "k" ? __Color(x) : x; }
 function __unwrap(v) { if (v !== null && typeof v === "object") { if (v.__h !== undefined && v.__o === undefined) return v; if (typeof v.toFlat === "function") return v.toFlat(); if (typeof v.toArray === "function") return v.toArray(); } return v; }
-const __RAW = { Int32Array: 0, Int16Array: 1, Float64Array: 4, Float32Array: 5, Uint8Array: 6, Uint16Array: 7, BigInt64Array: 8, BigUint64Array: 9, Int8Array: 10 };
+// RNA stores 32-bit integers as signed words. Unsigned views use the same bytes.
+const __RAW = { Int32Array: 0, Uint32Array: 0, Int16Array: 1, Float64Array: 4, Float32Array: 5, Uint8Array: 6, Uint16Array: 7, BigInt64Array: 8, BigUint64Array: 9, Int8Array: 10 };
 const __CTOR = { 0: Int32Array, 1: Int16Array, 4: Float64Array, 5: Float32Array, 6: Uint8Array, 7: Uint16Array, 8: BigInt64Array, 9: BigUint64Array, 10: Int8Array };
 const __AK = new Map();
 const __TI = new Map();
@@ -1857,8 +1859,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         ctx: *mut CommandContext<'static>,
         stats: Stats,
         run: RunState,
-        /// The line of the run's source the program's first line is.
-        program_line: u32,
     }
 
     /// What a run does with the scene besides its calls: the pre-run snapshot that a failure
@@ -1945,16 +1945,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
     }
 
-    /// A place in the run's source as the program's own line and column.
-    fn program_location(location: Option<(u32, u32)>) -> Option<(u32, u32)> {
-        let active = ACTIVE.with(Cell::get);
-        // SAFETY: as in with_session; only a field is read.
-        let first = if active.is_null() {
-            1
-        } else {
-            unsafe { (*active).program_line }
-        };
-        location.map(|(line, column)| (line.saturating_sub(first - 1).max(1), column))
+    // PreparedEntry maps lowered positions back to the supplied source, which
+    // still includes Baku's one-line STUB. Only entry locations need this shift.
+    const STUB_LINES: u32 = 1;
+
+    fn program_location((line, column): (u32, u32)) -> (u32, u32) {
+        (line.saturating_sub(STUB_LINES).max(1), column)
     }
 
     /// Whether this thread is running a script: Blender (and the RNA binding) is reachable.
@@ -2700,7 +2696,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             ext_project.as_deref(),
             unbound_lockfile.as_deref(),
         );
-        let mut shape = Shape {
+        let shape = Shape {
             detail: params
                 .get("detail")
                 .and_then(Value::as_bool)
@@ -2711,7 +2707,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .join(format!("script-result-{}.json", ctx.state.command_count)),
             program,
             program_param,
-            program_line: 1,
             roots: roots.clone(),
             discard_result,
             origin,
@@ -2719,14 +2714,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         loader.begin();
         // The program's imports are found and compiled before it runs; their errors are the
         // program's, as a syntax error is.
+        let typescript = params["typescript"]
+            .as_bool()
+            .unwrap_or_else(|| entry.as_deref().is_some_and(script_modules::is_typescript));
         let prepared = modules
-            .prepare_entry(&source, "<program>", false)
+            .prepare_entry(&source, "<program>", typescript)
             .map_err(|error| prepare_error(error, &shape))?;
-        // The lowered program: its prologue, the stub, then the program's own lines.
-        shape.program_line = prepared.line_offset() + 2;
-        // What reading, lowering and compiling the program and its imports cost of the run: the
-        // elapsed time includes it, and prep_ms says how much of it that was.
-        let prep_ms = started.elapsed();
         let fs = Arc::new(crate::handlers::script_fs::Roots {
             root,
             modules: fs_modules,
@@ -2764,6 +2757,20 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             },
             ..Limits::default()
         };
+        // Compiling prepared.code() as fresh source loses the PositionMap for
+        // rewritten imports. PreparedEntry also carries the entry's TS mode.
+        let compiled = prepared
+            .compile(&Runtime::make().limits(limits))
+            .map_err(|diagnostic| {
+                prepare_error(
+                    ModuleError::Compile {
+                        name: "<program>".into(),
+                        diagnostic,
+                    },
+                    &shape,
+                )
+            })?;
+        let prep_ms = started.elapsed();
         // Every command with a handler, except those that need the socket or would recurse, and
         // except what this origin may not run: a program a file carries gets the closed profile,
         // so its ba namespace holds only what it may call.
@@ -2803,16 +2810,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 file_point,
                 ..RunState::default()
             },
-            program_line: shape.program_line,
         };
         let outcome = {
             let _guard = ActiveGuard;
             ACTIVE.with(|slot| slot.set(&mut active));
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 execute(
-                    &prepared,
+                    &compiled,
                     &modules,
-                    shape.program_line,
                     data,
                     limits,
                     &commands,
@@ -3062,8 +3067,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         program: String,
         /// The parameter the program came from (code, path or text), for a fix to name.
         program_param: &'static str,
-        /// The line of the run's source the program's first line is.
-        program_line: u32,
         /// The module paths, which module names in errors are relative to.
         roots: Roots,
         /// A file's run_scripts discards the result: a payload nobody reads never becomes a
@@ -3523,6 +3526,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             bytemuck::try_cast_slice(bytes)
                 .map_err(|_| bulk_invalid("bulk.mesh_upload", "unaligned mesh data"))
         }
+        // Int32 and Uint32 have identical bytes in Blender's valid index
+        // range. The signed checks below reject the entire unsigned high half.
         let (positions, face_vertices, face_sizes) = unsafe {
             (
                 view::<f32>(&mesh.positions)?,
@@ -3581,9 +3586,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     #[allow(clippy::too_many_arguments)]
     fn execute(
-        prepared: &PreparedEntry,
+        compiled: &Compiled,
         modules: &Modules,
-        program_line: u32,
         data: Value,
         limits: Limits,
         commands: &[String],
@@ -3620,8 +3624,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             .extension(modules.clone())
             .limits(limits)
             .offload(false)
-            .program_lines(program_line, u32::MAX)
-            .program(prepared.code(), &prepared.program_options());
+            // program_lines selects byte ranges in the lowered source, before mapping.
+            .program_lines(compiled.line_offset() + STUB_LINES + 1, u32::MAX)
+            .program(compiled, &ProgramOptions::new());
         // A cancelled run (job.cancel, its client gone, daemon shutdown) or one whose budget is
         // spent: the program computes on this thread, so the shared watcher stops it at its next
         // step; host calls check the same themselves. The watcher is mandatory: a run without one
@@ -3895,7 +3900,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 None | Some(HostValue::Undefined) | Some(HostValue::Null) => json!({}),
                 Some(value) => value.to_json().unwrap_or(Value::Null),
             };
-            let location = program_location(call.location());
+            let location = call.location().map(program_location);
             // The introspection actions read pure data; a bake runs the solver and may publish a
             // mesh into the scene, so it gets the pre-run state a write gets. Which of the two it
             // did is what the result says (the frames it uploaded), so a bake that only wrote
@@ -4594,7 +4599,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 None | Some(HostValue::Undefined) | Some(HostValue::Null) => json!({}),
                 Some(value) => value.to_json().unwrap_or(Value::Null),
             };
-            let location = program_location(call.location());
+            let location = call.location().map(program_location);
             // The pre-run state is kept before the first call that can change the scene (its
             // spec's scene_write for these parameters): a call that cannot leaves nothing to
             // roll back, and a run of only such calls keeps no copy and digests nothing.
@@ -4678,7 +4683,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         location: Option<(u32, u32)>,
         work: HostWork,
     ) -> Result<HostValue, HostValue> {
-        let location = program_location(location);
+        let location = location.map(program_location);
         // Whether the function changes the scene: its spec's scene_write.
         let write = with_session(|ctx, _| {
             ctx.registry
@@ -8129,7 +8134,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// numbers, a module's by its name under the module paths.
     fn program_site(file: &str, line: u32, column: u32, shape: &Shape) -> (String, u32, u32) {
         if file == "<program>" {
-            let line = line.saturating_sub(shape.program_line - 1).max(1);
+            let (line, column) = program_location((line, column));
             (shape.program.clone(), line, column)
         } else {
             (shape.roots.display(file), line, column)
@@ -8176,9 +8181,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             ModuleError::Parse { name, diagnostic } | ModuleError::Compile { name, diagnostic } => {
                 // The program's source starts with the stub's line.
                 let (file, location, param) = if name == "<program>" {
-                    let location = diagnostic
-                        .location
-                        .map(|(line, column)| (line.saturating_sub(1).max(1), column));
+                    let location = diagnostic.location.map(program_location);
                     (shape.program.clone(), location, program_param)
                 } else {
                     (
