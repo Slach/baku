@@ -4,7 +4,7 @@
 export const CONTENT = {
   name: 'Baku',
   tagline: 'Agents write Psychoscript. Blender does the rest.',
-  description: 'No add-on, no arbitrary Python: agents get a confined language, exact rollback and snapshots in a headless Blender that stays warm.',
+  description: 'Blender for coding agents. They build the scene, render it, look at the picture and fix what\'s wrong. No window, no add-on, no Python.',
   install: 'curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh',
   copy: { idle: 'copy', done: 'copied', announce: 'Copied', label: 'Copy the install command' },
   installLabel: 'Install command',
