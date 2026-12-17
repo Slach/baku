@@ -1,0 +1,354 @@
+namespace baku
+
+struct EntityNode {
+    name: str, kind: str, parent: str = "", collection: str = "", prefix: str = ""
+    kids: Vec<u64> = [], owner: u64 = NONE, matches: u64 = 0, depth: u64 = 0
+}
+
+struct Outliner {
+    search: ui.TextField = ui.TextField {}, filter: u64 = 0
+    nodes: Vec<EntityNode> = [], roots: Vec<u64> = [], rows: Vec<u64> = []
+    counts: Vec<u64> = [0u64,0,0,0,0,0], toggled: Vec<str> = []
+    offset: u64 = 0, epoch: u64 = 0
+}
+
+fn bucket(kind: str) -> u64 {
+    match kind { "MESH" => 1, "CAMERA" => 2, "LIGHT" => 3, "ARMATURE" => 4, _ => 5 }
+}
+
+fn entity_symbol(kind: str) -> str {
+    match kind {
+        "GROUP" => "folder"
+        "MESH" => "triangle"
+        "CAMERA" => "video"
+        "LIGHT" => "sun.max"
+        "ARMATURE" => "rig"
+        "CURVE" | "CURVES" | "HAIR" | "SURFACE" => "waveform"
+        "EMPTY" => "axes"
+        "FONT" => "textformat"
+        _ => "cube"
+    }
+}
+
+fn entity_ink(kind: str, active: bool) -> u32 {
+    match kind {
+        "CAMERA" => if active { 0xffad51 } else { 0x9dbde2 }
+        "LIGHT" => 0xefbe64
+        "ARMATURE" => 0x72d5ae
+        "GROUP" => 0xc5b294
+        "CURVE" | "CURVES" | "HAIR" => 0xc2a5ec
+        _ => 0xabb1bb
+    }
+}
+
+fn group_id(mut tree: Outliner, mut ids: std.Map<str,u64>, name: str, prefix: str) -> u64 {
+    if ids.get_cloned_str(name) is .Some(n) { return n }
+    let n = tree.nodes.len()
+    tree.nodes.push(EntityNode { name:name.clone(),kind:"GROUP",prefix:prefix.clone() })
+    tree.roots.push(n)
+    ids.insert(name.clone(),n)
+    n
+}
+
+fn open_node(t: Outliner, i: u64) -> bool {
+    if t.search.value.trim() != "" { return true }
+    let node = t.nodes[i]
+    let small = node.matches < 7 || (t.filter > 0 && node.kind == "GROUP")
+    small != t.toggled.contains("${node.kind}:${node.name}")
+}
+
+fn flatten_tree(mut t: Outliner, i: u64, depth: u64) {
+    if t.nodes[i].matches == 0 { return }
+    t.nodes[i].depth = depth
+    t.rows.push(i)
+    if t.nodes[i].kids.len() == 0 || !open_node(t,i) { return }
+    for j in 0..t.nodes[i].kids.len() {
+        let child = t.nodes[i].kids[j]
+        flatten_tree(mut t,child,depth+1)
+    }
+}
+
+// Count matches up the ancestry chain. Searching the entire index rather
+// than the realized window keeps even the last hidden descendant reachable.
+fn filter_tree(mut t: Outliner, reset: bool) {
+    let term = std.text.lower(t.search.value.trim())
+    t.counts = [0u64,0,0,0,0,0]
+    for i in 0..t.nodes.len() { t.nodes[i].matches = 0 }
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].kind == "GROUP" { continue }
+        if term != "" && !std.text.lower(t.nodes[i].name).contains(term) { continue }
+        let k = bucket(t.nodes[i].kind)
+        t.counts[0] = t.counts[0]+1
+        t.counts[k] = t.counts[k]+1
+        if t.filter != 0 && k != t.filter { continue }
+        let j = i
+        while j != NONE {
+            t.nodes[j].matches = t.nodes[j].matches+1
+            j = t.nodes[j].owner
+        }
+    }
+    t.rows.clear()
+    for j in 0..t.roots.len() {
+        let root = t.roots[j]
+        flatten_tree(mut t,root,0)
+    }
+    if reset { t.offset = 0; t.epoch += 1 }
+}
+
+fn toggle_tree(mut t: Outliner, i: u64) {
+    if i >= t.nodes.len() { return }
+    let key = "${t.nodes[i].kind}:${t.nodes[i].name}"
+    if t.toggled.contains(key) {
+        for j in 0..t.toggled.len() {
+            if t.toggled[j] == key { let _ = try t.toggled.remove(j); break }
+        }
+    } else { t.toggled.push(key) }
+    filter_tree(mut t,false)
+}
+
+// Build once per inventory. The dedicated camera, light and armature
+// groups stay easy to find even when they belong to several collections.
+fn build_tree(mut t: Outliner, move nodes: Vec<EntityNode>) {
+    t.nodes = move nodes
+    t.roots.clear()
+    let total = t.nodes.len()
+    let names = std.Map.new<str,u64>()
+    let prefixes = std.Map.new<str,u64>()
+    let groups = std.Map.new<str,u64>()
+    for i in 0..total {
+        let name = t.nodes[i].name.clone()
+        names.insert(name.clone(),i)
+        let part = name.split("_")
+        if part.len() > 1 && part[0] != "" {
+            let count = prefixes.get(part[0]) ?? 0u64
+            prefixes.insert(part[0].clone(),count+1)
+            t.nodes[i].prefix = part[0].clone()
+        }
+    }
+    for title in ["Cameras","Lights","Armatures"] { let _ = group_id(mut t,mut groups,title,"") }
+    for i in 0..total {
+        let node = t.nodes[i]
+        let special = match node.kind { "CAMERA" => "Cameras", "LIGHT" => "Lights", "ARMATURE" => "Armatures", _ => "" }
+        let title = if special != "" { special.clone() }
+            else if node.collection != "" { node.collection.clone() }
+            else if (prefixes.get(node.prefix) ?? 0u64) >= 15 { node.prefix.clone() }
+            else { "Other objects" }
+        let prefix = if node.prefix == title || node.prefix != "" && title.starts_with("${node.prefix}_") { node.prefix.clone() } else { "" }
+        let owner = group_id(mut t,mut groups,title,prefix)
+        t.nodes[i].owner = owner
+        t.nodes[i].prefix = prefix
+    }
+    // Preserve actual parent links inside a branch. Bound and break cycles
+    // before rendering, even with malformed hierarchy metadata from a peer.
+    for i in 0..total {
+        let parent = names.get(t.nodes[i].parent) ?? continue
+        if parent == i || t.nodes[parent].collection != t.nodes[i].collection { continue }
+        let kind = bucket(t.nodes[i].kind)
+        let pk = bucket(t.nodes[parent].kind)
+        if (kind >= 2 && kind <= 4 || pk >= 2 && pk <= 4) && kind != pk { continue }
+        let ancestor = parent
+        let safe = false
+        for step in 0..32u64 {
+            if ancestor == i { break }
+            let .Ok(next) = try names.get(t.nodes[ancestor].parent) else { safe = true; break }
+            ancestor = next
+        }
+        if safe { t.nodes[i].owner = parent }
+    }
+    for i in 0..total {
+        let owner = t.nodes[i].owner
+        t.nodes[owner].kids.push(i)
+    }
+    filter_tree(mut t,true)
+}
+
+// The daemon reports nested collection nodes with names keyed by type.
+// Use the deepest membership once, even when an object is multiply linked.
+fn collection_names(mut by_name: std.Map<str,str>, collections: std.json.Value, depth: u64) {
+    if depth >= 32 { return }
+    for entry in values(collections) {
+        let name = get(entry,"name")
+        let members = field(entry,"names")
+        if name != "" && name != "Scene Collection" {
+            for kind in keys_of(members) {
+                for item in values(field(members,kind)) { by_name.insert(scalar(item,""),name.clone()) }
+            }
+        }
+        collection_names(mut by_name,field(entry,"children"),depth+1)
+    }
+}
+
+fn inspect_entities(mut t: Outliner, objects: Vec<std.json.Value>, collections: std.json.Value) {
+    let by_name = std.Map.new<str,str>()
+    collection_names(mut by_name,collections,0)
+    let nodes: Vec<EntityNode> = []
+    for item in objects {
+        let name = get(item,"name")
+        if name == "" { continue }
+        let collection = first(get(item,"collection"),first(index(field(item,"collections"),0),by_name.get(name) ?? ""))
+        nodes.push(EntityNode { name,kind:first(get(item,"type"),"MESH"),parent:get(item,"parent"),collection })
+    }
+    build_tree(mut t,move nodes)
+}
+
+fn watch_entities(mut t: Outliner, p: engine.Packet, doc: std.json.Value) {
+    let provided = values(field(doc,"entities"))
+    if provided.len() > 0 { inspect_entities(mut t,provided,field(doc,"collections")); return }
+    let nodes: Vec<EntityNode> = []
+    let info = values(field(doc,"objects"))
+    let ids = std.Map.new<str,u64>()
+    for i in 0..info.len() { ids.insert(get(info[i],"name"),i) }
+    for name in p.objects {
+        if ids.get_cloned_str(name) is .Some(i) {
+            let ob = info[i]
+            nodes.push(EntityNode { name:name.clone(),kind:first(get(ob,"type"),"MESH"),parent:get(ob,"parent"),
+                collection:first(get(ob,"collection"),index(field(ob,"collections"),0)) })
+        } else { nodes.push(EntityNode { name:name.clone(),kind:"MESH" }) }
+    }
+    for cam in p.cameras { nodes.push(EntityNode { name:cam.name.clone(),kind:"CAMERA" }) }
+    build_tree(mut t,move nodes)
+}
+
+fn grouped_number(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let tail = n%1000+1000
+    let digits = "$tail"
+    "${n/1000},${digits[1..4]}"
+}
+
+fn search_edit(move change: ui.FieldChange) -> Msg { .Search { change:move change } }
+
+fn filter_bar(t: Outliner, mut v: ui.slab.View<Msg>, k: Kit) {
+    let row = v.row("types",.Fill,.Fixed(40.0),2.0)
+    let labels = ["All","Mesh","Cam","Light","Rig","Other"]
+    for i in 0..6u64 {
+        let chosen = t.filter == i
+        let cell = v.stack("type$i",.Fill,.Fill)
+        hit(mut v,k,"scene.type.${labels[i]}",labels[i],"count=${t.counts[i]} selected=$chosen",chosen,BASE,R_SM,.Filter { kind:i })
+        let line = v.col("copy",.Fill,.Fill,0.0)
+        v.decorative()
+        label_at(mut v,"name",labels[i],0.0,20.0,11.5,MEDIUM,if chosen { TEXT } else { MUTED },.Center)
+        label_at(mut v,"count",grouped_number(t.counts[i]),0.0,17.0,10.5,MONO,if chosen { TEXT } else { MUTED },.Center)
+        v.end(move line)
+        v.end(move cell)
+    }
+    v.end(move row)
+}
+
+const ENTITY_H: f32 = 29.0
+
+fn entity_row(s: Studio, mut v: ui.slab.View<Msg>, i: u64) {
+    let node = s.vp.tree.nodes[i]
+    let group = node.kind == "GROUP"
+    let branch = node.kids.len() > 0
+    let open = branch && open_node(s.vp.tree,i)
+    let selected = !group && node.name == s.object
+    let row = v.aligned("entity$i",.Fill,.Fixed(ENTITY_H),0.0,.Center)
+    let indent = std.num.min(node.depth,7u64)*13
+    if indent > 0 { v.spacer("depth",.Fixed(indent.to_f32()),.Fill) }
+    if !group {
+        if branch {
+            let arrow = v.stack("disclosure",.Fixed(22.0),.Fill)
+            hit(mut v,s.kit,"scene.expand.$i","Toggle ${node.name}","expanded=$open",false,BASE,R_SM,.Branch { i })
+            label_at(mut v,"mark",disclosure(open),22.0,ENTITY_H,15.0,MEDIUM,MUTED,.Center)
+            v.decorative()
+            v.end(move arrow)
+        } else { v.spacer("indent",.Fixed(22.0),.Fill) }
+    }
+    let box = v.stack("cell",.Fill,.Fill)
+    if group {
+        hit(mut v,s.kit,"scene.group.$i",node.name,"count=${node.matches} expanded=$open",false,BASE,R_SM,.Branch { i })
+    } else {
+        hit(mut v,s.kit,"scene.object.${node.name}",node.name,"selected=$selected",selected,BASE,R_SM,.Entity { i })
+    }
+    let line = v.aligned("line",.Fill,.Fill,7.0,.Center)
+    v.decorative()
+    v.pad(ui.slab.Insets.xy(6.0,0.0))
+    if group { word(mut v,"chevron",disclosure(open),15.0,MEDIUM,MUTED) }
+    let icon_kind = if group {
+        match node.name { "Cameras" => "CAMERA", "Lights" => "LIGHT", "Armatures" => "ARMATURE", _ => "GROUP" }
+    } else { node.kind.clone() }
+    icon(mut v,s.kit,"symbol",entity_symbol(icon_kind),16.0,13.0,entity_ink(icon_kind,node.name == s.vp.packet.camera))
+    let text = if !group && node.prefix != "" && node.name.starts_with("${node.prefix}_") {
+        node.name[node.prefix.len+1..node.name.len].clone()
+    } else { node.name.clone() }
+    word(mut v,"title",header_name(text,26-indent/8),12.5,if group || selected { MEDIUM } else { ui.FACE_REGULAR },TEXT)
+    v.spacer("space",.Fill,.Fill)
+    if branch { word(mut v,"count",grouped_number(node.matches),11.0,MONO,MUTED) }
+    v.end(move line)
+    v.end(move box)
+    v.end(move row)
+}
+
+fn live_outliner(s: Studio, mut v: ui.slab.View<Msg>) {
+    let t = s.vp.tree
+    let top = v.aligned("outline-head",.Fill,.Fixed(26.0),6.0,.Center)
+    word(mut v,"title","Outliner",15.0,ui.FACE_BOLD,TEXT)
+    v.spacer("space",.Fill,.Fill)
+    chip(mut v,s.kit,"session",short(s.vp.session,16),Role.Ok,BASE)
+    v.end(move top)
+    let n = grouped_number(t.nodes.len()-t.roots.len())
+    note_field(mut v,s.kit,"search","baku.scene.search\tSearch $n objects…",t.search,BASE,search_edit)
+    filter_bar(t,mut v,s.kit)
+    rule(mut v,s.kit,"line",BASE)
+    let list = v.scroll("objects${t.epoch}",.Fill,.Fill,0.0)
+    if t.rows.len() == 0 {
+        label(mut v,"none",if s.vp.version == 0 { "Connecting…" } else { "No matching objects" },0.0,30.0,12.0,MEDIUM,MUTED)
+    }
+    let first = std.num.min(t.offset,t.rows.len())
+    let end = std.num.min(first+TREE_WINDOW,t.rows.len())
+    if first > 0 { v.spacer("before",.Fill,.Fixed(first.to_f32()*ENTITY_H)) }
+    for i in first..end { entity_row(s,mut v,t.rows[i]) }
+    if end < t.rows.len() { v.spacer("after",.Fill,.Fixed((t.rows.len()-end).to_f32()*ENTITY_H)) }
+    v.end(move list)
+    if s.vp.shading == 3 && s.linted {
+        let lint = v.scroll("lint",.Fill,.Fixed(198.0),0.0)
+        findings(s,mut v,Clip { shot:s.project.clips[scene_index(s)].shot.clone(),source:s.vp.packet.frame,start:s.frame })
+        v.end(move lint)
+    }
+}
+
+// Only realize the current scroll neighborhood. The filter and hierarchy
+// always see the entire inventory, even when most rows are offscreen.
+fn scroll_tree(mut s: Studio, w: ui.slab.Window<Msg>) -> bool {
+    if !live_view(s) || s.tab != 0 || s.desk.panel != 0 || s.vp.tree.rows.len() < TREE_WINDOW { return false }
+    let .Some(range) = w.scroll_range(w.slab.v.vw-100.0,HEADER+240.0) else { return false }
+    let y = w.eph.scroll_of(ui.Id { bits:range.key })
+    let top = (std.f32.max(0.0,y)/ENTITY_H).to_u64()
+    let offset = std.num.max(12u64,top)-12
+    if offset == s.vp.tree.offset { return false }
+    s.vp.tree.offset = offset
+    true
+}
+
+// Route a whole input burst against the current field selection. The host
+// can deliver several keystrokes before the next slab declaration is built.
+fn search_input(mut s: Studio, mut w: ui.slab.Window<Msg>, input: ui.slab.Input, e: ui.HostEvent, sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    if !live_view(s) || s.tab != 0 || s.desk.panel != 0 { return false }
+    let .Key { key,.. } = input else { return false }
+    let .Some(caret) = w.eph.caret else { return false }
+    if key is .Escape || key is .Enter {
+        if key is .Escape { s.vp.tree.search.set(""); filter_tree(mut s.vp.tree,true) }
+        w.input(mut s,.Focus { id:ui.Id.none() })
+        s.typing = false
+        w.invalidate()
+        return true
+    }
+    if w.eph.selection is .Some(sel) {
+        s.vp.tree.search.select(sel.anchor.to_u64(),sel.head.to_u64())
+    } else { s.vp.tree.search.select(caret.at.to_u64(),caret.at.to_u64()) }
+    let rev = s.vp.tree.search.rev
+    match s.vp.tree.search.key(e) {
+        .Copy => { let _ = sh.clipboard_write(s.vp.tree.search.selected()) }
+        .Cut => { if sh.clipboard_write(s.vp.tree.search.selected()) { let _ = s.vp.tree.search.cut() } }
+        .Paste => { if sh.clipboard_read() is .Some(text) { let _ = s.vp.tree.search.paste(text.trim()) } }
+        .Pass => return false
+        _ => ()
+    }
+    if rev != s.vp.tree.search.rev { filter_tree(mut s.vp.tree,true) }
+    let pos = s.vp.tree.search.selection
+    if pos.empty() { let _ = w.eph.caret_to(caret.field,pos.caret.to_u32()) }
+    else { let _ = w.eph.select(caret.field,pos.anchor.to_u32(),pos.caret.to_u32()) }
+    w.invalidate()
+    true
+}

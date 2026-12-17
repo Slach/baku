@@ -126,10 +126,10 @@ fn header(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
 /// list that grows while the console runs is cut off at a `MAX_*` it was counted with.
 pub const MAX_PINS: u64 = 40
 pub const MAX_ROWS: u64 = 24
-pub const MAX_OBJECTS: u64 = 160
+const TREE_WINDOW: u64 = 128
 
 pub fn node_budget(p: Project) -> u64 {
-    3584 + p.clips.len() * 12 + p.stems.len() * 16 + MAX_PINS * 20 + MAX_ROWS * 40 + MAX_OBJECTS * 9
+    3584 + p.clips.len() * 12 + p.stems.len() * 16 + MAX_PINS * 20 + MAX_ROWS * 40 + TREE_WINDOW * 12
 }
 
 pub fn workspace(s: Studio, mut v: ui.slab.View<Msg>) {
@@ -150,9 +150,15 @@ pub fn workspace(s: Studio, mut v: ui.slab.View<Msg>) {
     if s.vp.menu { v.key(.Escape,ui.slab.Mods {},.View { action:"dismiss" }) }
     else if s.desk.panel != 0 && s.armed == 0 { v.key(.Escape,ui.slab.Mods {},.Drawer { panel:0 }) }
     if !s.typing {
-        v.key(.Space, ui.slab.Mods {}, .Play)
-        v.key(.Left, ui.slab.Mods {}, .Back)
-        v.key(.Right, ui.slab.Mods {}, .Forward)
+        if live_view(s) {
+            v.key(.Space,ui.slab.Mods {},.Transport { action:"play" })
+            v.key(.Left,ui.slab.Mods {},.Transport { action:"back" })
+            v.key(.Right,ui.slab.Mods {},.Transport { action:"next" })
+        } else {
+            v.key(.Space,ui.slab.Mods {},.Play)
+            v.key(.Left,ui.slab.Mods {},.Back)
+            v.key(.Right,ui.slab.Mods {},.Forward)
+        }
         v.key(.Char { ch: 91 }, ui.slab.Mods {}, .Previous)
         v.key(.Char { ch: 93 }, ui.slab.Mods {}, .Next)
         v.key(.Char { ch: 45 }, ui.slab.Mods {}, .Out)

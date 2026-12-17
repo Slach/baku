@@ -88,7 +88,8 @@ fn poll_cameras(mut s: Studio, mut link: SceneLink) -> bool
         if link.cameras_at == 0 || std.sys.Clock.now() < link.cameras_at { return false }
         link.cameras_at = 0
         link.inventory = .Null
-        if !link.cameras.open(link.root,s.vp.session,"scene.inspect") { return false }
+        link.fetching_all = link.full
+        if !link.cameras.request(link.root,s.vp.session,"scene.inspect",if link.full { [] } else { ["CAMERA"] },0) { return false }
     }
     let status = link.cameras.poll()
     if status == 0 { return false }
@@ -97,11 +98,17 @@ fn poll_cameras(mut s: Studio, mut link: SceneLink) -> bool
     let doc = field(link.cameras.header,"result")
     if link.inventory is .Null {
         let names: Vec<str> = []
-        for ob in values(field(doc,"objects")) { names.push(get(ob,"name")) }
+        s.vp.time.range(doc)
+        let entities = values(field(doc,"objects"))
+        if link.fetching_all && entities.len() > 0 {
+            inspect_entities(mut s.vp.tree,entities,field(doc,"collections"))
+            link.full = false
+        }
+        for ob in entities { if get(ob,"type") == "CAMERA" { names.push(get(ob,"name")) } }
         if names.len() > 0 {
             link.inventory = doc
-            let _ = link.cameras.request(link.root,s.vp.session,"scene.object_inspect",names)
-            return false
+            let _ = link.cameras.request(link.root,s.vp.session,"scene.object_inspect",names,0)
+            return true
         }
         if !(field(doc,"objects") is .List { .. }) { return false }
         active_only(mut link.state.packet)

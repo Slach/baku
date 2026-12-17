@@ -31,8 +31,13 @@ answer the first. Keep the other two in one 48 pt bar.
 - Show only available actions. No idle Cancel Job, build without an editable
   film, or idle-worker badges. Confirm cancellation in place against the
   displayed job and session. Keep secondary controls in their owning panel.
-- Float shading and camera controls on the image. No permanent navigation
-  strip or tutorial footer. Attach scene context to a conversation silently.
+- Float shading and camera controls on the image. Dock scene transport at
+  the bottom of the same surface. Give the frame, range and rate one quiet
+  readout. The drag target and the camera must never own the same gesture.
+- Keep search and filter counts above the scrolling Outliner. Use distinct
+  silhouettes for collections, meshes, cameras, lights, rigs and helpers.
+  Search reveals matching branches; clearing it restores the user's tree.
+  Attach scene context to a conversation silently.
 
 ## Establish a quiet hierarchy
 

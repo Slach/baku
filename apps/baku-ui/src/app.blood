@@ -169,7 +169,7 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
             // A paused peer returns to the normal idle cadence after one tick.
             let burst = link.watch.rx.len() > 0 && std.sys.Clock.now()-link.watch.last < 4000000
             let wait = if burst || (benchmark && s.vp.version > 0) { 0u64 } else if s.vp.held { 1u64 }
-                else if s.playing || rolling { 4u64 } else { 30u64 }
+                else if s.playing || s.vp.time.playing || rolling { 4u64 } else { 30u64 }
             sh.poll_window(wait, mut batch, mut w, text)
         }
         let old = s.frame
@@ -178,6 +178,7 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
         for i in 0..n {
             let e = ev.get(i)
             if e.input(w.eph.pointer_x, w.eph.pointer_y) is .Some(input) {
+                if search_input(mut s,mut w,input,e,sh) { continue }
                 if chat_input(mut s,mut w,input,e,sh) { continue }
                 let armed = s.armed
                 let consumed = interrupt_cancel(mut s, w, input)
@@ -289,6 +290,7 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
         if live_view(s) && size_scene(mut s.vp,w.slab.v.vw,w.slab.v.vh,sh.pixel_size(),s.kit.hair) {
             if s.vp.fitted && !s.vp.rig.gate && s.vp.version > 0 { frame_scene(mut s,false) }
         }
+        if scroll_tree(mut s,w) { w.invalidate() }
         let before_frame = s.vp.presented
         let orbiting = benchmark && s.vp.version > 0
         let begin = if orbiting { std.sys.Clock.now() } else { 0u64 }

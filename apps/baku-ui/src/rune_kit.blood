@@ -160,6 +160,28 @@ fn glyph_paint(g: Glyph, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
             c.line(gp(g, c, 0.36, 0.14), gp(g, c, 0.82, 0.14), st); c.line(gp(g, c, 0.82, 0.14), gp(g, c, 0.82, 0.68), st); c.line(gp(g, c, 0.82, 0.68), gp(g, c, 0.66, 0.68), st); c.line(gp(g, c, 0.36, 0.14), gp(g, c, 0.36, 0.3), st)
             c.line(gp(g, c, 0.18, 0.32), gp(g, c, 0.64, 0.32), st); c.line(gp(g, c, 0.64, 0.32), gp(g, c, 0.64, 0.86), st); c.line(gp(g, c, 0.64, 0.86), gp(g, c, 0.18, 0.86), st); c.line(gp(g, c, 0.18, 0.86), gp(g, c, 0.18, 0.32), st)
         }
+        21 => {
+            c.line(gp(g,c,0.5,0.1),gp(g,c,0.09,0.85),st)
+            c.line(gp(g,c,0.09,0.85),gp(g,c,0.91,0.85),st)
+            c.line(gp(g,c,0.91,0.85),gp(g,c,0.5,0.1),st)
+        }
+        22 => {
+            c.line(gp(g,c,0.2,0.8),gp(g,c,0.8,0.2),stroke(g,s/5.0))
+            for p in [gp(g,c,0.17,0.7),gp(g,c,0.3,0.83),gp(g,c,0.7,0.17),gp(g,c,0.83,0.3)] {
+                c.arc(p,s*0.085,0.0,6.2832,st)
+            }
+        }
+        23 => {
+            let o = gp(g,c,0.5,0.57)
+            for pt in [gp(g,c,0.5,0.08),gp(g,c,0.1,0.81),gp(g,c,0.9,0.81)] { c.line(o,pt,st) }
+        }
+        24 => {
+            c.line(gp(g,c,0.09,0.32),gp(g,c,0.91,0.32),st)
+            c.line(gp(g,c,0.09,0.32),gp(g,c,0.09,0.83),st)
+            c.line(gp(g,c,0.91,0.32),gp(g,c,0.91,0.83),st)
+            c.line(gp(g,c,0.09,0.83),gp(g,c,0.91,0.83),st)
+            c.line(gp(g,c,0.09,0.17),gp(g,c,0.39,0.17),st)
+        }
         _ => { c.arc(gp(g, c, 0.5, 0.5), s * 0.16, 0.0, 6.2832, stroke(g, s * 0.32)) }
     }
     c
@@ -171,13 +193,13 @@ fn shape_of(symbol: str) -> u8 {
         "backward.end.fill" => 5, "forward.end.fill" => 6, "flag.fill" | "flag" => 7, "checkmark" | "checkmark.circle" | "checkmark.seal" => 8
         "xmark" | "xmark.circle" => 9, "exclamationmark.triangle" | "exclamationmark.triangle.fill" => 10
         "plus" => 11, "minus" => 12, "cpu" => 13, "waveform" => 14, "cube" => 15, "video" => 16, "sun.max" => 17
-        "hammer" | "hammer.fill" => 18, "stop.fill" => 19, "doc.on.doc" => 20, _ => 0
+        "hammer" | "hammer.fill" => 18, "stop.fill" => 19, "doc.on.doc" => 20, "triangle" => 21, "rig" => 22, "axes" => 23, "folder" => 24, _ => 0
     }
 }
 
 /// An SF Symbol `size` points tall in a square `box`, or its line drawing where the host has none.
 pub fn icon(mut v: ui.slab.View<Msg>, k: Kit, key: str, symbol: str, box: f32, size: f32, color: u32) {
-    if k.symbols { v.sf_symbol(key, symbol, box, size, 1u8, .Color { color: rgb(color) }) }
+    if k.symbols && symbol != "rig" && symbol != "axes" { v.sf_symbol(key, symbol, box, size, 1u8, .Color { color: rgb(color) }) }
     else { v.canvas(key, ui.slab.Size { w: box, h: box }, Glyph { shape: shape_of(symbol), size, ink: rgb(color) }, glyph_paint) }
     v.decorative()
 }

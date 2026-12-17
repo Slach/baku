@@ -6,6 +6,7 @@ pub enum Msg {
     Connection { action: str }, ServerEdit { change: ui.FieldChange }, ThreadEdit { change: ui.FieldChange }
     Drawer { panel: u64 }, Disclosure { key: str }, Destination { kind: str, path: str }, Prompt { change: ui.FieldChange }, Send
     View { action: str }, CameraView { name: str }, Shade { i: u64 }
+    Transport { action: str }, Search { change: ui.FieldChange }, Filter { kind:u64 }, Branch { i:u64 }, Entity { i:u64 },
     Play, Previous, Next, Back, Forward, In, Out, Fit, Ruler, Flag, Copy, Build, Cancel, Disarm, Lint, Analyze
     Confirm { deadline: u64 }, Compare, Reviewed, Reveal, Changes
     Mode { scene: bool }, Tab { i: u64 }, ClipAt { i: u64 }, StemAt { i: u64 }, Pick { i: u64 }
@@ -152,6 +153,20 @@ impl ui.slab.App<Msg> for Studio {
             .CameraView { name } => look_through(mut s,name)
             .View { action } => scene_action(mut s,action)
             .Shade { i } => { if i < 4 { s.vp.shading = i; scene_action(mut s,"shade") } }
+            .Transport { action } => scene_transport(mut s,action)
+            .Search { change } => {
+                if s.vp.tree.search.apply_change(change) is .Changed { filter_tree(mut s.vp.tree,true) }
+            }
+            .Filter { kind } => { s.vp.tree.filter = kind; filter_tree(mut s.vp.tree,true) }
+            .Branch { i } => toggle_tree(mut s.vp.tree,i)
+            .Entity { i } => {
+                if i < s.vp.tree.nodes.len() {
+                    let name = s.vp.tree.nodes[i].name.clone()
+                    if s.vp.tree.nodes[i].kind == "CAMERA" && camera_choice(s.vp.packet,name) > 0 { look_through(mut s,name) }
+                    else if s.vp.cycles { leave_render(mut s.vp) }
+                    choose_object(mut s,name)
+                }
+            }
             .Play => {
                 if !s.playing && s.frame + 1 == s.project.total { seek(mut s, 0) }
                 s.playing = !s.playing
@@ -165,7 +180,7 @@ impl ui.slab.App<Msg> for Studio {
             .Out => zoom(mut s, false)
             .Fit => { s.span = s.project.total; s.left = 0; s.phase = 0.0; s.event = "zoom" }
             .Ruler => { s.event = "scrub" }
-            .Mode { scene } => { s.scene = scene; s.tab = 0; s.event = "mode" }
+            .Mode { scene } => { s.playing = false; s.scene = scene; s.tab = 0; s.event = "mode" }
             .Tab { i } => { s.tab = i; s.event = "inspector" }
             .ClipAt { i } => { seek(mut s, s.project.clips[i].start); s.event = "select_clip"; s.tab = 0 }
             .StemAt { i } => { s.stem = i; s.tab = 1; s.event = "select_stem" }

@@ -62,10 +62,10 @@ fn be32(b: [u8]) -> u64 {
 
 fn Rpc.open(mut r: Rpc, root: str, target: str, cmd: str) -> bool
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    r.request(root,target,cmd,[])
+    r.request(root,target,cmd,[],0)
 }
 
-fn Rpc.request(mut r: Rpc, root: str, target: str, cmd: str, names: Vec<str>) -> bool
+fn Rpc.request(mut r: Rpc, root: str, target: str, cmd: str, names: Vec<str>, frame: i64) -> bool
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     r.close()
     r.rx.clear()
@@ -82,11 +82,21 @@ fn Rpc.request(mut r: Rpc, root: str, target: str, cmd: str, names: Vec<str>) ->
     if cmd != "session.list" && broker { params.add("session",.Str { value:name.clone() }) }
     if cmd == "session.watch" { params.add("interval_ms",parse("40")) }
     if cmd == "scene.preview" { params.add("samples",parse("4")) }
+    if cmd == "script.run" {
+        if broker || frame < -1048574 || frame > 1048574 { return false }
+        // The daemon's native scene API exposes frame_set via script.run.
+        // Source is constant; the only input is a bounded numeric parameter.
+        params.add("code",.Str { value:"C.scene.frame_set(params.frame); return C.scene.frame_current" })
+        let data = std.json.object()
+        data.add("frame",parse("$frame"))
+        params.add("params",data.finish())
+        params.add("atomic",parse("false"))
+    }
     if cmd == "scene.inspect" || cmd == "scene.object_inspect" {
         if broker { return false }
         if cmd == "scene.inspect" {
-            params.add("type_filter",parse("[\"CAMERA\"]"))
-            params.add("limit",parse("32768"))
+            if names.len() > 0 { params.add("type_filter",parse("[\"CAMERA\"]")) }
+            // An unfiltered detail request also carries the collection tree.
             params.add("detail",parse("true"))
         } else {
             if names.len() == 0 { return false }

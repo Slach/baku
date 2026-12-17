@@ -143,8 +143,7 @@ fn outliner(s: Studio, mut v: ui.slab.View<Msg>, c: Clip) {
     section(mut v, "scene", "SCENE OBJECTS", "${c.objects.len()}")
     if c.objects.len() == 0 { label(mut v, "empty", "No scene inventory supplied for this take", 0.0, 22.0, 12.0, ui.FACE_REGULAR, FAINT) }
     let rows = v.col("objects", .Fill, .Hug, 1.0)
-    if c.objects.len() > MAX_OBJECTS { label(mut v, "more", "Showing the first $MAX_OBJECTS of ${c.objects.len()}", 0.0, 22.0, 11.5, ui.FACE_REGULAR, FAINT) }
-    for i in 0..std.num.min(MAX_OBJECTS, c.objects.len()) {
+    for i in 0..c.objects.len() {
         let name = c.objects[i]
         let chosen = name == s.object
         // An object a finding names carries the finding's mark, so the list reads as a to-do.
@@ -195,19 +194,6 @@ fn changes(s: Studio, mut v: ui.slab.View<Msg>) {
 fn shot_panel(s: Studio, mut v: ui.slab.View<Msg>) {
     let k = s.kit
     let c = s.project.clips[scene_index(s)]
-    if live_view(s) {
-        let p = s.vp.packet
-        headline(mut v,k,"LIVE SCENE",short(s.vp.session,15),Role.Ok,"")
-        let facts = panel(mut v,k,"facts")
-        fact(mut v,"frame","Scene frame","${p.frame}")
-        let cam = if s.vp.cycles { engine.Rig {}.current(p) } else { s.vp.rig.current(p) }
-        fact(mut v,"camera","Camera",if cam.name == "" { "—" } else { "${short(cam.name,16)}  ·  ${lens_label(cam)}" })
-        v.end(move facts)
-        let current = Clip { objects: p.objects.clone(), camera: p.camera.clone(), source: p.frame, start: s.frame }
-        findings(s,mut v,current)
-        outliner(s,mut v,current)
-        return
-    }
     let changed = s.diff.shots.contains(c.shot)
     headline(mut v, k, short(std.text.upper(c.shot), 12), short(c.take, 10), Role.Neutral, if changed { "changed since r${s.diff.base}" } else { "" })
     label(mut v, "blend", short(first(c.blend, "No linked .blend"), 46), 0.0, 18.0, 11.0, MONO, FAINT)
@@ -394,6 +380,11 @@ pub fn inspector(s: Studio, mut v: ui.slab.View<Msg>) {
     segments(mut v, k, "inspector", ["Shot", "Audio", "Retakes", "Farm"],
         ["active=${s.tab == 0}", "active=${s.tab == 1}", "active=${s.tab == 2}", "active=${s.tab == 3}"],
         [if s.scene { "Scene" } else { "Shot" }, "Audio", "Retakes", "Farm"], s.tab, INNER, BASE, pick_tab)
+    if live_view(s) && s.tab == 0 {
+        live_outliner(s,mut v)
+        v.end(move pane)
+        return
+    }
     let content = v.scroll("panel${s.tab}", .Fill, .Fill, 0.0)
     match s.tab {
         1 => audio_panel(s, mut v)

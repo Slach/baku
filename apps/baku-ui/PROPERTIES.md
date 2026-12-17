@@ -124,6 +124,12 @@ changes height alone. Lens checks compare a wide and telephoto view on the
 same sensor. The Metal test projects both ends of each extended corner ray
 into a square viewport, verifies the authored gate and checks self-hiding.
 
+**P-UI-12** checks signed frame ranges, play and pause, keyboard steps,
+endpoint clamps and pointer scrubbing without moving the Edit playhead.
+Outliner tests search a 2,005-entity inventory, open a result beyond the
+first screen, exercise filtering and disclosure, distinguish entity icons,
+and retain parent links in nested collection metadata.
+
 For a live regression, build the [Metal viewer](README.md#live-scene-on-apple-silicon)
 and observe a disposable session with `--scene-stats` and a separate UI home.
 Add, move and remove a visible object from a second client. Compare inventory,

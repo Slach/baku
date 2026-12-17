@@ -1160,3 +1160,99 @@ test "P-UI-11 camera record uses authored sensor fit and lens" {
     assert std.f32.abs(w*26.0-16.0) < 0.001 && std.f32.abs(t*85.0-16.0) < 0.001
     assert w/t > 3.26
 }
+
+test "P-UI-12 Scene start, scrub, step and play are independent of the Edit timeline" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        let edit = s.frame
+        s.scene = true
+        s.live.session = "layout"
+        s.vp = SceneView { session:"layout", version:1 }
+        s.vp.time.range(parse("{\"frame_start\":-5,\"frame_end\":495,\"fps\":25}"))
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project),900.0,800.0)
+        w.prefer(.Instant)
+        let sh = ui.slab.FakeShell {}
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert check_frame(w,s,true) == ""
+        assert press(mut w,mut s,"baku.scene.time.first") && s.vp.time.frame == -5
+        w.input(mut s,.Key { key:.Right })
+        assert s.vp.time.frame == -4 && s.vp.time.pending
+        w.input(mut s,.Key { key:.Left })
+        assert s.vp.time.frame == -5
+        let width = 900.0-SIDE-s.kit.hair
+        let x = RAIL_X+rail_span(width)*0.5
+        assert scene_drag(mut s,.Down { x,y:766.0 },width,800.0)
+        assert s.vp.time.dragging && s.vp.time.frame == 245
+        assert scene_drag(mut s,.Move { x:999.0,y:760.0 },width,800.0)
+        assert scene_drag(mut s,.Up { x:999.0,y:710.0 },width,800.0)
+        assert !s.vp.time.dragging && s.vp.time.frame == 495
+        w.input(mut s,.Key { key:.Space })
+        assert s.vp.time.playing && s.vp.time.frame == -5
+        assert !s.vp.time.advance(1000000000)
+        assert s.vp.time.advance(1120000000) && s.vp.time.frame == -2
+        w.input(mut s,.Key { key:.Space })
+        assert !s.vp.time.playing && s.frame == edit && !s.playing
+        assert press(mut w,mut s,"baku.scene.time.last") && s.vp.time.frame == 495
+        s.vp.time.observe(42)
+        assert s.vp.time.frame == 495
+        s.vp.time.pending = false
+        s.vp.time.observe(42)
+        assert s.vp.time.frame == 42
+    }
+}
+
+test "P-UI-12 Outliner filters the full hierarchy and realizes distant results" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.scene = true
+        s.live.session = "layout"
+        s.vp = SceneView { session:"layout",version:1 }
+        let nodes: Vec<EntityNode> = []
+        for i in 0..2000u64 { nodes.push(EntityNode { name:"actor_part$i", kind:"MESH" }) }
+        nodes.push(EntityNode { name:"Lens",kind:"CAMERA" })
+        nodes.push(EntityNode { name:"Key",kind:"LIGHT" })
+        nodes.push(EntityNode { name:"Skeleton",kind:"ARMATURE" })
+        nodes.push(EntityNode { name:"Root",kind:"EMPTY",collection:"Stage" })
+        nodes.push(EntityNode { name:"Prop",kind:"MESH",parent:"Root",collection:"Stage" })
+        build_tree(mut s.vp.tree,move nodes)
+        assert s.vp.tree.counts[0] == 2005 && s.vp.tree.counts[1] == 2001
+        assert s.vp.tree.nodes[2004].owner == 2003
+        let parent = s.vp.tree.nodes[1999].owner
+        assert s.vp.tree.nodes[parent].name == "actor" && !s.vp.tree.rows.contains(1999)
+        toggle_tree(mut s.vp.tree,parent)
+        assert s.vp.tree.rows.contains(1999)
+        toggle_tree(mut s.vp.tree,parent)
+        assert !s.vp.tree.rows.contains(1999)
+        s.vp.tree.search.set("PART1999")
+        filter_tree(mut s.vp.tree,true)
+        assert s.vp.tree.rows.len() == 2 && s.vp.tree.rows[1] == 1999
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+        let sh = ui.slab.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert check_frame(w,s,true) == ""
+        assert press(mut w,mut s,"baku.scene.object.actor_part1999") && s.object == "actor_part1999"
+        s.vp.tree.search.set("")
+        assert press(mut w,mut s,"baku.scene.type.Cam")
+        assert s.vp.tree.rows.contains(2000) && !s.vp.tree.rows.contains(1999)
+        assert press(mut w,mut s,"baku.scene.type.Light") && s.vp.tree.rows.contains(2001) && !s.vp.tree.rows.contains(2000)
+        assert press(mut w,mut s,"baku.scene.type.Rig") && s.vp.tree.rows.contains(2002)
+        assert press(mut w,mut s,"baku.scene.type.Other") && s.vp.tree.rows.contains(2003)
+        let seen: Vec<str> = []
+        for kind in ["GROUP","MESH","CAMERA","LIGHT","ARMATURE","CURVE","EMPTY"] {
+            let symbol = entity_symbol(kind)
+            assert !seen.contains(symbol) && shape_of(symbol) != 0
+            seen.push(symbol)
+        }
+    }
+}
+
+test "P-UI-12 collections keep parent links and the most specific membership" {
+    let tree = Outliner {}
+    let objects = parse("[{\"name\":\"stage_table\",\"type\":\"EMPTY\"},{\"name\":\"stage_top\",\"type\":\"MESH\",\"parent\":\"stage_table\"}]")
+    let collections = parse("[{\"name\":\"Set\",\"names\":{\"MESH\":[\"stage_top\"]},\"children\":[{\"name\":\"stage\",\"names\":{\"MESH\":[\"stage_top\"],\"EMPTY\":[\"stage_table\"]}}]}]")
+    inspect_entities(mut tree,values(objects),collections)
+    assert tree.nodes[1].owner == 0
+    assert tree.nodes[tree.nodes[0].owner].name == "stage"
+    assert tree.nodes[1].prefix == "stage" && tree.counts[0] == 2
+}

@@ -1,0 +1,177 @@
+namespace baku
+
+// The scene clock belongs to the session, independently of the Edit playhead.
+// Only the newest unsent seek survives a burst. A submitted seek is drained
+// before another is sent, and the watch remains authoritative for geometry.
+struct SceneTime {
+    start: i64 = 1, end: i64 = 250, fps: f64 = 24.0
+    frame: i64 = 1, playing: bool = false, dragging: bool = false
+    pending: bool = false, waiting: bool = false, tick: u64 = 0, sent: i64 = 1
+}
+
+fn SceneTime.range(mut t: SceneTime, doc: std.json.Value) {
+    let start = std.num.parse_i64(get(doc,"frame_start")) ?? t.start
+    let end = std.num.parse_i64(get(doc,"frame_end")) ?? t.end
+    let rate = std.num.parse_f64(get(doc,"fps")) ?? t.fps
+    if start >= -1048574 && end <= 1048574 && end >= start { t.start = start; t.end = end }
+    if rate > 0.0 && rate <= 1000.0 { t.fps = rate }
+}
+
+fn SceneTime.observe(mut t: SceneTime, n: i64) {
+    if !t.pending && !t.playing && !t.dragging && (!t.waiting || n == t.sent) { t.frame = n }
+    if n == t.sent { t.waiting = false }
+}
+
+fn SceneTime.seek(mut t: SceneTime, n: i64) {
+    t.frame = std.num.clamp(n,t.start,t.end)
+    t.pending = true
+}
+
+fn scene_transport(mut s: Studio, action: str) {
+    if !live_view(s) || s.vp.offline || machine_of(s.vp.session) != "local" { return }
+    let t = s.vp.time
+    if action == "play" {
+        s.vp.time.playing = !t.playing
+        s.vp.time.tick = 0
+        if !t.playing && t.frame >= t.end { s.vp.time.seek(t.start) }
+    } else {
+        s.vp.time.playing = false
+        let n = match action {
+            "first" => t.start
+            "back" => t.frame-1
+            "next" => t.frame+1
+            "last" => t.end
+            _ => return
+        }
+        s.vp.time.seek(n)
+    }
+    leave_render(mut s.vp)
+    s.vp.menu = false
+    s.event = "scene.$action"
+}
+
+fn SceneTime.advance(mut t: SceneTime, now: u64) -> bool {
+    if !t.playing { return false }
+    let period = (1.0e9/t.fps).to_u64()
+    if t.tick == 0 { t.tick = now+period }
+    if now < t.tick { return false }
+    let n = 1+(now-t.tick)/period
+    t.tick += n*period
+    t.seek(t.frame+n.to_i64())
+    if t.frame == t.end { t.playing = false }
+    true
+}
+
+fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    if s.vp.offline || machine_of(s.vp.session) != "local" { return false }
+    let changed = s.vp.time.advance(std.sys.Clock.now())
+    let failed = false
+    if link.seek.raw >= 0 {
+        let status = link.seek.poll()
+        if status == 0 { return changed }
+        link.seek.close()
+        failed = status < 0 || std.json.encode(field(link.seek.header,"ok")) != "true"
+        if !failed && s.vp.packet.frame == s.vp.time.sent { s.vp.time.waiting = false }
+    }
+    if !failed && s.vp.time.pending {
+        s.vp.time.pending = false
+        s.vp.time.sent = s.vp.time.frame
+        s.vp.time.waiting = true
+        failed = !link.seek.request(link.root,s.vp.session,"script.run",[],s.vp.time.frame)
+    }
+    if failed {
+        s.vp.time.playing = false
+        s.vp.time.pending = false
+        s.vp.time.waiting = false
+        s.vp.time.frame = s.vp.packet.frame
+        s.status = first(link.seek.error,"Scene seek unavailable")
+        return true
+    }
+    changed
+}
+
+const SCENE_DECK: f32 = 42.0
+const RAIL_X: f32 = 186.0
+
+fn rail_span(width: f32) -> f32 { std.f32.max(1.0,width-RAIL_X-220.0) }
+
+fn scene_scrub(mut t: SceneTime, x: f32, width: f32) {
+    let f = std.num.clamp((x-RAIL_X)/rail_span(width),0.0f32,1.0f32)
+    t.playing = false
+    t.seek(t.start+((t.end-t.start).to_f32()*f+0.5).to_i64())
+}
+
+fn scene_drag(mut s: Studio, input: ui.slab.Input, width: f32, height: f32) -> bool {
+    if s.vp.offline || machine_of(s.vp.session) != "local" { return false }
+    match input {
+        .Down { x,y } => {
+            if y < height-14.0-SCENE_DECK || y > height-14.0 || x < RAIL_X || x > RAIL_X+rail_span(width) { return false }
+            s.vp.held = false
+            s.vp.menu = false
+            leave_render(mut s.vp)
+            s.vp.time.dragging = true
+            scene_scrub(mut s.vp.time,x,width)
+        }
+        .Move { x,.. } | .Up { x,.. } => {
+            if !s.vp.time.dragging { return false }
+            scene_scrub(mut s.vp.time,x,width)
+            if input is .Up { .. } { s.vp.time.dragging = false }
+        }
+        .Cancel => { s.vp.time.dragging = false; return false }
+        _ => return false
+    }
+    true
+}
+
+@derive(Copy)
+struct SceneRail { t: f32, span: u64 }
+
+fn paint_scene_rail(r: SceneRail, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    let w = c.bounds.w
+    let y = c.bounds.h*0.5
+    let play = std.num.clamp(w*r.t,2.0f32,w-2.0)
+    let track = ui.canvas.StrokeStyle { width:2.0,ink:rgb(0x515159),caps:ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(0.0,y),ui.canvas.Pt.new(w,y),track)
+    c.line(ui.canvas.Pt.new(0.0,y),ui.canvas.Pt.new(play,y),ui.canvas.StrokeStyle { width:2.0,ink:rgb(0xb4b4be) })
+    let step = 1u64
+    while step.to_f32()*w < 9.0*r.span.to_f32() { step *= 2 }
+    for i in 0..(r.span/step)+1 {
+        let x = i.to_f32()*step.to_f32()/r.span.to_f32()*w
+        let h = if i%5 == 0 { 6.0f32 } else { 3.0f32 }
+        c.line(ui.canvas.Pt.new(x,y-h-2.0),ui.canvas.Pt.new(x,y-2.0),ui.canvas.StrokeStyle { width:1.0,ink:rgb(0x85858d) })
+    }
+    c.line(ui.canvas.Pt.new(play,y-9.0),ui.canvas.Pt.new(play,y+9.0),ui.canvas.StrokeStyle { width:2.5,ink:rgb(ACCENT),caps:ui.CAP_ROUND })
+    c.tri_solid(ui.canvas.Pt.new(play-4.0,y-10.0),ui.canvas.Pt.new(play+4.0,y-10.0),ui.canvas.Pt.new(play,y-4.0),rgb(ACCENT),0u32)
+    c
+}
+
+fn scene_deck(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
+    let t = s.vp.time
+    let row = v.aligned("scene-time",.Fill,.Fixed(SCENE_DECK),0.0,.Center)
+    v.style(ui.slab.Style { fill_color:.Some(ui.Color.srgb(23,23,26,0.96)),radius:12.0,
+        border_w:s.kit.hair,border_color:.Some(rgb(0x444448)),pad:ui.slab.Insets.xy(10.0,0.0) })
+    let live = machine_of(s.vp.session) == "local" && !s.vp.offline
+    if live {
+        let names = ["Start","Step back",if t.playing { "Pause" } else { "Play" },"Step forward","End"]
+        let symbols = ["backward.end.fill","backward.frame.fill",if t.playing { "pause.fill" } else { "play.fill" },"forward.frame.fill","forward.end.fill"]
+        let ids = ["first","back","play","next","last"]
+        for i in 0..5u64 {
+            button(mut v,s.kit,Btn { key:"scene.time.${ids[i]}",label:names[i].clone(),symbol:symbols[i].clone(),icon_only:true,
+                tone:if i == 2 { Tone.Primary } else { Tone.Quiet },ground:CARD,round:true,width:30.0,height:30.0 },
+                .Transport { action:ids[i].clone() })
+        }
+    } else { label(mut v,"follow",if s.vp.offline { "Offline" } else { "Following host" },150.0,26.0,12.0,MEDIUM,MUTED) }
+    v.spacer("gap",.Fixed(12.0),.Fill)
+    let span = std.num.max(1i64,t.end-t.start).to_u64()
+    let rail = v.stack("scrub",.Fixed(rail_span(width)),.Fixed(32.0))
+    ax(mut v,"scene.scrub","Scene timeline","start=${t.start} end=${t.end} frame=${t.frame}")
+    v.canvas("ticks",ui.slab.Size { w:rail_span(width),h:32.0 },
+        SceneRail { t:(t.frame-t.start).to_f32()/span.to_f32(),span },paint_scene_rail)
+    v.decorative()
+    v.end(move rail)
+    v.spacer("gap2",.Fixed(10.0),.Fill)
+    let rate = std.text.fmt_f64_fixed(t.fps,if t.fps == t.fps.floor() { 0u64 } else { 2u64 })
+    label_at(mut v,"time","Frame ${t.frame} / ${t.end} · $rate fps",0.0,24.0,11.5,MONO,TEXT,.Right)
+    v.end(move row)
+}

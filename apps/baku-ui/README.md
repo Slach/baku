@@ -65,12 +65,28 @@ target/baku-ui /absolute/path/to/film --scene --session my-session
 ```
 
 Use a daemon supporting [session observation](../../SESSION-WATCH.md).
-Connecting by name only observes an existing session. To choose a file
+Connecting by name attaches to an existing session without starting it. To choose a file
 or running session, launch `target/baku-ui` without arguments.
 The default UI-only setup uses `scripts/sync-blood-gpu.sh --portable`
 when no engine has been staged. That build retains the film monitor and
 project inventory on Linux and macOS.
 
+- **Scene timeline**: drag the bottom ruler, step with Left/Right or use
+  Space to play and pause. The end controls seek the first and last scene
+  frames. The scene clock reads the session's range and frame rate, separate
+  from the Edit playhead. When metadata is unavailable it starts at 1–250,
+  24 fps. Playback can skip intermediate frames while the daemon evaluates
+  geometry. Only one seek is in flight; later input replaces the pending seek.
+  Local seeks use the native daemon socket and a fixed `script.run` call to
+  `C.scene.frame_set` with a numeric parameter. The farm watch port is
+  read-only: remote timelines follow the host.
+- **Outliner**: search the complete session inventory by name or filter
+  by type. Expand a collection, parent or name group with its disclosure.
+  Search reveals ancestors without changing saved disclosure state. The
+  branch uses abbreviated child labels; selection keeps the full name.
+  Select a camera to look through it. The tree realizes only the rows near
+  the scroll position. Local inspection includes hidden objects, helpers
+  and non-mesh types; peers show the inventory available on their stream.
 - Drag to orbit, Shift-drag or middle-drag to pan, scroll to dolly. Click
   geometry to select its nearest front face. **F** frames the selection,
   **A** fits the set and **0** resets the orbit. Initial fit uses the active
@@ -102,8 +118,8 @@ project inventory on Linux and macOS.
   validates sizes, indices and BLAKE3 digests, and applies revisions in order.
   Each hash owns one picking mesh and GPU slot for the subscription. Moving
   an instance updates its matrix without uploading its mesh again. The
-  client only requests local lint after a quiet interval or an explicit
-  action. Use `--scene-stats` to see incoming revision and buffer sizes.
+  client requests local lint on demand to keep the scene thread available
+  for time changes. Use `--scene-stats` to see incoming revision and buffer sizes.
 - On Metal, Dawn renders directly into a new IOSurface for each update.
   Its dimensions track both backing-pixel dimensions of the viewport, even
   across same-aspect resizes. The HUD overlays that surface.
@@ -315,7 +331,7 @@ target/baku-ui /path/to/film --frame 1600 --left 1280 --span 528 \
 Tabs: `shot`, `audio`, `retakes`, `farm`. `--scene` selects Scene.
 `--diagnostics` accepts the JSON from `ba edit get --args '{"wav":"…"}'`.
 `--flags FILE` imports a JSON array of pins; `--home DIR` isolates UI data
-and session discovery. `--since REV` sets the revision the change marks
+while `BAKU_RUNTIME_DIR` selects session discovery. `--since REV` sets the revision the change marks
 compare against. `--press ID,ID` presses controls by their `baku.` identity
 before the capture, through the same path Haunt uses, to show a state:
 
