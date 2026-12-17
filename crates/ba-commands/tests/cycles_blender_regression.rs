@@ -553,7 +553,9 @@ with open({bin_path:?}, 'wb') as f:
                     &json!({
                         "path": out_img.to_str().unwrap(),
                         "engine": "CYCLES",
-                        "device": device,
+                        // The scene and compute backend were selected above. AUTO preserves
+                        // that exact backend; render.frame does not accept OPTIX or METAL.
+                        "device": "AUTO",
                         "file_format": "PNG",
                         "frame": f,
                     }),
@@ -572,6 +574,55 @@ with open({bin_path:?}, 'wb') as f:
     }
 
     let (threshold, percent) = category_thresholds(cat);
+    // Blender 5.3 excludes this shader in BLOCKLIST_OPTIX_OSL_LIMITED:
+    // OptiX OSL has no trace(). Still test the GPU against the actual stock
+    // GPU render, and require the normal reference PNG on CPU as well.
+    if device == "OPTIX"
+        && blend
+            .file_name()
+            .is_some_and(|n| n == "osl_trace_shader.blend")
+    {
+        let stock =
+            crate::support::stock_blender().ok_or("stock Blender required for OptiX OSL")?;
+        let pattern = out_img.with_extension("stock-####.png");
+        let stock_image = out_img.with_extension("stock-0001.png");
+        let output = Command::new(stock)
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("BAKU_LIB_DIR")
+            .env_remove("BLENDER_SYSTEM_RESOURCES")
+            .env_remove("BLENDER_SYSTEM_SCRIPTS")
+            .env_remove("BLENDER_SYSTEM_DATAFILES")
+            .env_remove("OCIO")
+            .args(["-b", "--factory-startup"])
+            .arg(blend)
+            .args(["-E", "CYCLES", "-F", "PNG", "-o"])
+            .arg(&pattern)
+            .args(["-f", "1", "--", "--cycles-device", device])
+            .output()
+            .map_err(|e| format!("stock OptiX OSL: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "stock OptiX OSL: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        oiiotool_diff(oiiotool, &stock_image, out_img, threshold, percent)?;
+        return run_one_blend(
+            cat,
+            blend,
+            ref_img,
+            &out_img.with_extension("cpu.png"),
+            oiiotool,
+            "CPU",
+            extra_js,
+            handlers,
+            eng,
+            state,
+            cfg,
+            specs,
+        );
+    }
+
     oiiotool_diff(oiiotool, ref_img, out_img, threshold, percent)
 }
 
