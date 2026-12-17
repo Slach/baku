@@ -10,9 +10,9 @@
 Baku runs Blender 5.3 headless and keeps it warm, so an agent can build a scene, render it, look at the picture and fix what is wrong, the way a person does at the viewport. The agent drives it from the `ba` CLI or over MCP and writes its edits in [Psychoscript](https://github.com/anomalyco/psychoscript): JavaScript with the names of Blender's Python API, so what a model already knows about `bpy` carries over. There is no Blender window to keep open, no add-on to install and no Python.
 
 <p align="center">
-  <img alt="A glossy one-eyed mushroom toy on a cream paper sweep, rendered in Cycles" src="assets/readme/hero.jpg" width="820">
+  <img alt="Yellow goo pours onto a glossy one-eyed mushroom toy, spreads over the cap around the eye and drips off the rim" src="assets/readme/pour.webp" width="820">
 </p>
-<p align="center"><sub>Modelled, lit and rendered through Baku from one script: <a href="examples/mushroom.js">examples/mushroom.js</a>.</sub></p>
+<p align="center"><sub>Modelled, lit, simulated and rendered through Baku from two scripts: <a href="examples/mushroom.js">examples/mushroom.js</a> builds the toy, <a href="examples/goo.js">examples/goo.js</a> pours the goo.</sub></p>
 
 ```sh
 curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh
@@ -65,12 +65,13 @@ When a script fails, the reply says where, how to fix it, and that nothing chang
   <img alt="The same mushroom as a wireframe preview, a solid preview and the final render" src="assets/readme/previews.jpg" width="820">
 </p>
 
-The mushroom above took these rounds on an M4 Pro:
+The toy at the top of this page took these rounds on an M4 Pro:
 
 1. **Build.** One script made 37 objects, materials, lights and a camera, and rendered a draft, in 1.7 s.
 2. **Check.** `render.contact_sheet` rendered four angles in 5.7 s. A solid preview takes under 0.1 s, and a small edit returns in about 10 ms.
 3. **Fix.** The close-up showed the highlight floating off the pupil, which the hero angle hid. Two numbers changed and the sheet came back clean.
 4. **Render.** The final 1600×1000 frame at 200 samples took 11 s.
+5. **Pour.** A second script turned the toy's meshes into colliders and poured goo over it on the GPU fluid solver: 120 frames at 12.5 mm voxels solved in 134 s, then rendered in Cycles at 4.7 s a frame.
 
 <p align="center">
   <img alt="A contact sheet of four angles on the mushroom: hero, eye close-up, three-quarter and ground contact" src="assets/readme/sheet.jpg" width="820">

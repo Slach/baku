@@ -1,5 +1,5 @@
 // The Baku mushroom as a vinyl toy: 37 objects, materials, three lights, a paper sweep and a
-// 96-frame turntable, then a Cycles still. Everything in the README's pictures comes from this file.
+// 96-frame turntable, then a Cycles still. The README's pictures come from this file; goo.js pours the goo.
 //
 //   ba --session toy script examples/mushroom.js --root "$PWD" \
 //     --params '{"out":"'"$PWD"'/hero.png","blend":"'"$PWD"'/mushroom.blend"}'
