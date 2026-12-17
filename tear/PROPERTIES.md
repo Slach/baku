@@ -124,6 +124,50 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
   it, then reopen and seek the cache. Wet sample IDs persist and the closed
   film's back vertices remain at the authored local offset on every seek.
 
+#### V6 liquid
+
+Run `cargo test --manifest-path tear/Cargo.toml --test pbt_fluid_gpu --test mbt_fluid_gpu -- v6 --test-threads=1 --nocapture`.
+The V6 properties each run 32 generated cases on the same adapter, plus
+explicit regressions where specified. They skip without a wgpu adapter.
+The glass test shares its fixture with the legacy P-FLUID-GPU-15.
+
+- **P-FLUID-V6-MGPCG**: the diagnostic longitudinal wave on odd/even rectangular
+  grids, sealed or open, has nonzero initial divergence and relative L2
+  divergence below 1e-4 after 24 requested iterations. Separately, run the
+  production projection (4–6 cycles) in a partially filled tank with a GFM
+  free surface, submerged sphere cutting wet cells and a density jump of
+  1.2–4×. Both layers must lose at least 75% of their initial vertical plug
+  speed (RMS of all three components), with no penetration or speed clamps.
+- **P-FLUID-V6-VISCOSITY**: vary viscosity, direction and phase of a force-free
+  transverse shear. Relative to the inviscid transfer, the interior mode
+  follows `1/(1 + (mu/rho) k² dt)` within 0.03 and kinetic energy drops by
+  at least 10%. Relative drift stays below 0.2% for linear momentum and
+  1% for angular momentum, including APIC spin.
+- **P-FLUID-V6-APIC**: cyclic shear of both signs exercises the legacy
+  determinant above 1e6. Bound the reconstructed V6 Frobenius norm by
+  `6/dt` and absolute determinant by `1/dt³` using the actual substep
+  (10 ppm readback tolerance). Require saturation under rank-one and
+  full-rank stress across time steps, with no primary speed clamp.
+- **P-FLUID-V6-SPARSE**: compare dense and paged 8³ meshes at matched pitch
+  and kernel radius. Move to a disjoint page set, resize and return on the
+  same allocations. Check closed topology, counts, signed volume and seam
+  positions and normals in all three axes at every extraction.
+- **P-FLUID-V6-FOAM**: foam-off water and ArterialBlood have no cellular
+  scratch, secondary births or additional residency over master-off,
+  even with aerodynamic stripping enabled for blood. Check both through
+  reset against nucleating foam-on controls.
+- **P-FLUID-V6-RAYLEIGH-PLATEAU**: perturb a stationary oblique cylinder
+  at `kR = 2π/10`. The central mass mode grows by over 25% before pinch-off.
+  Within 96 ms a gap wider than two voxels separates the reconstructed
+  surface triangles while each lobe retains over half its original mass.
+- **P-FLUID-GPU-15-V6**: vary a subvoxel pane's offset. All primary markers
+  and mesh vertices must remain on the incident side, including at impact.
+  Check film and fog reconstruction support and reopen the sealed spray cache.
+- **M-FLUID-V6-REPLAY**: generated step, inspect, cancel, reset and re-init
+  histories with two timed pulses match complete particle records from an
+  uninterrupted unmeshed bake, including after rejected calls. Sparse mesh
+  counts and volume match a second reference inspected every frame.
+
 ### P-TEX texture extraction (`ba-imaging`)
 - **P-TEX-1** Perspective quads map corners and round-trip within 0.5 pixel.
 - **P-TEX-2** Tile edges match exactly. Sparse push-pull fills every hole with finite colour without inventing confidence.

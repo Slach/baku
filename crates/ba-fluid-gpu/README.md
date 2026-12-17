@@ -1,5 +1,67 @@
 # GPU liquids
 
+## Opt-in V6 liquid path
+
+Set `"v6":true` in the recipe (`domain.liquid.v6 = true` in Rust). Omitting
+the field keeps the previous presets and their serialized defaults. For example:
+
+```sh
+ba fluid solve --scene blood_spray --preset blood --frames 48 \
+  --recipe '{"v6":true,"pressure_iters":16,"foam":false,"meshing":{"surface_scale":2}}' \
+  --out-dir ./v6-jet
+```
+
+* **Pressure.** A positive `pressure_iters` is a work budget. V6 uses
+  at most `min(budget, clamp(ceil(budget/4),4,6))` V-cycles with a
+  relative preconditioned residual stop. The wave regression runs the
+  same capped solve. Budgets above 16 and mixtures use adjoint linear
+  transfers, rediscretized face conductances and two smoothing pairs.
+  Smaller single-phase budgets use constant transfers and a Galerkin
+  coarse operator for lower latency.
+  A deterministic scan compacts active 8³ tiles. A single workgroup solves
+  the 16³-and-smaller tail of the hierarchy. A globally sealed domain
+  removes the mean and sets a gauge. With obstacles, connected components
+  that do not reach any air or open boundary are balanced and pinned
+  separately. Ghost-fluid crossings use θ ≥ 0.1. Pressure and gradient
+  use the same per-cell mass-weighted Laplace jump for mixtures.
+* **Viscosity.** Active 8³ face bricks solve the symmetric staggered
+  stress system with mass-preconditioned CG. `viscosity_iters` is its
+  iteration budget; increasing it matters for stiff fluids. If any
+  phase has μ dt / (ρ dx²) > 0.01 or yield stress, project both before
+  and after stress. Reuse the same coarse operator. The second solve
+  preserves the target divergence without repeating the pressure jump.
+* **Markers.** Use inverse-mass weighted Jacobi corrections and implicit
+  radial pair cohesion in under-resolved regions. Only solitary primaries
+  leave grid transfer. Their own swept collision radius follows their
+  volume. Overlapping ballistic drops coalesce in the output mesh,
+  conserving volume and momentum. Mesh budgets count complete spheres;
+  capacity flags report any clipped output. RK3 transports markers
+  separately from FLIP momentum and the affine bounds scale with dt.
+  A V6 `lip_inlet` becomes active at the corresponding CFL interval.
+* **Foam.** Five compliant iterations act tangentially on the interface
+  or in 3D within thick foam. Dense bins use seven representatives and
+  the full occupancy count. A local MAC estimate allows thin-sheet
+  recovery up to 1.5 cells. Exported film is reconciled against the actual
+  triangles of the frame when a liquid surface is extracted first.
+  V6 `foam:false` skips the secondary pool and all secondary passes on
+  every preset including arterial blood. Ballistic primary water is
+  independent of this switch. Legacy arterial blood keeps its spray.
+* **Surface.** Half-pitch extraction grows the physical 8³ page pool from
+  the compacted count. The virtual directory remains dense. The initial
+  256-page pool grows with a 25% margin up to the binding and scene limits;
+  exhaustion is an explicit error. Reconstruction uses centroid-weighted covariance,
+  a particle-centred coverage floor for supported thin sheets,
+  volume-normalized ellipsoids and narrow-band morphological
+  closing with smoothing. `liquid_live_bytes()` reports allocated buffer
+  lengths; `liquid_buffer_bytes()` includes the planned high-water limit.
+
+Run `cargo run --release -p ba-fluid-gpu --example compare_liquid` for
+matched warm-frame timings, or `cargo test -p ba-fluid-gpu --test v6_pressure
+-- --nocapture` for relative L2 divergence of manufactured waves. Use `BA_FLUID_TIMINGS=1` on Linux for per-stage GPU times and append
+`-- --hose` to the benchmark for the 400×210×240 continuous inlet.
+Measure wall-clock times separately: timestamp collection adds a readback.
+
+
 ## Start with a recipe or raw values
 
 `ba fluid presets` and `ba.fluid.presets()` return the physical configuration, surface settings and optics for each recipe. Available: `water`, `blood` (`arterial_blood`), `thick_blood`, `slime`, `goo` (`ooze`), `honey`, `oil`, `milk`, `mercury`, `custom`. Staging a scene and choosing a liquid are independent.

@@ -126,6 +126,8 @@ pub struct FluidSession {
     band_summary: Option<BandSummary>,
     gas: Option<GpuGasSolver>,
     mesher: Option<GpuMesher>,
+    /// Export-only film data reconciled against this frame's actual surface.
+    render_drops: Option<(Vec<GpuWhitewater>, crate::sequence::PointFields)>,
     thin_film_cfg: Option<ThinFilmConfig>,
     thin_film: Option<ThinFilmSolver>,
     shallow_water_cfg: Option<ShallowWaterConfig>,
@@ -160,6 +162,7 @@ impl FluidSession {
             band_summary: None,
             gas: None,
             mesher: None,
+            render_drops: None,
             thin_film_cfg: None,
             thin_film: None,
             shallow_water_cfg: None,
@@ -174,6 +177,7 @@ impl FluidSession {
         config.validate()?;
         config.meshing.surface_scale = config.effective_surface_scale(u64::MAX);
         self.domain = Some(config);
+        self.render_drops = None;
         self.frame = 0;
         self.time_s = 0.0;
         self.cancelled.store(false, Ordering::SeqCst);
@@ -681,6 +685,64 @@ impl FluidSession {
                     // step: a frame is all-or-nothing, so once particles have been
                     // appended the step must run to completion to avoid committing a partial
                     // particle set (and desyncing a Coupled liquid/gas frame).
+                    if domain.liquid.v6 && domain.liquid.lip_inlet {
+                        let jets: Vec<_> = self
+                            .liquid_emitters
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| e.at_lip(&domain) && e.is_active(frame_idx))
+                            .collect();
+                        let speed = jets
+                            .iter()
+                            .map(|(_, e)| Vec3::from(e.initial_velocity).length())
+                            .fold(0., f32::max)
+                            .min(domain.max_speed);
+                        let budget = remaining;
+                        stats = Some(solver.step_with_inlets(
+                            frame_idx,
+                            time_s,
+                            &self.colliders,
+                            speed,
+                            |step, steps, palette, births| {
+                                for &(ei, emitter) in &jets {
+                                    if births.len() >= budget {
+                                        break;
+                                    }
+                                    let seed = domain.seed.wrapping_add(
+                                        (ei as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                                    );
+                                    let mut batch = emitter.emit_substep(
+                                        &domain, frame_idx, seed, budget, step, steps,
+                                    )?;
+                                    let end = f64::from(frame_idx)
+                                        + f64::from(step + 1) / f64::from(steps);
+                                    for (c, clearance) in self
+                                        .colliders
+                                        .iter()
+                                        .zip(&self.clearance)
+                                        .filter(|(c, _)| c.enabled)
+                                    {
+                                        let pose = c.pose(end, domain.frame_dt());
+                                        batch.retain(|p| {
+                                            clearance.clear(
+                                                &c.shape,
+                                                &pose,
+                                                Vec3::from_slice(&p.pos_mass),
+                                                skin,
+                                            )
+                                        });
+                                    }
+                                    if emitter.phase.is_some() {
+                                        palette.bind(ei, &mut batch);
+                                    }
+                                    batch.truncate(budget - births.len());
+                                    births.extend(batch);
+                                }
+                                Ok(())
+                            },
+                        )?);
+                        break;
+                    }
                     stats = Some(solver.step_frame(frame_idx, time_s, &self.colliders)?);
                     remaining = max_particles.saturating_sub(solver.particle_count() as usize);
                 }
@@ -802,6 +864,7 @@ impl FluidSession {
             }
         }
 
+        self.render_drops = None;
         self.frame = self.frame.saturating_add(1);
         if let Some(b) = liquid_tel.as_ref().and_then(|t| t.band) {
             let total = self.band_summary.get_or_insert_default();
@@ -941,6 +1004,16 @@ impl FluidSession {
                 self.frame
             )));
         }
+        if mesher.config().liquid.v6 && mesher.config().liquid.uses_foam() {
+            let (mut points, mut fields) = liquid.optical_drops()?;
+            crate::mesher::foam::reconcile(
+                &mesh,
+                &mut points,
+                &mut fields,
+                mesher.config().voxel_size(),
+            );
+            self.render_drops = Some((points, fields));
+        }
         Ok(mesh)
     }
 
@@ -987,6 +1060,9 @@ impl FluidSession {
     pub(crate) fn optical_drops(
         &self,
     ) -> FluidResult<(Vec<GpuWhitewater>, crate::sequence::PointFields)> {
+        if let Some(drops) = &self.render_drops {
+            return Ok(drops.clone());
+        }
         self.liquid
             .as_ref()
             .ok_or_else(|| FluidError::InvalidState("missing liquid".into()))?
@@ -1010,6 +1086,7 @@ impl FluidSession {
     /// Reset simulation state (frame=0, time=0, clear cancellation, clear GPU particle & grid buffers).
     pub fn reset(&mut self) -> FluidResult<()> {
         let _ = self.require_domain()?;
+        self.render_drops = None;
         self.frame = 0;
         self.time_s = 0.0;
         self.cancelled.store(false, Ordering::SeqCst);
