@@ -79,8 +79,11 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
     let resize = args.contains("--resize-bench")
     let benchmark = args.contains("--orbit-bench") || resize
     let playback_bench = args.contains("--playback-bench")
+    let local_bench = args.contains("--pack-bench")
+    let local = PackBench {}
+    if playback_bench { link.disabled = true; link.pack.unavailable = true }
     let bench = PlaybackBench {}
-    if (benchmark || playback_bench) && (!s.scene || output != "" || session == "" || !engine.HAS_SCENE) {
+    if (benchmark || playback_bench || local_bench) && (!s.scene || output != "" || session == "" || !engine.HAS_SCENE) {
         std.sys.Stdio.eprintln("Scene benchmark requires an interactive Metal window and --session NAME.")
         return 2
     }
@@ -169,8 +172,9 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
             let batch = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 64)
             // Drain an active burst without a window sleep per socket buffer.
             // A paused peer returns to the normal idle cadence after one tick.
-            let burst = link.watch.rx.len() > 0 && std.sys.Clock.now()-link.watch.last < 4000000
-            let wait = if burst || (benchmark && s.vp.version > 0) || (playback_bench && bench.warm > 0) { 0u64 } else if s.vp.held || s.vp.time.waiting || s.vp.time.playing || s.vp.time.dragging { 1u64 }
+            let burst = (link.watch.rx.len() > 0 && std.sys.Clock.now()-link.watch.last < 4000000) || link.pack.uploading ||
+                (link.transfer.rx.len() > 0 && std.sys.Clock.now()-link.transfer.last < 4000000)
+            let wait = if burst || (local_bench && local.warm > 0) || (benchmark && s.vp.version > 0) || (playback_bench && bench.warm > 0) { 0u64 } else if s.vp.held || s.vp.time.waiting || s.vp.time.playing || s.vp.time.dragging { 1u64 }
                 else if s.playing || rolling { 4u64 } else { 30u64 }
             sh.poll_window(wait, mut batch, mut w, text)
         }
@@ -182,7 +186,7 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
             if e.input(w.eph.pointer_x, w.eph.pointer_y) is .Some(input) {
                 // The benchmark owns its entire seek sequence. Ignore input
                 // delivered to the window during the initial scene load.
-                if playback_bench { continue }
+                if playback_bench || local_bench { continue }
                 if parameter_input(mut s,w,input) { w.invalidate(); continue }
                 if search_input(mut s,mut w,input,e,sh) { continue }
                 if chat_input(mut s,mut w,input,e,sh) { continue }
@@ -297,6 +301,11 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
             if s.vp.fitted && !s.vp.rig.gate && s.vp.version > 0 { frame_scene(mut s,false) }
         }
         if scroll_tree(mut s,w) { w.invalidate() }
+        if local_bench {
+            let result = local.step(mut s.vp,mut link,std.sys.Clock.now())
+            if result > 0 && !pack_throughput(mut s,mut link,mut gpu) { failed = true; open = false; continue(client) }
+            if result != 0 { failed = result < 0; open = false; continue(client) }
+        }
         if playback_bench {
             let result = bench.step(mut s.vp,mut link,std.sys.Clock.now())
             if result != 0 { failed = result < 0; open = false; continue(client) }
@@ -314,7 +323,7 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
             s.vp.dirty = true
             measured += 1
         }
-        link.measure = playback_bench && bench.warm > 0 && !bench.restore
+        link.measure = (playback_bench && bench.warm > 0 && !bench.restore) || (local_bench && local.warm > 0)
         if update_scene(mut s,mut link,mut gpu,mut sh) { w.invalidate() }
         if s.event != "" { emit(mut s, home, sh) }
         // Reserve from the validated panel, including an open option list.
@@ -339,8 +348,15 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
         if rolling { w.invalidate() }
         let update = w.step_host(s, mut sh)
         focus_chat(mut s,mut w)
-        let flush_start = if orbiting { std.sys.Clock.now() } else { 0u64 }
+        let flush_start = if orbiting || link.measure { std.sys.Clock.now() } else { 0u64 }
         if !(update is .Idle) { let _ = sh.flush(w.slab.v.decl.bytes.view_of(), update, w.wants_frame()) }
+        if link.measure {
+            link.flush_ns += std.sys.Clock.now()-flush_start
+            if local_bench && (update is .Idle || sh.core.gpu.error.is_some()) {
+                std.sys.Stdio.eprintln("Skipped native frame at ${s.vp.time.shown}")
+                failed = true; open = false
+            }
+        }
         if orbiting {
             let end = std.sys.Clock.now()
             if update is .Idle || s.vp.presented != before_frame + 1 {

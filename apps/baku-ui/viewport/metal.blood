@@ -2,6 +2,7 @@ namespace engine
 
 pub const HAS_SCENE: bool = true
 pub struct Monitor {
+    motion: MotionGpu = MotionGpu {}, wait_ns: u64 = 0
     runs: PlaybackRuns = PlaybackRuns {}
     shared: bool = true
     reversed: Vec<engine.gpu.Buffer> = []
@@ -90,36 +91,24 @@ fn open_monitor(mut m: Monitor) needs { engine.gpu.Dawn } fails { GpuError } {
     install_shader(mut m.apps[0])
 }
 
-pub fn Monitor.take_frame(m: Monitor) -> Option<IOSurface> needs { engine.gpu.Dawn } {
+pub fn Monitor.take_frame(mut m: Monitor) -> Option<IOSurface> needs { engine.gpu.Dawn } {
     if m.apps.len() == 0 || !m.shared { return .None }
-    m.apps[0].take_iosurface()
+    let start = engine.gpu.Dawn.now_ns()
+    let result = m.apps[0].take_iosurface()
+    m.wait_ns = engine.gpu.Dawn.now_ns()-start
+    move result
 }
 
-// A shared context has no staging buffer. If import or binding fails, migrate
-// this bank once to an ordinary headless renderer before retrying the frame.
 fn release_indices(mut m: Monitor) needs { engine.gpu.Dawn } {
     for buffer in m.reversed { if buffer.raw != 0 { engine.gpu.Dawn.buffer_release(buffer) } }
     m.reversed.clear()
 }
 
-fn migrate(mut m: Monitor, w: u64, h: u64) needs { engine.gpu.Dawn } fails { GpuError } {
-    let next = App.headless(w.to_u32(),h.to_u32())?
-    errdefer { next.close() }
-    install_shader(mut next)
-    for mesh in m.bank { let _ = next.renderer.add_mesh(mesh)? }
-    release_indices(mut m)
-    m.apps[0].close()
-    m.apps[0] = move next
-    m.shared = false
-}
-
-pub fn Monitor.fallback(mut m: Monitor, w: u64, h: u64) -> bool needs { engine.gpu.Dawn } {
-    (try migrate(mut m,w,h)).is_ok()
-}
-
 // A mesh slot is immutable for one subscription. Transform-only patches
 // update the instance matrix and never re-upload positions or edge masks.
 pub fn Monitor.reset(mut m: Monitor) needs { engine.gpu.Dawn } {
+    m.motion.close()
+    m.motion = MotionGpu {}
     release_indices(mut m)
     if m.apps.len() > 0 {
         for g in m.apps[0].renderer.meshes {
@@ -161,6 +150,7 @@ pub fn Monitor.store(mut m: Monitor, bytes: [u8]) -> bool needs { engine.gpu.Daw
         }
     }
     if (try m.apps[0].renderer.add_mesh(mesh)).is_err() { return false }
+    if !(try indexed_source(mut m.motion,m.apps[0].renderer,bytes,v,t)).is_ok() { return false }
     m.bank.push(move mesh)
     true
 }
@@ -385,11 +375,16 @@ fn paint_scene(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flag
         view.ao = Ao { mode: .Full, radius: c.ao_radius() }
         view.contacts = Contacts { mode: .High }
     }
+    if p.packed {
+        return motion_frame(mut m,p,c,mode,selected,flagged,w,h,v,view)?
+    }
+    m.motion.valid = false
     let base = m.apps[0].renderer.meshes.len()
     defer m.apps[0].renderer.meshes.truncate(base)
     let list = DrawList.new()
     for i in 0..p.parts.len() {
         let part = p.parts[i]
+        if !part.visible { continue }
         let tint = if mode == 1 { triple(part.color,0) } else if mode == 3 && flagged.contains(part.name) {
             vec3(0.94,0.085,0.034)
         } else { vec3(0.54,0.56,0.6) }
@@ -450,7 +445,7 @@ pub fn Monitor.pick(m: Monitor, p: Packet, c: Rig, u: f32, v: f32) -> str {
     let nearest = view.lens.far / ray.dir.dot(view.pose.forward)
     let name = ""
     for i in 0..p.parts.len() {
-        if p.parts[i].slot >= m.bank.len() { continue }
+        if !p.parts[i].visible || p.parts[i].slot >= m.bank.len() { continue }
         let mesh = m.bank[p.parts[i].slot]
         let matrix = part_matrix(p.parts[i])
         let second = if mirrored(matrix) { 2u64 } else { 1u64 }
@@ -466,6 +461,7 @@ pub fn Monitor.pick(m: Monitor, p: Packet, c: Rig, u: f32, v: f32) -> str {
 }
 
 pub fn Monitor.close(m: Monitor) needs { engine.gpu.Dawn } {
+    m.motion.close()
     for buffer in m.reversed { if buffer.raw != 0 { engine.gpu.Dawn.buffer_release(buffer) } }
     for a in m.apps { a.close() }
 }
@@ -662,4 +658,8 @@ test "P-UI-11 studio camera guides follow the lens, hide self and preserve gate 
     let .Some(orbit) = c.resolved(p,1000.0,1000.0) else { assert false; return }
     camera_gizmos(mut o,orbit,p,c)
     assert o.vertex_count() > 0
+}
+
+pub fn Monitor.drain(m: Monitor) -> bool needs { engine.gpu.Dawn } {
+    m.apps.len() > 0 && engine.gpu.Dawn.wait_idle(m.apps[0].renderer.ctx) != 0
 }

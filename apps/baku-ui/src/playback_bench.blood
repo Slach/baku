@@ -68,3 +68,81 @@ fn PlaybackBench.step(mut b: PlaybackBench, mut vp: SceneView, mut link: SceneLi
     vp.time.seek(b.target)
     0
 }
+
+// Exercise distinct, sequential pack frames through the same local
+// transport, Metal render, external bind and host flush as interactive play.
+// No sampling or frame requests are allowed during the timed window.
+struct PackBench {
+    start: u64 = 0, measured: u64 = 0, warm: u64 = 0, paints: u64 = 0
+    packs: u64 = 0, seeks: u64 = 0, played: u64 = 0, previous: i64 = 0
+    total: u64 = 240, delay: u64 = 0
+}
+
+fn PackBench.step(mut b: PackBench, mut vp: SceneView, mut link: SceneLink, now: u64) -> i32 needs { std.sys.Stdio } {
+    if b.start == 0 { b.start = now }
+    if vp.offline || link.pack.unavailable || now-b.start > 900000000000 { return -1 }
+    if vp.version == 0 { return 0 }
+    let span = vp.time.end-vp.time.start+1
+    if span < 2 { return -1 }
+    let target = std.num.min(span.to_u64(),b.total+16)
+    if b.warm == 0 {
+        if link.pack.loading { return 0 }
+        for i in 0..target { if link.pack.find(vp.time.start+i.to_i64()) == NONE { return 0 } }
+        b.packs = link.pack.requests
+        b.seeks = link.cache.requests
+        b.delay = now-b.start
+        vp.time.dragging = true
+    } else if vp.time.shown != b.previous || link.pack.requests != b.packs || link.cache.requests != b.seeks {
+        std.sys.Stdio.eprintln("Pack benchmark missed a pose or issued a request")
+        return -1
+    }
+    if b.warm == 16 {
+        b.measured = now
+        b.paints = vp.presented
+        b.played = link.pack.played
+        link.apply_ns = 0; link.draw_ns = 0; link.wait_ns = 0; link.flush_ns = 0
+    }
+    if b.warm == b.total+16 {
+        let frames = vp.presented-b.paints
+        if frames != b.total || link.pack.played-b.played != frames { return -1 }
+        let scale = frames.to_f64()*1.0e6
+        let elapsed = (now-b.measured).to_f64()/scale
+        let draw = link.draw_ns.to_f64()/scale
+        let wait = link.wait_ns.to_f64()/scale
+        let pose = link.apply_ns.to_f64()/scale
+        let flush = link.flush_ns.to_f64()/scale
+        std.sys.Stdio.eprintln("Local pack: frames=$frames size=${vp.pixel_w}x${vp.pixel_h} skins=${link.pack.skins.len()} rigs=${link.pack.chunks[0].rigs.len()} prefill_ms=${b.delay.to_f64()/1.0e6} RPCs=0")
+        std.sys.Stdio.eprintln("ms/frame pose=$pose draw_to_bind=$draw queue_wait=$wait encode_and_bind=${draw-wait} host_flush=$flush total=$elapsed fps=${1000.0/elapsed}")
+        return 1
+    }
+    b.previous = vp.time.start+(b.warm%target).to_i64()
+    vp.time.seek(b.previous)
+    b.warm += 1
+    0
+}
+
+// A second measurement separates the renderer from window presentation.
+// Submit the same sequential poses and full-resolution draws on the same
+// device. Reaping the queue every eight frames bounds outstanding work;
+// the final fence is inside the timed interval. This is not display FPS.
+fn pack_throughput(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> bool
+    needs { std.sys.Clock, std.sys.Stdio, engine.gpu.Dawn } {
+    if !engine.HAS_SCENE || !gpu.shared || !gpu.drain() { return false }
+    let start = std.sys.Clock.now()
+    let count = 240u64
+    let span = (s.vp.time.end-s.vp.time.start+1).to_u64()
+    let pose_ns = 0u64
+    let cpu_ns = 0u64
+    for i in 0..count {
+        let before = std.sys.Clock.now()
+        if !link.pack.show(link.state,mut s.vp,s.vp.time.start+((i+16)%span).to_i64()) { return false }
+        let drawn = std.sys.Clock.now()
+        if !gpu.paint(s.vp.packet,s.vp.rig,s.vp.shading,s.object,[],s.vp.pixel_w,s.vp.pixel_h) { return false }
+        cpu_ns += std.sys.Clock.now()-before
+        pose_ns += drawn-before
+        if i%8 == 7 && !gpu.drain() { return false }
+    }
+    let elapsed = (std.sys.Clock.now()-start).to_f64()/240.0e6
+    std.sys.Stdio.eprintln("Renderer only: 240 draws, pose_ms=${pose_ns.to_f64()/240.0e6} cpu_submit_ms=${cpu_ns.to_f64()/240.0e6} drained_ms=$elapsed fps=${1000.0/elapsed}")
+    true
+}

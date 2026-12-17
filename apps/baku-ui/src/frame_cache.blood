@@ -59,6 +59,10 @@ fn FrameCache.store(mut cache: FrameCache, p: engine.Packet, changed: bool) -> u
 }
 
 fn apply_pose(mut vp: SceneView, pose: CachedFrame, changed: bool) {
+    if vp.packet.packed {
+        vp.packet.packed = false
+        for i in 0..vp.packet.parts.len() { vp.packet.parts[i].visible = true; vp.packet.parts[i].skin = 0 }
+    }
     vp.packet.frame = pose.frame
     if !changed { return }
     let choice = if vp.rig.gate && vp.rig.choice != 0 { vp.rig.current(vp.packet).name.clone() } else { "" }

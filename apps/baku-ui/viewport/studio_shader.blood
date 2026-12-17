@@ -73,3 +73,117 @@ fn soft(mask: texture_2d<f32>, at: vec2i) -> f32 {
     return studio(p,soft(ao,xy),soft(contact,xy));
 }
 "
+
+// Motion uses separate vertex entry points. Rigid vertices never load a
+// weight, joint or palette, and share the original indexed vertex domain.
+const MOTION_COMMON: str = "
+struct View { vp: mat4x4f, eye: vec4f, key: vec4f }
+struct Item { world: mat4x4f, normal: mat4x4f, tint: vec4f, params: vec4f }
+@group(0) @binding(0) var<uniform> camera: View;
+@group(0) @binding(1) var<storage,read> items: array<Item>;
+struct Pixel { @builtin(position) clip: vec4f, @location(0) normal: vec3f, @location(1) tint: vec3f }
+fn project(id:u32, p:vec4f, n:vec3f) -> Pixel {
+    let wp = items[id].world * p;
+    let clip = camera.vp * wp;
+    let N = (items[id].normal * vec4f(n,0.)).xyz;
+    return Pixel(select(clip,vec4f(0.,0.,-1.,1.),items[id].params.y==0.),N,items[id].tint.rgb);
+}
+@fragment fn fs_main(i:Pixel) -> @location(0) vec4f {
+    let n = normalize(i.normal);
+    let key = max(0.,dot(normalize(camera.key.xyz),n)*.84+.16);
+    let sky = mix(vec3f(.12,.105,.11),vec3f(.45,.52,.64),n.y*.5+.5);
+    return vec4f(sqrt(max(vec3f(0.),i.tint*(sky+vec3f(.83,.78,.71)*key))),1.);
+}
+"
+
+const MOTION_RIGID: str = "
+@vertex fn vs_main(@location(0) xyz:vec3f,@location(1) n:vec3f,
+                   @builtin(instance_index) id:u32) -> Pixel {
+    return project(id,vec4f(xyz,1.),n);
+}
+"
+
+const MOTION_SKIN: str = "
+@group(0) @binding(2) var<storage,read> bones: array<mat4x4f>;
+@vertex fn vs_main(@location(0) xyz:vec3f,@location(1) n:vec3f,
+                   @location(2) joints:vec4u,@location(3) weights:vec4f,
+                   @builtin(instance_index) id:u32) -> Pixel {
+    let j = joints+vec4u(u32(items[id].params.x));
+    let skin = bones[j.x]*weights.x + bones[j.y]*weights.y +
+               bones[j.z]*weights.z + bones[j.w]*weights.w;
+    let position = skin*(items[id].world*vec4f(xyz,1.));
+    let normal = skin*(items[id].normal*vec4f(n,0.));
+    let wp = vec4f(position.x,position.z,-position.y,1.);
+    let N = vec3f(normal.x,normal.z,-normal.y);
+    return Pixel(camera.vp*wp,N,items[id].tint.rgb);
+}
+"
+
+// A single triangle restores both attachments. Dynamic parts still depth
+// test against the cached set; an occluder is not just a background image.
+const MOTION_BACKDROP: str = "
+@group(0) @binding(0) var paint: texture_2d<f32>;
+@group(0) @binding(1) var depth: texture_depth_2d;
+struct Fragment { @location(0) color:vec4f, @builtin(frag_depth) z:f32 }
+@vertex fn vs_main(@location(0) pt:vec2f) -> @builtin(position) vec4f {
+    return vec4f(pt,0.,1.);
+}
+@fragment fn fs_main(@builtin(position) pixel:vec4f) -> Fragment {
+    let xy = vec2i(pixel.xy);
+    return Fragment(textureLoad(paint,xy,0), textureLoad(depth,xy,0));
+}
+"
+
+// Wire modes keep the per-corner edge mask. Map the expanded corner back
+// to its indexed bind vertex before skinning, never to a posed snapshot.
+const MOTION_WIRE: str = "
+struct View { vp: mat4x4f, eye: vec4f, key: vec4f }
+struct Item { world: mat4x4f, normal: mat4x4f, tint: vec4f, params: vec4f }
+@group(0) @binding(0) var<uniform> camera: View;
+@group(0) @binding(1) var<storage,read> items: array<Item>;
+struct Face { @builtin(position) clip:vec4f, @location(0) n:vec3f, @location(1) bary:vec3f,
+    @location(2) @interpolate(flat) mask:u32, @location(3) @interpolate(flat) id:u32 }
+fn face(id:u32,world:vec4f,n:vec3f,uv:vec2f) -> Face {
+    let bits = floor(uv.y*0.5);
+    let v = uv.y-2.*bits;
+    return Face(camera.vp*world,n,vec3f(uv.x,v,1.-uv.x-v),u32(bits),id);
+}
+@fragment fn fs_main(f:Face) -> @location(0) vec4f {
+    let p = items[f.id];
+    let dist = f.bary/max(fwidth(f.bary),vec3f(.000001));
+    let edge = select(vec3f(100.),dist,(vec3u(f.mask)&vec3u(1,2,4))!=vec3u(0));
+    let ink = 1.-smoothstep(.05,1.12,min(edge.x,min(edge.y,edge.z)));
+    if p.params.z==2. {
+        if ink<.02 { discard; }
+        return vec4f(mix(vec3f(.62,.79,.92),vec3f(1.,.62,.21),p.params.w),ink*.78);
+    }
+    let n = normalize(f.n);
+    let key = max(0.,dot(normalize(camera.key.xyz),n)*.84+.16);
+    let sky = mix(vec3f(.12,.105,.11),vec3f(.45,.52,.64),n.y*.5+.5);
+    let c = sqrt(max(vec3f(0.),p.tint.rgb*(sky+vec3f(.83,.78,.71)*key)));
+    return vec4f(mix(c,vec3f(.05,.068,.085),ink*.84),1.);
+}
+"
+
+const WIRE_RIGID: str = "
+@vertex fn vs_main(@location(0) xyz:vec3f,@location(1) normal:vec3f,@location(2) uv:vec2f,
+                   @builtin(instance_index) id:u32) -> Face {
+    return face(id,items[id].world*vec4f(xyz,1.),(items[id].normal*vec4f(normal,0.)).xyz,uv);
+}
+"
+
+const WIRE_SKIN: str = "
+struct BindVertex { p:array<f32,3>, n:array<f32,3>, pair:vec2u, weights:vec4f }
+@group(0) @binding(2) var<storage,read> bones:array<mat4x4f>;
+@group(0) @binding(3) var<storage,read> rest:array<BindVertex>;
+@group(0) @binding(4) var<storage,read> source:array<u32>;
+@vertex fn vs_main(@location(2) uv:vec2f,@builtin(vertex_index) corner:u32,
+                   @builtin(instance_index) id:u32) -> Face {
+    let v = rest[source[corner]];
+    let j = vec4u(v.pair.x&65535u,v.pair.x>>16u,v.pair.y&65535u,v.pair.y>>16u)+vec4u(u32(items[id].params.x));
+    let m = bones[j.x]*v.weights.x+bones[j.y]*v.weights.y+bones[j.z]*v.weights.z+bones[j.w]*v.weights.w;
+    let p = m*(items[id].world*vec4f(v.p[0],v.p[1],v.p[2],1.));
+    let n = m*(items[id].normal*vec4f(v.n[0],v.n[1],v.n[2],0.));
+    return face(id,vec4f(p.x,p.z,-p.y,1.),vec3f(n.x,n.z,-n.y),uv);
+}
+"

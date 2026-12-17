@@ -26,7 +26,7 @@ else
   # Keep the codec author and license, omit checkout provenance from local staging.
   sed -E 's/ \([^()]*, MIT\)/ (MIT)/' "$stage/src/png.blood" >"$stage/png"
   mv "$stage/png" "$stage/src/png.blood"
-  cp viewport/{metal,studio_shader}.blood "$stage/src/"
+  cp viewport/{metal,studio_shader,motion}.blood "$stage/src/"
 fi
 cp viewport/packet.blood "$stage/src/"
 rm -rf deps/engine

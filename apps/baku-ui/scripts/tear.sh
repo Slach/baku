@@ -11,7 +11,7 @@ ba --version
 mkdir -p target
 scripts/fixture.sh
 tests=(src/studio_tests.blood src/tear_pbt_tests.blood src/tear_mbt_tests.blood)
-if [[ -f deps/engine/src/metal.blood ]]; then tests+=(deps/engine/src/metal.blood); fi
+if [[ -f deps/engine/src/metal.blood ]]; then tests+=(deps/engine/src/metal.blood deps/engine/src/motion.blood); fi
 scripts/blood test "${tests[@]}" \
     --engine native --timeout 900 --show-output
 # FakeShell proves the geometry; also exercise the actual host, offscreen.

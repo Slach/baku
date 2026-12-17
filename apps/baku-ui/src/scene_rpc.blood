@@ -14,6 +14,7 @@ const MESH_LIMIT: u64 = 67108864
 const SNAPSHOT_LIMIT: u64 = 134217728
 
 struct Rpc {
+    pack_header: Option<PackHeader> = .None
     code: str = "", raw: i32 = -1
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
     header: std.json.Value = std.json.Value.Null
@@ -65,7 +66,7 @@ fn be32(b: [u8]) -> u64 {
 
 @derive(Clone)
 struct Query {
-    cmd: str = "", frame: i64 = 0, id: str = "", selection: str = ""
+    cmd: str = "", frame: i64 = 0, last: i64 = 0, skin: bool = false, id: str = "", selection: str = ""
     operation: str = "", input: std.json.Value = std.json.Value.Null
 }
 
@@ -88,6 +89,12 @@ fn query_params(q: Query, target: str) -> std.json.Value {
             let data = std.json.object()
             data.add("frame",parse("${q.frame}"))
             params.add("params",data.finish())
+        }
+        "scene.playback_pack" => {
+            if q.frame < -1048574 || q.last > 1048574 || q.last < q.frame || q.last-q.frame >= 4096 { return .Null }
+            params.add("frame_start",parse("${q.frame}"))
+            params.add("frame_end",parse("${q.last}"))
+            params.add("include_skin",parse("${q.skin}"))
         }
         "scene.set_frame" => {
             if q.frame < -1048574 || q.frame > 1048574 { return .Null }
@@ -125,6 +132,7 @@ fn Rpc.request(mut r: Rpc, root: str, target: str, q: Query) -> bool
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     r.close()
     r.rx.clear()
+    r.pack_header = .None
     r.offset = 0; r.size = 0; r.header = .Null; r.error = ""; r.code = ""
     let cmd = q.cmd
     let name = session_of(target)
@@ -188,6 +196,14 @@ fn Rpc.inspect(mut r: Rpc) -> i32 {
         r.offset = n+4
         let keys = keys_of(r.header)
         if keys.contains("meshes") && !(field(r.header,"meshes") is .List { .. }) { return -1 }
+        if get(r.header,"schema") == PACK_SCHEMA || keys.contains("binary_bytes") {
+            if keys.contains("meshes") || keys.contains("png_bytes") || keys.contains("idle") { return -1 }
+            let h = std.json.decode<PackHeader>(text) ?? return -1
+            if !checked_layout(h) { return -1 }
+            r.size = h.binary_bytes
+            r.pack_header = .Some(move h)
+            return if r.rx.len() >= r.offset+r.size { 1 } else { 0 }
+        }
         r.size = num(r.header,"png_bytes")
         if keys.contains("png_bytes") && (r.size == 0 || keys.contains("meshes")) { return -1 }
         if r.size > HEADER_LIMIT { return -1 }
@@ -202,13 +218,14 @@ fn Rpc.inspect(mut r: Rpc) -> i32 {
 
 fn Rpc.advance(mut r: Rpc) {
     r.rx.consume(r.offset+r.size)
+    r.pack_header = .None
     r.header = .Null; r.offset = 0; r.size = 0
 }
 
 fn Rpc.poll(mut r: Rpc) -> i32 needs { std.sys.Net, std.sys.Clock } {
     if r.raw < 0 { return -1 }
     let start = std.sys.Clock.now()
-    let deadline = start+4000000
+    let deadline = start+1800000
     for i in 0..2048u64 {
         let status = r.inspect()
         if status == 1 && (std.json.encode(field(r.header,"idle")) == "true" ||

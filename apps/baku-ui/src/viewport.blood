@@ -308,15 +308,16 @@ fn present_scene(s: Studio, mut gpu: engine.Monitor, mut sh: ui.WindowShell, w: 
     needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
     let flagged = accused(s)
     if !gpu.paint(s.vp.packet,s.vp.rig,s.vp.shading,s.object,flagged,w,h) { return false }
-    if engine.HAS_SCENE && gpu.shared {
-        if gpu.take_frame() is .Some(frame) {
-            let bound = sh.bind_external(SCENE_SLOT,.Surface,frame.raw,false)
-            frame.release()
-            if bound { return true }
-        }
-        if !gpu.fallback(w,h) || !gpu.paint(s.vp.packet,s.vp.rig,s.vp.shading,s.object,flagged,w,h) { return false }
-    }
+    if engine.HAS_SCENE && gpu.shared { return bind_scene(mut gpu,mut sh) }
     sh.upload_external(SCENE_SLOT,gpu.pixels.view_of(),w,h,.Rgba8)
+}
+
+fn bind_scene(mut gpu: engine.Monitor, mut sh: ui.WindowShell) -> bool
+    needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
+    let .Some(frame) = gpu.take_frame() else { return false }
+    let bound = sh.bind_external(SCENE_SLOT,.Surface,frame.raw,false)
+    frame.release()
+    bound
 }
 
 fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.WindowShell) -> bool
@@ -324,6 +325,7 @@ fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut
     if !live_view(s) { return false }
     let changed = watch_scene(mut s,mut link,mut gpu)
     if poll_frame(mut s,mut link) { changed = true }
+    if poll_pack(mut s,mut link,mut gpu) { changed = true }
     if poll_extensions(mut s,mut link) { changed = true }
     if poll_preview(mut s,mut link,mut sh) { changed = true }
     if poll_lint(mut s,mut link,gpu) { changed = true }
@@ -333,18 +335,39 @@ fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut
         s.vp.rig.fast = fast
         s.vp.dirty = true
     }
+    if s.vp.offline { return changed }
     if s.vp.dirty && s.vp.version > 0 {
         let w = s.vp.pixel_w
         let h = s.vp.pixel_h
         let begin = if link.measure { std.sys.Clock.now() } else { 0u64 }
+        // Bind before step_host: the encoded UI plan holds a lease on
+        // this exact surface generation and must reach the native submit.
         if present_scene(s,mut gpu,mut sh,w,h) {
-            if link.measure { link.draw_ns += std.sys.Clock.now()-begin }
+            if link.measure {
+                link.draw_ns += std.sys.Clock.now()-begin
+                link.wait_ns += gpu.wait_ns
+            }
+            s.vp.time.shown = s.vp.packet.frame
             s.vp.presented += 1
             s.vp.surface = ViewportSurface { image: ui.ImageId.external(SCENE_SLOT), aspect: w.to_f32()/h.to_f32() }
             if s.event == "" && !moving { s.event = "camera_pose" }
-        } else { s.status = "3D frame failed" }
+        } else {
+            s.status = "3D frame failed"
+            s.vp.time.playing = false
+            if gpu.shared && !link.measure {
+                // Reconnect for the new device's original indices and skins.
+                // Keep the last completed surface and time until it arrives.
+                gpu.close()
+                gpu = engine.Monitor { shared:false }
+                disconnect(mut s,mut link,std.sys.Clock.now())
+                s.vp.dirty = false
+            }
+            return true
+        }
         s.vp.dirty = false
         changed = true
+    } else if s.vp.version > 0 && s.vp.presented > 0 {
+        s.vp.time.shown = s.vp.packet.frame
     }
     changed
 }

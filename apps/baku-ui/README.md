@@ -75,18 +75,25 @@ project inventory on Linux and macOS.
   Space to play and pause. The end controls seek the first and last scene
   frames. The scene clock reads the session's range and frame rate, separate
   from the Edit playhead. When metadata is unavailable it starts at 1–250,
-  24 fps. Playback can skip intermediate frames while the daemon evaluates
-  geometry. Only one seek is in flight; later input replaces the pending seek.
-  Playback wraps at the last frame. Local and paired seeks use
-  `scene.set_frame`. Only an explicit `UNKNOWN_COMMAND` from an older local
-  session enables the compatibility call to `script.run`.
-- A session-local LRU holds up to 512 frames of matrices, bounds, camera
-  poses, colors and mesh-slot references. Large sets also have an instance
-  budget. Scrubbing or looping through these poses is local; rendering a
-  still or applying an edit synchronizes the chosen frame first. Edits,
-  membership changes and disconnects invalidate the cache. During motion,
-  an instanced single pass uses the resident GPU geometry; full occlusion
-  and contact shadows return when the playhead rests.
+  24 fps. The playhead advances with the displayed pose, wraps at the end
+  and holds on a miss. Release a scrub to prioritize a missing range.
+- **Local playback**: Studio requests 96-frame `scene.playback_pack`
+  chunks on the watch path, including paired inspect connections. The green
+  strip marks ready frames. Playing or scrubbing those frames needs no
+  Blender seek. Render and extension edits synchronize the displayed frame
+  first. A new scene revision or reconnect invalidates the packs.
+- Studio keeps up to 512 MiB of binary tracks. The first chunk supplies
+  rest vertices, joints and weights. Metal applies four influences per
+  vertex using the original indexed geometry and current bone palettes.
+  Held meshes share a cached color and depth pass until the view, selection,
+  shading or track layout changes. The pack drives transforms, visibility
+  for resident geometry, camera lenses and skinning. It approximates
+  preserve-volume rigs and does not replay simulation, shape keys or
+  changing topology. See the [wire format](../../SESSION-WATCH.md#offline-timeline-sampling-bakuplayback-pack1).
+- For older daemons, a bounded LRU retains up to 512 poses and mesh-slot
+  references. An uncached pose uses `scene.set_frame`, with one seek in
+  flight. Only an explicit local `UNKNOWN_COMMAND` for that seek enables
+  the compatibility call to `script.run`.
 - **Outliner**: search the complete session inventory by name or filter
   by type. Expand a collection, parent or name group with its disclosure.
   Search reveals ancestors without changing saved disclosure state. The
@@ -128,9 +135,8 @@ project inventory on Linux and macOS.
 - Blood connects to the registered session socket below `BAKU_RUNTIME_DIR`
   (default `~/.baku`) or to `farm/watch.sock` for a paired peer.
   Remote edits use the distinct `farm/control.sock` capability. If control
-  is denied, the inspector stays usable in read-only mode and playback
-  follows the host. The
-  nonblocking reader consumes length-prefixed JSON and binary mesh data,
+  is denied, the inspector stays usable in read-only mode. Ready packs
+  still support local playback. The nonblocking reader consumes length-prefixed JSON and binary mesh data,
   validates sizes, indices and BLAKE3 digests, and applies revisions in order.
   Each hash owns one picking mesh and GPU slot for the subscription. Moving
   an instance updates its matrix without uploading its mesh again. The
@@ -146,8 +152,14 @@ project inventory on Linux and macOS.
   the window clears the slot. Film plates (1) and previews (3) are separate.
 - If native sharing is unavailable, the viewer uses an ordinary headless
   renderer with `read_pixels` and `upload_external`. A failed take or bind
-  migrates the resident mesh bank and redraws on this path. `--rgba` forces
+  reconnects to rebuild the mesh and skin buffers on this device. `--rgba` forces
   the fallback for comparison.
+- Use `--pack-bench` with a release build and a Metal window. After
+  prefill and 16 warmup frames it verifies 240 local poses, draws and
+  native submissions with no pack or frame requests. A second pass times
+  the same sequence without the window, draining the GPU every eight draws
+  including the last. CPU submission overlaps GPU execution. Queue wait
+  and host flush are wall times; use Metal System Trace for GPU durations.
 - Use `--playback-bench` on an idle session with at least five frames
   remaining. It measures five sequential cold seeks and 240 unpaced cached
   advances, 240 forced redraws, then restores the original frame. The log separates per-pose

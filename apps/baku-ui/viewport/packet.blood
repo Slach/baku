@@ -3,7 +3,7 @@ namespace engine
 // Each part instances one immutable object-local mesh. Its matrix and
 // min/max bounds are in renderer space (metres, +Y up, -Z forward).
 @derive(std.Json, Clone)
-pub struct Part { name: str, color: Vec<f32>, bounds: Vec<f32>, count: u64, slot: u64 = 0, world: Vec<f32> = [] }
+pub struct Part { name: str, color: Vec<f32>, bounds: Vec<f32>, count: u64, slot: u64 = 0, visible: bool = true, skin: u64 = 0, bone_base: u64 = 0, world: Vec<f32> = [] }
 @derive(std.Json, Clone)
 pub struct SceneCamera {
     name: str, lens: f32, aspect: f32, pose: Vec<f32>
@@ -12,6 +12,7 @@ pub struct SceneCamera {
 
 @derive(std.Json, Clone)
 pub struct Packet {
+    packed: bool = false, layout: u64 = 0, drivers: Vec<u64> = [], palette: Vec<f32> = []
     parts: Vec<Part> = [], bounds: Vec<f32> = [], objects: Vec<str> = []
     cameras: Vec<SceneCamera> = []
     camera: str = "", lens: f32 = 0.0, aspect: f32 = 1.5, pose: Vec<f32> = []
@@ -108,3 +109,10 @@ pub fn framing_parts(p: Packet, name: str) -> Vec<u64> {
 pub fn Rig.near(c: Rig) -> f32 { std.f32.max(0.01,c.distance*0.005) }
 pub fn Rig.far(c: Rig) -> f32 { std.f32.max(c.distance*40.0,c.radius*20.0) }
 pub fn Rig.ao_radius(c: Rig) -> f32 { std.num.clamp(c.distance*0.05,0.04f32,1.2f32) }
+
+// Byte offsets are relative to the pack payload, never to a mesh header.
+@derive(Copy)
+pub struct SkinSource {
+    slot: u64, vertices: u64, positions: u64, normals: u64, joints: u64, weights: u64
+    bone_count: u64, to_rig: [f32;16] = [1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]
+}
