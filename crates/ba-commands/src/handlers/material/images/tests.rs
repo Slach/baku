@@ -113,7 +113,7 @@ fn unusable_uvs_only_disable_automatic_weathering() {
                 .unwrap()
                 .ptr("nodes")
                 .unwrap();
-            assert!(nodes.named("BA Surface Variation").unwrap().is_some());
+            assert!(nodes.named("BA Flakes").unwrap().is_some());
             for mask in ["ao", "curvature", "cavity"] {
                 p["layers"] = json!([{"mask":mask,"strength":0.5,"roughness":0.1}]);
                 assert_eq!(
@@ -173,5 +173,57 @@ fn ao_mesh_uses_scene_metres_and_inverse_transpose_normals() {
         let corner = mesh[0].corners[0];
         assert!(Vec3::from(corner.position).abs_diff_eq(Vec3::new(2., 1., 4.), 1e-5));
         assert!(Vec3::from(corner.normal).abs_diff_eq(Vec3::new(1., 2., 0.).normalize(), 1e-5));
+    });
+}
+
+#[test]
+fn cancel_staged_edit_preserves_existing_shader_and_node_mode() {
+    use super::super::{Batch, resolve};
+    scene(|build| {
+        build(json!({"name":"Original","object":"Plane","roughness":0.25})).unwrap();
+        let materials = R::data().unwrap().ptr("materials").unwrap();
+        let mat = materials.named("Original").unwrap().unwrap();
+        // Blender 5.3 accepts the deprecated setter but still reports true.
+        // Capture the actual mode so this also covers a writable implementation.
+        mat.set_bool("use_nodes", false).unwrap();
+        let mode = mat.boolean("use_nodes").unwrap();
+        let tree = mat.ptr("node_tree").unwrap();
+        let nodes = tree.ptr("nodes").unwrap();
+        let original = nodes.named("Material Output").unwrap().unwrap();
+        let size = nodes.len().unwrap();
+        let specs = [
+            Spec::parse(&json!({"name":"Original","roughness":0.75})).unwrap(),
+            Spec::parse(&json!({"name":"Temporary"})).unwrap(),
+        ];
+        let targets = specs
+            .each_ref()
+            .map(|spec| resolve(materials, spec).unwrap());
+        let mut txn = Batch::default();
+        txn.stage(
+            materials,
+            &specs,
+            &targets,
+            vec![BTreeMap::new(), BTreeMap::new()],
+        )
+        .unwrap();
+        assert!(nodes.len().unwrap() > size);
+        txn.rollback(materials);
+        assert_eq!(mat.boolean("use_nodes").unwrap(), mode);
+        assert_eq!(nodes.len().unwrap(), size);
+        assert!(original.boolean("is_active_output").unwrap());
+        assert_eq!(
+            nodes
+                .named("BA Roughness")
+                .unwrap()
+                .unwrap()
+                .ptr("outputs")
+                .unwrap()
+                .at(0)
+                .unwrap()
+                .num("default_value")
+                .unwrap(),
+            0.25
+        );
+        assert!(materials.named("Temporary").unwrap().is_none());
     });
 }

@@ -147,7 +147,8 @@ impl Spec {
             ));
         }
         if spec.jointless && !matches!(spec.preset.as_deref(), Some("brick" | "ceramic")) {
-            return Err(invalid("jointless requires brick or ceramic"));
+            return Err(invalid("jointless requires brick or ceramic")
+                .with_details(json!({"param":"jointless","allowed_presets":["brick","ceramic"]})));
         }
         if spec.scale.is_some_and(|s| !s.is_finite() || s <= 0.) {
             return Err(invalid("scale must be positive in meters per tile"));
@@ -157,21 +158,27 @@ impl Spec {
         }
         let unit = |x: f32| (0.0..=1.0).contains(&x);
         let rgb = |color: Color| color.iter().all(|c| c.is_finite() && *c >= 0.);
-        if ![spec.wear, spec.grime, spec.wetness, spec.dust, spec.coat]
-            .into_iter()
-            .chain(spec.roughness)
-            .chain(spec.metallic)
-            .all(unit)
-            || !spec
-                .color
-                .into_iter()
-                .chain(spec.tint)
-                .chain(spec.pigment)
-                .all(rgb)
-        {
-            return Err(invalid(
-                "use non-negative linear RGB and scalar controls in [0,1]",
-            ));
+        for (key, value) in [
+            ("wear", Some(spec.wear)),
+            ("grime", Some(spec.grime)),
+            ("wetness", Some(spec.wetness)),
+            ("dust", Some(spec.dust)),
+            ("coat", Some(spec.coat)),
+            ("roughness", spec.roughness),
+            ("metallic", spec.metallic),
+        ] {
+            if value.is_some_and(|v| !unit(v)) {
+                return Err(invalid(format!("{key} must be in [0,1]")));
+            }
+        }
+        for (key, color) in [
+            ("color", spec.color),
+            ("tint", spec.tint),
+            ("pigment", spec.pigment),
+        ] {
+            if color.is_some_and(|c| !rgb(c)) {
+                return Err(invalid(format!("{key} requires non-negative linear RGB")));
+            }
         }
         for (i, layer) in spec.layers.iter().enumerate() {
             if !unit(layer.strength)

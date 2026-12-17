@@ -274,3 +274,67 @@ fn paired_presets_share_packed_planes_and_keep_lint_clean() {
         );
     });
 }
+
+#[test]
+fn surface_discovery_and_non_node_data_are_safe_without_a_gpu() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            await bpy.ops.mesh.primitive_cube_add();
+            const plain=D.materials.new("Panel"), ink=D.materials.new("Ink");
+            D.materials.create_gpencil_data(ink);
+            const slots=C.active_object.data.materials;
+            slots.append(plain);slots.append(ink);
+            // 5.3 deprecates this setter and always reads true. Audit the
+            // actual pre-call value rather than assuming Blender changed it.
+            plain.use_nodes=false;
+        "#);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("discovery.blend");
+        s.ok("session.save", json!({"path":path}));
+        for (cmd, args) in [
+            ("session.open", json!({"path":path})),
+            ("session.open", json!({"path":path,"run_scripts":true})),
+            ("session.info", json!({})),
+            ("scene.inspect", json!({})),
+            ("scene.inspect", json!({"detail":true})),
+        ] {
+            let out = s.ok(cmd, args);
+            assert_eq!(out["flat_materials"], json!(["Panel"]), "{cmd}");
+            assert!(
+                out["next_step"]
+                    .as_str()
+                    .unwrap()
+                    .contains("material.build")
+            );
+        }
+        let probe = r#"return [...D.materials].map(m=>[m.name,m.use_nodes,m.is_grease_pencil,m.node_tree?.nodes.length])"#;
+        let before = s.js(probe);
+        let err = s
+            .call(
+                "material.build",
+                json!({"materials":[{"name":"Panel","metallic":1},{"name":"Ink"}]}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ba_protocol::ErrorCode::ValidationError);
+        assert!(err.message.contains("params.materials[1]"));
+        assert_eq!(before, s.js(probe));
+        let spec = json!({"name":"Panel","pigment":[0.25,0.5,0.75]});
+        s.ok("material.build", spec.clone());
+        s.js(r#"D.materials["Panel"].node_tree.nodes["Principled BSDF"].inputs["Sheen Weight"].default_value=0.7"#);
+        s.ok("material.build", spec);
+        assert_eq!(s.js(r#"
+            const nt=D.materials["Panel"].node_tree;
+            const bs=nt.nodes["Principled BSDF"], col=nt.nodes["BA Color"];
+            const seen=new Set();
+            function visit(n){
+                if(seen.has(n.name))return;
+                seen.add(n.name);
+                for(const input of n.inputs) for(const link of input.links)visit(link.from_node);
+            }
+            visit(bs.inputs["Base Color"].links[0].from_node);
+            return [bs.inputs["Sheen Weight"].default_value,seen.has(col.name),[...col.outputs[0].default_value]];
+        "#),json!([0,true,[0.25,0.5,0.75,1]]));
+        assert!(s.ok("session.info", json!({})).get("next_step").is_none());
+    });
+}
