@@ -119,4 +119,57 @@ mod tests {
         assert!(!retry(&fail(ErrorCode::JobCancelled), oom, false));
         assert!(!retry(&fail(ErrorCode::InternalError), oom, false));
     }
+
+    // Run alone: Blender init and console capture both own process-wide state.
+    #[test]
+    #[ignore = "requires an isolated GPU process"]
+    fn gpu_oom_restores_unset_before_cpu_retry_and_respects_opt_out() {
+        let eng = BlenderEngine::init_default(true).unwrap();
+        eng.file_reset(64, 64, 1, 24).unwrap();
+        super::super::activate_cycles_device(&eng, "AUTO").unwrap();
+        eng.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        eng.rna_set_str("scene.cycles.device", "GPU").unwrap();
+        eng.rna_set_bool("scene.cycles.use_denoising", true)
+            .unwrap();
+        let _handles = Handles::acquire().unwrap();
+        let cycles = R::context()
+            .unwrap()
+            .ptr("scene")
+            .unwrap()
+            .ptr("cycles")
+            .unwrap();
+        let state = || {
+            (
+                cycles.boolean(KEY).unwrap(),
+                rna::is_property_set(cycles.0, KEY).unwrap(),
+            )
+        };
+        assert_eq!(state(), (false, false));
+
+        let mut attempts = Vec::new();
+        let result = render(&eng, None, || {
+            attempts.push(state());
+            if attempts.len() == 1 {
+                return Err(CommandError::new(
+                    ErrorCode::BlenderError,
+                    "OIDN error: out of memory",
+                ));
+            }
+            Ok(42)
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, [(true, true), (false, false)]);
+        assert_eq!(state(), (false, false));
+
+        cycles.set_bool(KEY, false).unwrap();
+        let mut attempts = 0;
+        let result: Result<(), _> = render(&eng, None, || {
+            attempts += 1;
+            assert_eq!(state(), (false, true));
+            Err(CommandError::new(ErrorCode::BlenderError, "out of memory"))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+        assert_eq!(state(), (false, true));
+    }
 }

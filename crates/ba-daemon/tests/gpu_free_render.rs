@@ -266,6 +266,26 @@ fn client_scenario(socket: &Path, root: &Path) {
     );
     assert!(pinned.get("device_fallback_reason").is_none());
 
+    // The stored compositor can be GPU even in a CPU-only author process.
+    // Native bloom must render without opening a device or rewriting this setting.
+    ok(
+        &mut stream,
+        "script.run",
+        json!({"code":"C.scene.render.compositor_device='GPU'; C.scene.cycles.use_denoising=true;"}),
+    );
+    let bloom = ok(
+        &mut stream,
+        "render.frame",
+        json!({"path":out, "width":32, "height":18, "samples":1, "device":"CPU", "bloom":true}),
+    );
+    assert_eq!(bloom["device"], "CPU");
+    let settings = ok(
+        &mut stream,
+        "script.run",
+        json!({"code":"return [C.scene.render.compositor_device,C.scene.cycles.is_property_set('denoising_use_gpu')]"}),
+    );
+    assert_eq!(settings["result"], json!(["GPU", false]));
+
     // Process GPU device observation exists only on Linux and macOS.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

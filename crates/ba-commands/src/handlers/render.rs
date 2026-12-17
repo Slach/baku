@@ -8,24 +8,15 @@
 //!   ~283 ms) and `eevee_full` (scene settings, 100% fidelity). Preview modes never touch
 //!   `use_shadows` / `use_raytracing`; toggling those on a warm EEVEE scene forces a ~3.3 s
 //!   shader recompile.
-//! - Raw pixels for stats, previews and contact-sheet tiling are obtained by rendering an
-//!   uncompressed `TARGA_RAW` still/sequence (the shim can write any Blender image format via
-//!   RNA when `png_compression < 0`) and decoding it in pure Rust. The final PNG is written by
-//!   the small pure-Rust encoder below, so no Python and no extra crates are involved.
-//! - `render.sequence` uses one explicit frame list per run. The request selects frames
-//!   without changing the scene range a driver or shader sees.
-//!
-// Possible future C entry points (not needed today; the current paths are pure Rust):
-// - `ba_render_result_pixels(filepath, out_rgba, out_width, out_height, out_bytes)` would
-//   return the in-memory RenderResult RGBA and remove the TARGA_RAW file round-trip used for
-//   stats, previews and contact-sheet tiles. Today that path is pure Rust and uses only
-//   ba_render_frame/ba_render_anim + a Rust TGA decoder.
-// Every operation in this file is implemented with ba_* C primitives (render/RNA/cycles
-// device) plus pure-Rust imaging; no Python is involved.
+//! - At 100% scale, stills and sheet tiles come straight from the render result. Only
+//!   the fallback still path needs a TARGA_RAW round trip.
+//! - Sequences preserve Blender's writer and all its metadata. Eligible frame lists
+//!   pipeline compression of the private staging files with subsequent frames.
 
 mod bloom;
 mod denoise;
 mod isolate;
+mod pipeline;
 pub(super) mod views;
 pub mod window;
 use super::render_console::{self, run_captured};
@@ -978,6 +969,29 @@ struct DeviceOverride<'a> {
     scene_device: Option<String>,
 }
 
+/// A saved scene can ask for GPU compositing even in a GPU-free daemon.
+/// Keep that preference on disk, but never open a graphics context for it here.
+struct CpuCompositor<'a>(&'a BlenderEngine);
+
+impl<'a> CpuCompositor<'a> {
+    fn apply(eng: &'a BlenderEngine) -> Result<Option<Self>, CommandError> {
+        if eng.gpu_enabled()
+            || rna_str(eng, "scene.render.compositor_device").as_deref() != Some("GPU")
+        {
+            return Ok(None);
+        }
+        eng.rna_set_str("scene.render.compositor_device", "CPU")
+            .map_err(map_err)?;
+        Ok(Some(Self(eng)))
+    }
+}
+
+impl Drop for CpuCompositor<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.rna_set_str("scene.render.compositor_device", "GPU");
+    }
+}
+
 impl<'a> DeviceOverride<'a> {
     /// `engine` is the call's engine override (None = the scene's) and `engine_source` says
     /// where it came from, for the refusal message.
@@ -1359,6 +1373,9 @@ fn render_sequence_run(
     let _guard = SceneFormatGuard::capture(eng);
     set_use_file_extension(eng, true)?;
     let c_pattern = cpath(&stage.join("frame_####"))?;
+    let pipeline = (frames.len() > 1 && frames[0] >= 0 && eng.gpu_enabled())
+        .then(|| pipeline::eligible(eng, width, height, percentage))
+        .flatten();
     let opts = BaAnimOpts {
         filepath_pattern: c_pattern.as_ptr(),
         engine: std::ptr::null(),
@@ -1370,22 +1387,33 @@ fn render_sequence_run(
         percentage,
         samples,
         simplify_subdiv: -1,
-        png_compression: PNG_COMPRESSION,
+        png_compression: if pipeline.is_some() {
+            0
+        } else {
+            PNG_COMPRESSION
+        },
     };
     let mut res = BaAnimResult::default();
     FRAME_MARKS.with(|m| m.borrow_mut().clear());
     let start = Instant::now();
     // SAFETY: the pattern and bounded (MAX_SEQUENCE_FRAMES) frame slice
     // outlive this synchronous call. The callback uses thread-local marks.
-    let rc = unsafe {
+    let draw = |callback, data| unsafe {
         blender_sys::ba_render_frames(
             &opts,
             frames.as_ptr(),
             frames.len() as u32,
-            Some(frame_cb),
-            std::ptr::null_mut(),
+            Some(callback),
+            data,
             &mut res,
         )
+    };
+    let rc = match pipeline {
+        Some(size) => pipeline::run(stage, size, frame_cb, draw)?,
+        None => {
+            let mut draw = draw;
+            draw(frame_cb, std::ptr::null_mut())
+        }
     };
     let marks = FRAME_MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     if rc != blender_sys::BA_OK {
@@ -2645,6 +2673,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         CameraOverride::apply(eng, params)?
     };
     let _bloom = bloom::Bloom::apply(params)?;
+    let _compositor = CpuCompositor::apply(eng)?;
     let film = FilmOverride::apply(eng, params)?;
     let _wireframe = (preset == "wireframe")
         .then(super::wireframe::WireframeOverride::apply)
@@ -2672,6 +2701,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     let mut exr_receipt = None;
     let border = window::border(eng);
     let crop = rna_bool(eng, "scene.render.use_crop_to_border") == Some(true);
+    let mut measured = None;
     let (image, render_ms, bytes, encoded) = if format == "PNG" {
         let (image, res) = render_frame_rgba(
             eng,
@@ -2685,7 +2715,41 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             &ctx.state.scratch_dir,
         )?;
         super::gpu::release_slot();
-        let (bytes, png) = image.write_png(&out, channels)?;
+        // Measure the immutable render buffer while the encoder streams a
+        // sibling file. Nothing is published until the writer has joined.
+        let temp = TempFile(unique_path(
+            out.parent().unwrap_or(Path::new(".")),
+            ".baku-render",
+        ));
+        let (bytes, png) = if image.width.max(image.height) > ba_imaging::MODEL_IMAGE_MAX_EDGE {
+            std::thread::scope(|scope| {
+                let writer = std::thread::Builder::new()
+                    .name("ba-png".into())
+                    .spawn_scoped(scope, || image.write_png(&temp.0, channels));
+                let Ok(writer) = writer else {
+                    return image.write_png(&temp.0, channels);
+                };
+                measured = Some(image.stats_json(channels));
+                writer
+                    .join()
+                    .map_err(|_| io_err("PNG writer panicked", ""))?
+            })
+        } else {
+            image.write_png(&temp.0, channels)
+        }
+        .map_err(|e| rebase_path_in_error(e, &temp.0, &out))?;
+        if super::jobs::is_cancelled() {
+            return Err(cancelled_render());
+        }
+        ba_protocol::platform::replace_file(&temp.0, &out).map_err(|e| {
+            io_err(
+                format!(
+                    "Could not publish the rendered PNG to {}: {e}",
+                    out.display()
+                ),
+                "Check that the output directory is writable and has free space.",
+            )
+        })?;
         (image, res.render_ms, bytes, png)
     } else {
         let guard = SceneFormatGuard::capture(eng);
@@ -2775,7 +2839,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         _ => channels,
     };
     let alpha = channels == ba_imaging::PngChannels::Rgba;
-    let stats = image.stats_json(channels)?;
+    let stats = measured.unwrap_or_else(|| image.stats_json(channels))?;
     let compared = reference
         .as_deref()
         .map(|path| {
@@ -3080,6 +3144,7 @@ pub fn handle_contact_sheet(
     };
     // Held until the call ends: every tile renders on the requested device.
     let _device = DeviceOverride::apply(ctx, params, engine.as_deref(), &engine_source)?;
+    let _compositor = CpuCompositor::apply(eng)?;
     // The wireframe guard also owns RNA handles. Set it up last so it
     // restores them before the viewpoint's handle table closes.
     let view_camera = views.map(|_| ViewCamera::new(eng)).transpose()?;
@@ -4996,6 +5061,7 @@ fn render_sequence(
     let _device = DeviceOverride::apply(ctx, params, None, "the scene's engine")?;
     // Install before farm staging and the frame-store digest so both see the rendered tree.
     let _bloom = bloom::Bloom::apply(params)?;
+    let _compositor = CpuCompositor::apply(eng)?;
 
     let engine_name = rna_str(eng, "scene.render.engine").unwrap_or_default();
     let or_scene = |value: i32, path: &str, default: i32| {

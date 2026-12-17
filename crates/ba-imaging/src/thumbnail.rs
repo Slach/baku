@@ -8,7 +8,7 @@ use std::path::Path;
 /// `image` exposes no sRGB intent on its PNG encoder. Insert the fixed
 /// perceptual sRGB chunk immediately after IHDR as the display raster is
 /// streamed out. No second image buffer, color conversion or pixel hashing.
-fn srgb_encoder(writer: impl Write) -> PngEncoder<impl Write> {
+fn srgb_encoder(writer: impl Write, width: u32, height: u32) -> PngEncoder<impl Write> {
     struct Tagged<W> {
         writer: W,
         header_left: usize,
@@ -35,7 +35,14 @@ fn srgb_encoder(writer: impl Write) -> PngEncoder<impl Write> {
         writer,
         header_left: 8 + 12 + 13, // signature + chunk envelope + IHDR
     };
-    PngEncoder::new_with_quality(tagged, CompressionType::Fast, FilterType::Adaptive)
+    // Large display rasters: Sub skips the per-row search across five filters.
+    // Keep adaptive compression for thumbnails and their byte budgets.
+    let filter = if width.max(height) > crate::MODEL_IMAGE_MAX_EDGE {
+        FilterType::Sub
+    } else {
+        FilterType::Adaptive
+    };
+    PngEncoder::new_with_quality(tagged, CompressionType::Fast, filter)
 }
 
 /// Stream to an open file. A failed open never removes the previous file; a failed write
@@ -95,7 +102,7 @@ pub fn encode_png_rgb8(img: &RgbImage) -> Result<Vec<u8>, String> {
 /// plus a second full copy of the file.
 fn encode_png_rgb8_to(writer: impl Write, img: &RgbImage) -> Result<(), String> {
     let (width, height) = img.dimensions();
-    srgb_encoder(writer)
+    srgb_encoder(writer, width, height)
         .write_image(img.as_raw(), width, height, ExtendedColorType::Rgb8)
         .map_err(|e| format!("failed to encode PNG: {e}"))
 }
@@ -137,7 +144,7 @@ fn encode_png_rgba8_to(
             rgba.len()
         ));
     }
-    let encoder = srgb_encoder(writer);
+    let encoder = srgb_encoder(writer, width, height);
     let pixels = rgba.as_chunks::<4>().0.iter();
     // RGBA needs no conversion buffer at all; RGB and BW do, as Blender's writer drops the rest.
     let converted: Vec<u8>;

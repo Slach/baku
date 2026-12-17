@@ -12,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+mod compress;
+pub use compress::compress_staged;
 mod png8;
 mod versions;
 pub use versions::Versions;
@@ -920,11 +922,11 @@ pub fn render_once_with_progress(
                         ]
                     }
                 };
-                check_png(&bytes, expected, false, |_| {})?;
-                stats(image::load_from_memory_with_format(
-                    &bytes,
-                    image::ImageFormat::Png,
-                )?)
+                let decoded = match check_png(&bytes, expected, true, |_| {})? {
+                    Some(img) => img,
+                    None => image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?,
+                };
+                stats(decoded)
             };
             inspect().with_context(|| frame_error(Some(out), f))
         },
