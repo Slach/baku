@@ -36,6 +36,7 @@ ba-hair-gpu = { path = "../crates/ba-hair-gpu" }
 ba-rigid-gpu = { path = "../crates/ba-rigid-gpu" }
 ba-eval-gpu = { path = "../crates/ba-eval-gpu" }
 ba-bake-gpu = { path = "../crates/ba-bake-gpu" }
+ba-material-gpu = { path = "../crates/ba-material-gpu" }
 ba-cloth-gpu = { path = "../crates/ba-cloth-gpu" }
 ba-remesh-gpu = { path = "../crates/ba-remesh-gpu" }
 glam = "0.30"

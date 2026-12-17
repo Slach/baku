@@ -45,6 +45,7 @@ const COMMANDS: &[&str] = &[
     "texture.delight",
     "bake.physics",
     "bake.maps",
+    "material.build",
     "bake.clear",
     "rigid.solve",
     "rigid.presets",
@@ -243,4 +244,39 @@ return 40 + 2;
         "config.set without persist: true must not write the config file"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn material_build_is_discoverable_but_not_a_new_tool_or_a_file_capability() {
+    use ba_commands::handlers::script::ScriptOrigin;
+    let name = "material.build";
+    let spec = SpecRegistry::find_command(name).unwrap();
+    assert_eq!(spec.mcp_endpoint(), "ba_exec");
+    assert!(
+        !SpecRegistry::load_all()
+            .mcp_commands()
+            .iter()
+            .any(|s| s.name == name)
+    );
+    assert!(ScriptOrigin::Caller.permits_command(name));
+    for origin in [ScriptOrigin::BlendText, ScriptOrigin::BlendAutoRun] {
+        assert!(!origin.permits_command(name));
+    }
+    let schema = &spec.params_schema;
+    let presets = &schema["properties"]["preset"]["enum"];
+    assert_eq!(
+        presets.as_array().unwrap().len(),
+        ba_material_gpu::PRESETS.len()
+    );
+    for preset in ba_material_gpu::PRESETS {
+        ba_spec::check(name, &json!({"name":"Trial","preset":preset}), schema).unwrap();
+    }
+    for invalid in [
+        json!({"name":"Trial","resolution":8192}),
+        json!({"name":"Trial","scale":0}),
+        json!({"name":"Trial","layers":[{"mask":"ao","strength":1.1}]}),
+        json!({"name":"Trial","images":{"norml":"bump.png"}}),
+    ] {
+        assert!(ba_spec::check(name, &invalid, schema).is_err(), "{invalid}");
+    }
 }

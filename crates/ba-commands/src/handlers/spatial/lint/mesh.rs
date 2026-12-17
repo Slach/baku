@@ -1,6 +1,6 @@
 use super::atlas::Atlas;
 use super::geometry::{Bounds, Surface, Tri};
-use super::{Frame, parallel_mut, uv};
+use super::{Frame, material, parallel_mut, uv};
 use crate::handlers::asset::{Handles, rna::R, shader, unit_scale_cm};
 use ba_protocol::{CommandError, ErrorCode};
 use glam::{DVec2, DVec3};
@@ -18,6 +18,7 @@ pub(super) struct Mesh {
     pub animated: bool,
     pub signature: Option<blake3::Hash>,
     pub missing: bool,
+    pub preflight: Option<material::Preflight>,
     pub issues: Vec<(Option<String>, Vec<uv::Issue>)>,
     pub(super) points: Vec<DVec3>,
     pub faces: Arc<Vec<[usize; 3]>>,
@@ -159,9 +160,10 @@ impl Pending {
             quad_first: vec![],
             surface: OnceLock::new(),
             missing: false,
+            preflight: materials.preflight.then(|| material::Preflight::new(world)),
             issues: vec![],
         };
-        let (mut required, mut bindings) = required_uvs(evaluated, mesh, materials)?;
+        let (mut required, mut bindings) = required_uvs(evaluated, mesh, materials, &mut out)?;
         if !bindings.slots.is_empty()
             && let Some((layer, _)) = &local.active
         {
@@ -178,15 +180,23 @@ impl Pending {
                 required.insert(bindings.render.clone());
             } else {
                 out.missing = true;
+                bindings.note_missing(&mut out, "");
             }
         }
         let mut layers = Vec::with_capacity(usize::from(local.active.is_some()) + required.len());
-        if let Some((_, uv)) = &local.active {
+        // Preflight only needs sampled layers. In particular avoid an
+        // exemption mask and island grouping for solid or procedural props.
+        if let Some((_, uv)) = &local.active
+            && (!materials.preflight || required.contains(&bindings.active))
+        {
             layers.push((None, Arc::clone(uv)));
         }
         for name in required.into_iter().filter(|s| !s.is_empty()) {
             match mesh.ptr("uv_layers")?.named(&name)? {
-                None => out.missing = true,
+                None => {
+                    out.missing = true;
+                    bindings.note_missing(&mut out, &name);
+                }
                 Some(layer)
                     if Some(layer.0) != local.active.as_ref().map(|(active, _)| active.0) =>
                 {
@@ -274,6 +284,9 @@ impl Pending {
                 out.issues.push((name, issues));
             }
         }
+        if let Some(check) = &mut out.preflight {
+            check.indices = std::mem::take(&mut self.material_indices);
+        }
         // A reflected object transform reverses world winding, not the
         // authored solid. Preserve loop order until after the UV checks.
         if self.reflected {
@@ -347,7 +360,7 @@ fn animated(ob: R) -> Result<bool, String> {
 }
 
 // Two instances of the same group can bind different vector sources.
-fn socket_path(socket: R, groups: &[R]) -> (u64, Vec<u64>) {
+pub(super) fn socket_path(socket: R, groups: &[R]) -> (u64, Vec<u64>) {
     (
         socket.0.to_bits(),
         groups.iter().map(|g| g.0.to_bits()).collect(),
@@ -394,12 +407,14 @@ fn vector_sources(vector: R, groups: &[R], required: &mut BTreeSet<String>) -> R
 /// across instances, material slots and image nodes.
 #[derive(Default)]
 struct Materials {
+    preflight: bool,
     trees: HashMap<u64, Arc<Shader>>,
     images: HashMap<u64, Option<Atlas>>,
 }
 
 #[derive(Default)]
 struct Shader {
+    check: Option<Arc<material::Check>>,
     required: BTreeSet<String>,
     // Unknown coordinate transforms retain geometric diagnostics.
     textures: Vec<(String, Option<R>, bool)>,
@@ -409,6 +424,7 @@ struct Shader {
 
 #[derive(Default)]
 struct Bindings {
+    preflight: bool,
     indices: Vec<i32>,
     slots: Vec<Option<Arc<Shader>>>,
     active: String,
@@ -416,6 +432,20 @@ struct Bindings {
 }
 
 impl Bindings {
+    fn note_missing(&self, mesh: &mut Mesh, name: &str) {
+        if let Some(check) = &mut mesh.preflight {
+            for shader in self.slots.iter().flatten() {
+                if shader.required.contains(name)
+                    && let Some(mat) = &shader.check
+                {
+                    check
+                        .missing_maps
+                        .insert((mat.name.clone(), name.to_owned()));
+                }
+            }
+        }
+    }
+
     fn exempt(
         &self,
         i: usize,
@@ -425,8 +455,16 @@ impl Bindings {
     ) -> bool {
         let index = self.indices.get(i).copied().unwrap_or(0) as usize;
         let Some(Some(shader)) = self.slots.get(index) else {
-            return false;
+            return self.preflight;
         };
+        if self.preflight {
+            let layer = layer.unwrap_or(&self.active);
+            if !(shader.required.contains(layer)
+                || (layer == self.render && shader.required.contains("")))
+            {
+                return true;
+            }
+        }
         if shader.uv_procedural {
             return false;
         }
@@ -464,9 +502,13 @@ fn required_uvs(
     ob: R,
     mesh: R,
     materials: &mut Materials,
+    out: &mut Mesh,
 ) -> Result<(BTreeSet<String>, Bindings), String> {
     let mut required = BTreeSet::new();
-    let mut bindings = Bindings::default();
+    let mut bindings = Bindings {
+        preflight: materials.preflight,
+        ..Default::default()
+    };
     let slots = ob.ptr("material_slots")?;
     if slots.len()? == 0 {
         return Ok((required, bindings));
@@ -494,12 +536,23 @@ fn required_uvs(
             match materials.trees.entry(tree.0.to_bits()) {
                 std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    Arc::clone(e.insert(Arc::new(shader_uvs(tree)?)))
+                    let name = materials
+                        .preflight
+                        .then(|| mat.string("name"))
+                        .transpose()?;
+                    Arc::clone(e.insert(Arc::new(shader_uvs(tree, name)?)))
                 }
             }
         } else {
             Arc::default()
         };
+        if let Some(preflight) = &mut out.preflight {
+            let Some(check) = shader.check.as_ref().filter(|c| c.applies(&out.name)) else {
+                bindings.slots.push(None);
+                continue;
+            };
+            preflight.slots.insert(i, Arc::clone(check));
+        }
         required.extend(shader.required.iter().cloned());
         // A shared tree can read a color layer on one mesh and a UV attribute on another.
         let mut known = true;
@@ -509,7 +562,9 @@ fn required_uvs(
                 break;
             }
         }
-        bindings.slots.push(known.then_some(shader));
+        bindings
+            .slots
+            .push((known || materials.preflight).then_some(shader));
     }
     Ok((required, bindings))
 }
@@ -529,10 +584,13 @@ fn identity_mapping(node: R) -> Result<bool, String> {
         && mapping.string("mapping_z")? == "Z")
 }
 
-fn shader_uvs(tree: R) -> Result<Shader, String> {
+fn shader_uvs(tree: R, material: Option<String>) -> Result<Shader, String> {
     let mut shader = Shader::default();
-    let mut pending: Vec<_> = shader::sockets(tree, "nodes")
-        .into_iter()
+    let mut check = material.map(material::Check::new);
+    let nodes = shader::sockets(tree, "nodes");
+    let mut pending: Vec<_> = nodes
+        .iter()
+        .copied()
         .filter(|&n| {
             shader::node_kind(n) == "ShaderNodeOutputMaterial"
                 && n.boolean("is_active_output").unwrap_or(false)
@@ -551,10 +609,20 @@ fn shader_uvs(tree: R) -> Result<Shader, String> {
             continue;
         }
         let kind = shader::node_kind(node);
+        if let Some(check) = &mut check {
+            check.visit(node, &kind, &groups)?;
+        }
         if kind == "ShaderNodeUVMap"
             || (kind == "ShaderNodeTexCoord" && feed.socket.string("name")? == "UV")
         {
             shader.uv_procedural = true;
+            if check.is_some() {
+                shader.required.insert(if kind == "ShaderNodeUVMap" {
+                    node.string("uv_map")?
+                } else {
+                    String::new()
+                });
+            }
         } else if kind == "ShaderNodeAttribute" {
             shader.attributes.push(node.string("attribute_name")?);
         }
@@ -592,6 +660,10 @@ fn shader_uvs(tree: R) -> Result<Shader, String> {
                 .into_iter()
                 .map(|s| (s, groups.clone())),
         );
+    }
+    if let Some(mut check) = check {
+        check.disconnected(&nodes)?;
+        shader.check = Some(Arc::new(check));
     }
     Ok(shader)
 }
@@ -709,12 +781,16 @@ impl Sweep {
         comparing: bool,
         compact: bool,
         rig: bool,
+        preflight: bool,
     ) -> Result<(Vec<Arc<Mesh>>, f64), String> {
         let graph = R::context()?.call("evaluated_depsgraph_get", &[])?;
         let mut meshes = Vec::with_capacity(self.sources.len());
         let mut pending = Vec::with_capacity(self.sources.len());
         let mut local: Option<Local> = None;
-        let mut materials = Materials::default();
+        let mut materials = Materials {
+            preflight,
+            ..Default::default()
+        };
         for (id, src) in self.sources.iter().enumerate() {
             let evaluated = src.object.call("evaluated_get", &[graph])?;
             if evaluated.boolean("hide_render")? || !evaluated.boolean("visible_camera")? {

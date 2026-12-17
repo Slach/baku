@@ -4,6 +4,7 @@ pub mod bulk;
 pub mod config;
 pub mod image;
 pub mod jobs;
+pub mod material;
 pub mod mesh;
 pub mod render;
 pub mod rigid;
@@ -37,6 +38,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "camera" => spatial::specs(),
         "config" => config::specs(),
         "job" => jobs::specs(),
+        "material" => vec![material::build()],
         "mesh" => mesh::specs(),
         "render" => render::specs(),
         "bake" => bake::specs(),
@@ -72,6 +74,7 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(scene::specs());
     out.extend(config::specs());
     out.extend(jobs::specs());
+    out.push(material::build());
     out.extend(mesh::specs());
     out.extend(render::specs());
     out.extend(bake::specs());

@@ -370,6 +370,10 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
             }
             Invocation::Describe(rest)
         }
+        "material" if rest.first().is_some_and(|s| s == "build") => Invocation::Run {
+            cmd: "material.build".into(),
+            args: rest.into_iter().skip(1).collect(),
+        },
         "guide" => Invocation::Guide,
         "update" => Invocation::Update(rest),
         "changelog" => Invocation::Changelog(rest),

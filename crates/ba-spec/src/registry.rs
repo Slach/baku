@@ -65,6 +65,7 @@ impl SpecRegistry {
                 | "mesh.boolean"
                 | "mesh.decimate"
                 | "bake.maps"
+                | "material.build"
                 | "mesh.from_buffers"
                 | "mesh.compare"
                 | "mesh.evaluate"

@@ -219,7 +219,7 @@ pub(super) fn lint_spec() -> CommandSpec {
     CommandSpec {
         name: "scene.lint".into(),
         category: "scene".into(),
-        summary: "Rank crossings, containment and UV distortion; optionally check rigs, near gaps or a baseline.".into(),
+        summary: "Rank crossings, containment and UV distortion; optionally check materials, rigs, near gaps or a baseline.".into(),
         description: "Evaluated meshes. Closed solids for parity and sampled max/p95 inward distance. Clipping through 0.5 mm warns as seam; flush faces appear separately in seams (info). Baseline comparison includes static edits. Density is linear UV scale relative to the mesh median. See ba lint --help.".into(),
         side_effects: "Optional baseline and crop files. Restores the playhead; seeking can update unbaked simulation caches.".into(),
         cost_hint: "Mesh analysis per sampled frame; optional renders for visible findings.".into(),
@@ -228,6 +228,7 @@ pub(super) fn lint_spec() -> CommandSpec {
                 "profile":{"type":"string","enum":["default","geometry_only"],"default":"default","description":"geometry_only filters material, missing image and UV codes, preserving geometry, near gaps and rig checks."},
                 "suppress":{"type":"array","items":{"type":"string","minLength":1},"description":"Additional exact issue codes or finding kinds, e.g. no_material, missing_image (alias missing_texture), uv_density. Filter before counts, --top and --fail-on. Receipt includes matching material health issues."},
                 "objects":names("Limit to these meshes. With rig, selected meshes include their armatures; name an armature alone for bone checks. Defaults to renderable meshes and (with rig) scene armatures."),
+                "materials":{"type":"boolean","default":false,"description":"Preflight used material slots and their UV maps. Report missing or disconnected images, sRGB normal/roughness data, nonuniform Object coordinates, dielectric albedo (all linear RGB channels >0.85 or all <0.02), and default roughness or absent variation on hero surfaces. Includes material and fix_hint; UV stretch uses uv_anisotropy (error above 2.5), missing maps use uv_missing."},
                 "rig":{"type":"boolean","default":false,"description":"Also check scale, bindings, bones (under 0.1 mm, non-finite matrices, local Y twist over 90 degrees), deform weights (sum tolerance 0.02), posed strain by dominant bone, possible fold-overs (signed dihedral change over 120 degrees) and new proper self-crossings. Attribution uses normalized deform weights scaled by modifier masks; envelope coverage is unknown. Compares original mesh data to the evaluated modifier stack at each sample; changed topology or incomplete checks emit warnings. Rig findings include fix_hint."},
                 "rig_max_influences":{"type":"integer","minimum":1,"default":4,"description":"With rig, warn above this many positive deform weights per vertex."},
                 "rig_max_edge_strain":{"type":"number","minimum":1,"default":1.65,"description":"With rig, maximum posed/rest edge length ratio."},

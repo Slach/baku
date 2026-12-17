@@ -168,6 +168,10 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             "bake.physics",
             json!({"kind": "CLOTH", "objects": ["Cloth"], "frame_start": 1, "frame_end": 2}),
         );
+        command(
+            "material.build",
+            json!({"name":"Enamel","object":"Cube","color":[0.1,0.3,0.4]}),
+        );
         command("cloth.presets", json!({}));
         command("cloth.solve", json!({"objects":["Cloth"],"frames":2}));
         command("softbody.presets", json!({}));

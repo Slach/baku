@@ -131,7 +131,7 @@ Blender 5.3 itself
   mix.data_type = 'RGBA', then mix.inputs.get('A') / .get('B') / outputs.get('Result').
   ShaderNodeMix: use A/B/Result by name; ShaderNodeMath and ShaderNodeVectorMath repeat Value/Vector, so use inputs[0] / inputs[1].
   matrix_world is stale after location, rotation or scale writes until C.view_layer.update().
-  EEVEE glass and water render black unless material.use_raytrace_refraction and
+  EEVEE glass and water render black unless mat.use_raytrace_refraction and
   C.scene.eevee.use_raytracing are both on.
   EEVEE bakes a keyed Value node or keyed unlinked input into the shader: a value that removes a
   node (Math Multiply/Divide by 0, Mix Shader factor 0 or 1, Switch) recompiles the shader.
@@ -451,6 +451,7 @@ CLI
   Mesh: ba mesh.remesh --object Hero --voxel_size_mm 1; ba mesh.boolean --a A --b B --op difference; ba mesh.decimate --object Hero --ratio 0.5 (ba mesh <verb> ... routes too); ba describe mesh.remesh|mesh.boolean|mesh.decimate.
   Texture: ba texture extract photo.png --box 20,30,400,410 --tileable --delight --pbr-out mat (or ba texture delight photo.png --pbr-out mat).
   Bake: ba texture project model.glb --material Skin --views cameras.json --delight --pbr-out face. Script with root: await ba.texture.project({mesh:"model.glb",views:"cameras.json",out:"face",pbr:true}); also texture.extract/delight. MCP: ba_describe {command:"texture.project"}.
+  Look-dev: await ba.material.build({name:'Wall',object:'Facade',preset:'brick',scale:2}) packs PBR maps in metres; ba describe material.build --full for wear/grime layers. Check scene.lint materials:true and compare render.contact_sheet variants.
   Map bake: ba bake.maps --low HeroLow --high HeroHigh --directory maps --maps '["normal","ao"]' bakes scene mesh objects on the GPU to directory/{map}.{ext} and returns paths plus metrics; ba describe bake.maps lists maps and settings.
   Local QA: ba image stats frame.png --box 0,0,399,299 --luma-above 200 --mask 'r>80,g<25,b<40' (inclusive pixels).
   Compare two files with ba image diff A B or find freezes with ba image diff --sequence 'frame_*.exr' (clipped sRGB8).

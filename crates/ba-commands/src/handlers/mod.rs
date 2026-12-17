@@ -15,6 +15,7 @@ pub mod gpu;
 pub(crate) mod health;
 pub mod image;
 pub mod jobs;
+pub mod material;
 pub mod mesh;
 mod mesh_buffers;
 pub mod mesh_remesh;
@@ -68,6 +69,7 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     session::register(reg);
     snapshot::register(reg);
     scene::register(reg);
+    material::register(reg);
     mesh::register(reg);
     mesh_remesh::register(reg);
     render::register(reg);

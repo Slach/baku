@@ -26,6 +26,12 @@ impl<'a> Suppression<'a> {
             codes.extend([
                 "no_material",
                 "missing_image",
+                "unlinked_image",
+                "material_wrong_colorspace",
+                "material_nonuniform_scale",
+                "material_albedo_clipped",
+                "material_default_roughness",
+                "material_no_variation",
                 "uv_missing",
                 "uv_collapsed",
                 "uv_flipped",
@@ -63,7 +69,10 @@ impl<'a> Suppression<'a> {
         engine: &BlenderEngine,
         params: &Value,
     ) -> Result<(), CommandError> {
-        if !self.codes.contains("no_material") && !self.codes.contains("missing_image") {
+        // Preflight reports missing images for the actual selection; counting
+        // the global health list as well would double-count and leak scope.
+        let images = params["materials"] != true && self.codes.contains("missing_image");
+        if !self.codes.contains("no_material") && !images {
             return Ok(());
         }
         let facts = health_facts(engine, 0)?;
@@ -73,8 +82,10 @@ impl<'a> Suppression<'a> {
                 self.keep("no_material");
             }
         }
-        for _ in health_items(&facts, "missing_images") {
-            self.keep("missing_image");
+        if images {
+            for _ in health_items(&facts, "missing_images") {
+                self.keep("missing_image");
+            }
         }
         Ok(())
     }

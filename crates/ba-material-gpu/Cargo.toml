@@ -1,0 +1,17 @@
+[package]
+name = "ba-material-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tileable procedural PBR material synthesis on the GPU"
+
+[dependencies]
+anyhow.workspace = true
+bytemuck = "1"
+png = "0.18"
+pollster = "0.4"
+wgpu = "30"
+
+[dev-dependencies]
+blake3.workspace = true

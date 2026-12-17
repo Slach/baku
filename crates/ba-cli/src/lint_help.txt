@@ -1,6 +1,6 @@
 ba lint [--frames 1:48] [--step 2] [--include-static] [--top 20] [--fail-on error|warning]
         [--near-gap-mm MM] [--objects '["Hand","Torso"]'] [--camera Cam] [--crops DIR]
-        [--profile default|geometry_only] [--suppress no_material,uv_density]
+        [--materials] [--profile default|geometry_only] [--suppress no_material,uv_density]
         [--save-baseline FILE] [--baseline FILE]
         [--rig] [--rig-max-influences 4] [--rig-max-edge-strain 1.65]
         [--rig-min-edge-ratio 0.45] [--rig-min-area-ratio 0.25] [--rig-max-area-ratio 2.2]
@@ -26,6 +26,11 @@ Allowlist pairs match either order; * matches any string and ? one character (ca
 Includes stationary props; closest_a and closest_b are world points in scene units.
 Static kitbashing and parent attachments are skipped unless --include-static,
 except animated head details which are checked for deep crossings.
+--materials checks used material slots and their UV maps. Missing images and
+sRGB normal or roughness maps are errors. Warnings cover disconnected images,
+stretched Object coordinates, dielectric albedo (all linear RGB channels
+above 0.85 or all below 0.02) and hero surfaces with default roughness or
+no variation. Findings include a fix_hint.
 --rig adds armature, binding, deform weight, strain and new self-crossing checks.
 Select meshes with --objects to include their armatures, or an armature for bone checks.
 Ratios compare the evaluated stack to mesh data in object space. Topology changes

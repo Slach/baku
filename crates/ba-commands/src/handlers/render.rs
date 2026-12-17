@@ -25,6 +25,7 @@
 
 mod bloom;
 mod isolate;
+mod variants;
 pub(super) mod views;
 pub mod window;
 use super::render_console::{self, run_captured};
@@ -2921,6 +2922,7 @@ pub fn handle_contact_sheet(
     // One clear per command: a failure in the first camera's or tile's style modules is not
     // cleared by a later one, and the sheet is not written over it (render_tiles checks).
     clear_render_errors();
+    let variants = variants::Sheet::prepare(params)?;
     if params.get("images").is_some_and(|v| !v.is_null()) {
         return contact_sheet_from_images(ctx, params, started);
     }
@@ -3104,7 +3106,12 @@ pub fn handle_contact_sheet(
         Some(sr) => sr.missing_frames.clone(),
         None => frames.clone(),
     };
-    let plan = plan_tiles(&render_frames);
+    let mut plan = plan_tiles(&render_frames);
+    if variants.is_some() {
+        // Equal frame numbers, distinct material inputs: never coalesce tiles.
+        plan.mode = TilePlanMode::PerFrame;
+        plan.rendered.clone_from(&render_frames);
+    }
     let tile_dir = TempDir(unique_path(&ctx.state.scratch_dir, "ba-contact"));
     std::fs::create_dir_all(tile_dir.path()).map_err(|e| {
         io_err(
@@ -3120,21 +3127,22 @@ pub fn handle_contact_sheet(
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
     #[cfg(feature = "farm")]
-    let farm_render = if ctx.config.farm && views.is_none() && isolation.is_none() {
-        farm::run_sheet(
-            ctx,
-            mode,
-            engine.as_deref(),
-            &cameras,
-            warmup,
-            &render_frames,
-            (tile_width, tile_height),
-            samples,
-            &mut farm_report,
-        )?
-    } else {
-        None
-    };
+    let farm_render =
+        if ctx.config.farm && views.is_none() && isolation.is_none() && variants.is_none() {
+            farm::run_sheet(
+                ctx,
+                mode,
+                engine.as_deref(),
+                &cameras,
+                warmup,
+                &render_frames,
+                (tile_width, tile_height),
+                samples,
+                &mut farm_report,
+            )?
+        } else {
+            None
+        };
 
     // Each tile renders through the pixel path render.frame uses: the result as the scene's
     // writer would save it, without writing a file, so the scene's output format (and the colour
@@ -3198,17 +3206,24 @@ pub fn handle_contact_sheet(
                 .get(index)
                 .map(|name| CameraOverride::through(eng, name))
                 .transpose()?;
+            let variant = variants
+                .as_ref()
+                .map(|sheet| sheet.apply(index))
+                .transpose()?;
             if warmup && index == 0 {
                 let t0 = Instant::now();
                 tiles(&batch[..1])?;
                 warmup_render_ms = Some(ms_since(t0));
             }
             let (images, intervals) = tiles(batch)?;
+            if let Some(mut guard) = variant {
+                guard.restore()?;
+            }
             rendered.extend(images);
             per_frame_times.extend(intervals);
             Ok(())
         };
-        if cameras.is_empty() && views.is_none() {
+        if cameras.is_empty() && views.is_none() && variants.is_none() {
             render(0, &render_frames)?;
         } else {
             for (index, frame) in render_frames.iter().enumerate() {
@@ -3535,6 +3550,7 @@ fn auto_isolate(p: &Value) -> bool {
 
 fn explicit_sheet(params: &Value) -> bool {
     [
+        "variants",
         "views",
         "targets",
         "shots",
@@ -3575,6 +3591,12 @@ fn sheet_source(
     scene_start: i32,
     scene_end: i32,
 ) -> Result<(Option<Value>, &'static str, Vec<String>), CommandError> {
+    if let Some(rows) = params["variants"].as_array() {
+        let mut chosen = params.clone();
+        chosen["frames"] = json!(vec![current_frame(eng); rows.len()]);
+        chosen["labels"] = rows.iter().map(|row| row["label"].clone()).collect();
+        return Ok((Some(chosen), "views", Vec::new()));
+    }
     if let Some(targets) = params["targets"].as_array() {
         let mut chosen = params.clone();
         chosen["frames"] = json!(vec![current_frame(eng); targets.len()]);

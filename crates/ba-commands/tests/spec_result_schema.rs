@@ -39,6 +39,7 @@ const SIDE_EFFECTING: &[&str] = &[
     "bake.physics",
     "rigid.solve",
     "bake.maps",
+    "material.build",
     "mesh.remesh",
     "mesh.boolean",
     "texture.delight",

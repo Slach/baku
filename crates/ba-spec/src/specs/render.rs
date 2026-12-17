@@ -10,6 +10,34 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
+fn variants_schema() -> Value {
+    let unit = json!({"type":"number","minimum":0,"maximum":1});
+    let color = json!({"type":"array","minItems":3,"maxItems":4,"items":unit,
+        "description":"Linear RGB or RGBA. RGB preserves the existing alpha."});
+    json!({
+        "type":"array","minItems":1,"maxItems":9,
+        "description":"Compare 1–9 temporary material finishes at the current frame and camera. Each tile starts from the original shader. Use {} for a baseline. Replaces views, targets, images, shots, frame selection and labels.",
+        "items":{
+            "type":"object","required":["label","material","overrides"],"additionalProperties":false,
+            "properties":{
+                "label":{"type":"string","minLength":1,"maxLength":200},
+                "material":{"type":"string","minLength":1,"description":"Local material name with no shader animation or drivers."},
+                "overrides":{
+                    "type":"object","additionalProperties":false,
+                    "description":"Temporary material.build controls. On a standard Principled BSDF, roughness, metallic and color (or tint) set unlinked inputs directly.",
+                    "properties":{
+                        "preset":{"type":"string","enum":["matte","satin","glossy","metal","wet","worn","dirty","dusty"],
+                            "description":"Finish settings only, keeping existing maps. Explicit controls override this preset."},
+                        "roughness":unit,"metallic":unit,"color":color,"tint":color,
+                        "scale":{"type":"number","exclusiveMinimum":0,"description":"Metres per triplanar tile."},
+                        "wear":unit,"grime":unit,"wetness":unit,"dust":unit
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// A timeline-marker shot (the frames a marker's camera renders).
 fn shot() -> Value {
     json!({
@@ -468,7 +496,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.contact_sheet".into(),
             category: "render".into(),
             summary: "Labelled grid of shots, cameras, frames or images. → render.sequence: every frame.".into(),
-            description: "For multi-angle inspection use views:[{label:\"Hero\",location:[0,-5,2],target:[0,0,0],lens:50}, ...] instead of adding scene cameras.\nSource order without shots/frames/count/labels_from_markers: shots when timeline markers have cameras bound; else, when the scene has several cameras, one tile per camera at the current frame, labelled with the camera; else 8 frames sampled across the frame range when an action exists; else the current frame.\nVariant grids: one variant per frame, camera switched by camera-bound timeline markers, properties keyed CONSTANT.\nTiles are rendered with as few render calls as possible; tiling and labels are composed in Rust.\nUnset tile_width and tile_height make the sheet 1024 pixels wide with tiles of the scene's aspect, and the tiles shrink so the composed sheet fits 1536x1300 however many rows the grid has (past that an image is downscaled before it is read, so the pixels cost tokens and show nothing); a tile_width or tile_height you pass is used exactly.\nUse render.frame for a single still.\nSprite sheet: {frames, cols, gutter: 0, label_position: \"none\", alpha: true} with film_transparent; cells gives each frame's rectangle.".into(),
+            description: "For multi-angle inspection use views:[{label:\"Hero\",location:[0,-5,2],target:[0,0,0],lens:50}, ...] instead of adding scene cameras.\nSource order without shots/frames/count/labels_from_markers: shots when timeline markers have cameras bound; else, when the scene has several cameras, one tile per camera at the current frame, labelled with the camera; else 8 frames sampled across the frame range when an action exists; else the current frame.\nMaterial variants: compare up to nine labelled overrides on the same frame and camera, restoring each material between tiles. Use scene (Cycles or EEVEE) or an EEVEE preset to see shader changes.\nTiles are rendered with as few render calls as possible; tiling and labels are composed in Rust.\nUnset tile_width and tile_height make the sheet 1024 pixels wide with tiles of the scene's aspect, and the tiles shrink so the composed sheet fits 1536x1300 however many rows the grid has (past that an image is downscaled before it is read, so the pixels cost tokens and show nothing); a tile_width or tile_height you pass is used exactly.\nUse render.frame for a single still.\nSprite sheet: {frames, cols, gutter: 0, label_position: \"none\", alpha: true} with film_transparent; cells gives each frame's rectangle.".into(),
             side_effects: "Writes the sheet PNG, its cells.json sidecar and temporary per-tile files; overrides resolution (and samples, engine, simplify in the preview presets) and the current frame during the call, then restores them.".into(),
             cost_hint: "One render per tile; grows with tile count, tile size and preset.".into(),
             params_schema: json!({
@@ -476,6 +504,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "detail": crate::detail_param("render timings, the tile layout, sheet statistics, the shot report and the rest of the cache report; the path, preview, the cells.json sidecar, source, size, grid, frames, cache counts and warnings stay."),
                     "isolate":isolate_schema(),
+                    "variants":variants_schema(),
                     "targets":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"string","minLength":1},"description":"One temporary perspective per named scene object, framed on its evaluated world bounds at the current frame. Alternative to views, images, shots or frame selection."},
                     "stats_overlay":{"type":"boolean","default":false,"description":"With targets, label each tile with mesh triangle count and XYZ world bounds size."},
                     "views": {
@@ -564,11 +593,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     "label_position": {"type": "string", "enum": ["over", "above", "none"], "description": "Resolved label placement."},
                     "preset": {"type": "string", "enum": ["scene", "workbench", "wireframe", "eevee_fast", "eevee_full"]},
                     "engine": {"type": "string", "description": "Render engine the tiles used."},
-                    "source": {"type": "string", "enum": ["shots", "cameras", "frames", "still", "views"], "description": "What the tiles show; absent with images."},
+                    "source": {"type": "string", "enum": ["shots", "cameras", "frames", "still", "views"], "description": "What the tiles show; material variants report views. Absent with images."},
                     "tile_width": {"type": "integer", "description": "Resolved tile width in pixels."},
                     "tile_height": {"type": "integer", "description": "Resolved tile height in pixels."},
                     "label_scale": {"type": "integer", "description": "Pixel-font scale used, auto-sized when label_scale was 0."},
-                    "render_mode": {"type": "string", "enum": ["anim", "anim_per_frame"], "description": "Shape of the frame list: anim when it fits one stepped range (gcd of the gaps, at most 4x the requested frames), anim_per_frame otherwise; either way one call renders exactly the requested frames."},
+                    "render_mode": {"type": "string", "enum": ["anim", "anim_per_frame"], "description": "Material variants use anim_per_frame: one call per tile. Otherwise anim when the frame list fits one stepped range (gcd of the gaps, at most 4x the requested frames), anim_per_frame otherwise."},
                     "anim_frames_rendered": {"type": "integer", "description": "Frames Blender reported rendering for the tiles, excluding the warm-up frame; with shots only the tiles not taken from the cache."},
                     "planned_frames": {"type": "integer", "description": "Frames in the stepped range (anim) or in the requested list (anim_per_frame)."},
                     "requested_frames": {"type": "number"},
@@ -598,6 +627,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 "additionalProperties": false
             }),
             examples: vec![
+                CommandExample {
+                    params: json!({"variants":[
+                        {"label":"Original","material":"Paint","overrides":{}},
+                        {"label":"Gloss","material":"Paint","overrides":{"preset":"glossy","tint":[0.7,0.9,1.0]}}
+                    ],"cols":2}),
+                    note: "Compare material finishes without keyframes or permanent edits.".into()
+                },
                 CommandExample {
                     params: json!({"views":[{"label":"Hero","location":[0,-5,2],"target":[0,0,0],"lens":50},{"label":"Top","location":[0,0,6],"target":[0,0,0]}],"preset":"workbench"}),
                     note: "Custom 3D angles without adding scene cameras.".into()

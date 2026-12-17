@@ -223,6 +223,7 @@ dependencies = [
  "ba-frames",
  "ba-freestyle",
  "ba-imaging",
+ "ba-material-gpu",
  "ba-protocol",
  "ba-remesh-gpu",
  "ba-rigid-gpu",
@@ -452,6 +453,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-material-gpu"
+version = "0.7.4"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "png",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "ba-mcp"
 version = "0.7.4"
 dependencies = [
@@ -561,6 +573,7 @@ dependencies = [
  "ba-frames",
  "ba-hair-gpu",
  "ba-imaging",
+ "ba-material-gpu",
  "ba-mcp",
  "ba-protocol",
  "ba-remesh-gpu",

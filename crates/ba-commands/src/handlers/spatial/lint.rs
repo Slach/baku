@@ -4,6 +4,9 @@ mod atlas;
 mod baseline;
 mod fitted;
 pub(super) mod geometry;
+mod material;
+#[cfg(all(test, feature = "script"))]
+mod material_tests;
 pub(super) mod mesh;
 mod output;
 mod rig;
@@ -203,7 +206,7 @@ impl Scan {
         Ok(before)
     }
 
-    fn observe<const RIG: bool>(
+    fn observe<const SUMMARY: bool>(
         &mut self,
         mut hit: Hit,
         before: Option<(f64, bool)>,
@@ -217,10 +220,10 @@ impl Scan {
         } else {
             before
         };
-        // Rig rows are joint/modifier summaries, not local crop targets.
+        // Rig and material rows are subject summaries, not local crop targets.
         // Preserve their public kind while tracking each subject separately.
         let key = &hit.key;
-        let track_kind = if RIG && let Some(id) = &key.layer {
+        let track_kind = if SUMMARY && let Some(id) = &key.layer {
             format!("{}:{id}", key.kind)
         } else {
             key.kind.clone()
@@ -252,7 +255,7 @@ impl Scan {
             track.frames.push(key.frame);
         }
         track.count += hit.samples;
-        if RIG {
+        if SUMMARY {
             if track.peak.as_ref().is_none_or(|p| hit.value > p.value) {
                 track.peak = Some(hit);
             }
@@ -594,6 +597,11 @@ impl Scan {
                 triangle,
                 layer: None,
             };
+            if let Some(check) = &m.preflight {
+                for hit in check.hits(m, frame) {
+                    self.observe::<true>(hit, None, ctx.engine, frame, size, &visible)?;
+                }
+            }
             if m.missing {
                 self.observe::<false>(
                     Hit {
@@ -603,7 +611,10 @@ impl Scan {
                         error: true,
                         bounds: m.bounds,
                         probes: vec![],
-                        details: json!({}),
+                        details: m
+                            .preflight
+                            .as_ref()
+                            .map_or_else(|| json!({}), material::Preflight::missing),
                     },
                     None,
                     ctx.engine,
@@ -631,6 +642,9 @@ impl Scan {
                     let tri = m.triangle(i.triangle);
                     let center = (tri[0] + tri[1] + tri[2]) / 3.;
                     let mut details = json!({"triangle":i.triangle});
+                    if let Some(check) = &m.preflight {
+                        check.annotate(&mut details, i);
+                    }
                     if let Some(name) = layer {
                         details["uv_map"] = json!(name);
                     }
@@ -888,6 +902,7 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
                         scan.old.is_some(),
                         scan.old.is_none() && scan.save.is_none(),
                         rig,
+                        params["materials"] == true,
                     )
                     .map_err(mesh::failed)?;
                 scan.frame(

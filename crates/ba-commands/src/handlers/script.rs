@@ -46,7 +46,8 @@ impl ScriptOrigin {
             return true;
         }
         let root = cmd.split('.').next().unwrap_or("");
-        if FILE_SCRIPT_DENIED_ROOTS.contains(&root) {
+        // Image inputs read files outside the scene.
+        if cmd == "material.build" || FILE_SCRIPT_DENIED_ROOTS.contains(&root) {
             return false;
         }
         FILE_SCRIPT_ALLOWED_ROOTS.contains(&root)

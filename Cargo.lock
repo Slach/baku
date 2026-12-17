@@ -241,6 +241,7 @@ dependencies = [
  "ba-frames",
  "ba-freestyle",
  "ba-imaging",
+ "ba-material-gpu",
  "ba-mcp",
  "ba-protocol",
  "ba-remesh-gpu",
@@ -498,6 +499,18 @@ dependencies = [
  "serde",
  "serde_json",
  "tobj",
+]
+
+[[package]]
+name = "ba-material-gpu"
+version = "0.7.4"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "bytemuck",
+ "png",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]
