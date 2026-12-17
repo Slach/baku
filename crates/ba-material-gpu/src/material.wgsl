@@ -66,11 +66,15 @@ struct Surface {
 
 // Cell-relative coordinates about a jittered feature. Fade to zero before
 // the nearest cell boundary, so the feature can cross the texture seam.
-fn center(uv: vec2u, count: vec2u, salt: u32) -> vec2i {
+fn feature(uv: vec2u, count: vec2u, salt: u32, density: u32) -> vec3i {
     let p = uv * count + vec2u(32768u);
     let h = hash((p >> vec2u(16u)) & (count - vec2u(1u)), salt);
-    let jitter = vec2i(vec2u(h, h >> 8u) & vec2u(255u)) - vec2i(128);
-    return vec2i((p & vec2u(65535u)) >> vec2u(6u)) - vec2i(512) + jitter;
+    // Only a fraction of cells have a feature; its radius (z) and
+    // centre (xy) vary independently. Radius + jitter never exceeds 512.
+    let jitter = vec2i(vec2u(h, h >> 9u) & vec2u(511u)) - vec2i(256);
+    let radius = select(0, 128 + i32((h >> 18u) & 127u), (h >> 25u) < density);
+    let delta = vec2i((p & vec2u(65535u)) >> vec2u(6u)) - vec2i(512) + jitter;
+    return vec3i(delta, radius);
 }
 
 // Periodic jittered Voronoi F2-F1. A small domain warp breaks the straight
@@ -137,9 +141,9 @@ fn material(px: vec2u) -> Surface {
             s.rough = 219 - gravel / 7 + fine;
             if cfg.preset == 11u {
                 let pool = mask8(135 - cloud * 4 - mid - grit / 2 - gravel / 3);
-                let d = center(uv, vec2u(8u), 987u);
+                let d = feature(uv, vec2u(8u), 987u, 39u);
                 let r = root(d.x * d.x + d.y * d.y);
-                let ripple = (wave(r * 7 + mid / 4) - 128) * mask8(350 - r) / 2048;
+                let ripple = (wave(r * 7 + mid / 4) - 128) * mask8(d.z - r) / 4096;
                 s.color = tint(s.color, vec3i(26, 32, 39) + vec3i(tone / 5 + ripple / 4), pool);
                 s.height = lerp(s.height, 136 + ripple + cloud / 16, pool);
                 s.rough = lerp(119 + fine - gravel / 6, 19 + abs(ripple), pool);
@@ -184,12 +188,13 @@ fn material(px: vec2u) -> Surface {
             s.metal = 255 - min(255, rust);
         }
         case 7u: { // Growth rings bending around elliptical knots
-            let d = center(uv, vec2u(4u, 8u), 831u);
-            let knot = mask8(340 - root(d.x * d.x + d.y * d.y));
+            let d = feature(uv, vec2u(4u, 8u), 831u, 14u);
+            let knot = mask8(d.z - root(d.x * d.x + d.y * d.y));
             let fiber = noise(uv, vec2u(8u, 512u), 373u);
-            let rings = wave(y / 2 + cloud * 5 + mid / 2 + knot * 4 + fiber / 3);
+            let figure = noise(uv, vec2u(2u, 16u), 112u);
+            let rings = wave(y / 4 + cloud * 2 + figure * 2 + mid / 3 + knot * 3 + fiber / 4);
             let latewood = mask8((rings - 174) * 3);
-            let stain = mask8(latewood / 2 + knot + 52 - cloud / 2);
+            let stain = mask8(latewood / 2 + knot + 70 - cloud / 3 - figure / 2);
             s.color = tint(vec3i(210, 153, 91), vec3i(91, 43, 18), stain)
                 + vec3i(fiber / 6 + grain / 22);
             s.height = 158 - latewood / 9 - knot / 8 + fiber / 8 + grain / 27;
