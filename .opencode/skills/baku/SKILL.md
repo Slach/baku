@@ -21,11 +21,20 @@ return lint
 
 Packed 2K GPU presets: `brick` (8×16 running bond), `ceramic` (glazed tiles), `wood` (figured, grain across), `fabric` (128 yarns), `plaster` (hairline cracks), `concrete`, `stone`, `asphalt`, `wet_asphalt` (broken puddles), `metal_painted` (chipped enamel), `metal_rusted`, `metal_brushed`. Set `jointless:true` on brick or ceramic for individually modeled pieces. `scale` = metres per world tile; `rotation` = quarter turns in degrees (0, ±90, ±180, ±270). `pigment` sets linear RGB while keeping texture value variation; `tint` multiplies. `wear`, `grime`, `wetness`, `dust`, `coat` are 0–1; omit roughness/metallic to keep maps. Shared finishes use Cycles pointiness and noise; `object` assigns the active slot and enables curvature/AO baking on a valid UV atlas. Add `layers:[{mask:"height",invert:true,strength:.6,color:[.035,.02,.01]}]` for ground dirt. The graph stays editable: customize `node_tree.nodes.get("Principled BSDF")` for special effects after building; rebuilding replaces it. Compare with `render.contact_sheet` variants. `ba describe material.build --full` for details.
 
+**Two or more independent shots or fixes? Start them together.** Seed the board once, then dispatch the ready work immediately. Tasks coordinate workers; they don't launch them.
+```sh
+printf '%s' '[{"title":"Sleeve clip","to":"pose"},{"title":"Floor glare","to":"look"}]' | ba tasks add-batch --as lead
+ba tasks ready
+```
+Share one absolute BAKU_RUNTIME_DIR. Give each worker a distinct `ba --session NAME`, scratch directory and output. Without delegation, issue those CLI calls concurrently yourself. Serialize edits to the same live scene or shared file. Mark finished cards done and dispatch newly unblocked work.
+
+**Before Cycles:** check the whole motion in one `await ba.spatial.clearance({pairs:[{a:"Hand",b:"Coat"}],frame_start:1,frame_end:36})`. Inspect `worst_frame` and `failing_frames` (intersections), then preview with `await ba.render.contact_sheet({path:"check.png",frames:[1,18,36],preset:"workbench"})`. Avoid per-frame script loops.
+
 ```sh
 ba script scene.js --root .
 ba render.frame --path still.png
 ba render.contact_sheet --json '{"path":"sheet.png","views":[{"location":[3,-5,2],"target":[0,0,0]}],"tile_width":480,"tile_height":320}'
-ba session stop --all
+ba --session NAME session.shutdown
 ```
 
 **Updates (CLI only):** `ba update --check` checks the signed release without writing files.
@@ -118,6 +127,7 @@ return {result, result_file, truncated, warnings, problems};
 - **fs** reads under `--root` and read-only module paths; writes under `--root` roll back on atomic failure. Use `read`/`write` for UTF-8, `fs.read_bytes(path, {offset, length})` (optional byte range) and `fs.write_bytes(path, viewOrBuffer)` for binary, plus `list`, `exists` and `stat`. To append: `fs.write(p, (fs.exists(p) ? fs.read(p) : '') + row)`.
 - **Memory defaults:** `--max_objects` 2M live JS objects, `--max_strings` 4M live strings, `--max_array_length` 64M elements per array (a 4K RGBA image's pixels) (typed too; exceeding it throws `RangeError`). Raise the limit you hit separately from `--max_heap_mb` (1024 MiB).
 - **Dense meshes:** use `await bulk.mesh_upload({object: ob.name, positions, face_vertices, face_sizes})` (`Float32Array` XYZ, `Int32Array` or `Uint32Array` indices and sizes). Optional: `material_indices` (`Int32Array`, one slot per face), `uvs` (`Float32Array`, UV per corner) and `colors` (`Float32Array`, linear RGBA; `color_domain:"CORNER"` in `face_vertices` order or `"POINT"` per vertex).
+- `render.sequence --worker linux` (JS: `worker:"linux"`) pins every frame to one hostname, label or unique ID prefix (8+ hex); home/local pins here. No fallback.
 - **Farm fluid playback:** `.bfluid` = **Baku Fluid**, a generic binary cache for water, beer, espresso, honey, blood and custom liquids. Smoke and fire use OpenVDB (`.vdb`). Save the scene beside the take, set `D.objects["Pour"]["baku_fluid_sequence_dir"] = "//take"` and `baku_fluid_layer` to `liquid` or `spray`, or use native Volume sequences. `render.sequence` transfers referenced samples; keep `sequence.json` and `.scalars` together. Inspect `ba status` for `mae_milli`, `max`, `p99_99` and `outliers_gt32`. Use `--farm-calibration strict` for a hard maximum, `off` only on trusted fleets.
 - **Rigid bodies:** use `ba rigid presets` / `rigid.presets` (`rigid_preset` preview|balanced|quality) and `ba rigid solve` / `rigid.solve` (default `solver:"AUTO"`, `to_keyframes:true`) instead of a custom harness; `bake.physics` accepts `kind:"RIGID_BODY"` as a `RIGIDBODY` alias.
 - **Cloth:** `ba bake.physics --kind CLOTH` automatically selects GPU when supported; `ba.cloth.solve({objects,frames,preset})` forces keyed GPU playback.
@@ -212,6 +222,8 @@ Check cleaned stems without pictures: ba edit export --project reel --out check 
 Only audio.json and aligned stereo 48 kHz PCM24 WAVs are written (post-FX and ducking, pre-master). Unselected keys still drive ducking.
 Use audio[].path from the receipt: ba edit get --project check --args '{"wav":"stem-0.wav"}'
 For source format and 48 kHz levels: ba edit get --project reel --args '{"audio":"voice.mp3"}' (alias: wav)
+Meter post-FX pre-master stems: ba edit verify --project reel --stems or get --args '{"mix":true,"meter":true}' (optional "stem_ids":["bed"]); peak_sample & rms_dbfs match aligned PCM24, active_rms_dbfs spans the cue.
+get --args '{"audio":"film.mp4","step_ms":250}' (also wav or "mix":true pre-AAC master); or "windows":[[0,48000]] half-open, unit samples (48 kHz), seconds or frames (file needs "rate":[30,1]); ≤4096 slices, peak_sample local, timeline_peak_sample absolute.
 Audio inspection also reports clipped_samples (|x| ≥ .999), clipped_runs per channel, dc_offset (largest absolute channel mean, signed), noise_floor_p10_dbfs and estimated_snr_db (P90−P10 of 50 ms RMS, ignore a tail under 25 ms after a full frame; silence/undefined = null). Use "analyze":false for levels only.
 bands_dbfs edges: 40/160/300/3000/8000 Hz. hum_peaks: strongest 30–1000 Hz DC-removed Blackman-Harris Welch peaks (Hz, main-lobe RMS dBFS, prominence ≥8 dB over local median). warnings are advisory: speech and music can also produce peaks; compare before cutting.
 Optional ordered fx on stem.set (after source mapping, before trim/duck/pan; duck keys stay dry) or mastering.set (after sum, before mastering). ba edit export --out prints stem fx only. Max 16 inserts per chain, one denoise.
@@ -259,7 +271,7 @@ Use clip.set for a replacement placement, stem.set for a cue. Unchanged GOPs and
 
 ## Multi-agent productions
 
-Only when several agents build one production; a single agent needs none of this. It needs config `tasks` (on by default). Every write names your role, any name, with `--as <role>`; one store per runtime root (`~/.baku/tasks/`) is shared by every agent. `ba task --help` prints every flag; over MCP the tools are `task` (`op: add|set|note`), `put`, `wait` and `status`.
+Coordinate independent fixes even when driving several sessions yourself. Requires config `tasks` (on by default). Every write names your role, any name, with `--as <role>`; one store per runtime root (`~/.baku/tasks/`) is shared by every agent. `ba task --help` prints every flag; over MCP the tools are `task` (`op: add|set|note`), `put`, `wait` and `status`.
 
 **For independent assets use scoped CLI tasks.** Director: agree world origin, units, contact planes, palette, camera and lighting ownership. Give each worker one asset, one unique session and scratch directory, and a shared absolute `BAKU_RUNTIME_DIR`. Create `ba task add "scope + acceptance criteria" --as lead --to artist --deliver Hero.blend --origin-file brief.txt`. Dispatch the agent explicitly; tasks coordinate but do not launch agents. Give a **first delivery deadline**, not just a lease: reserve time for review and assembly. Include one world-space size or contact check per part, a shared camera reference and exactly one owner for final lighting.
 

@@ -41,8 +41,29 @@ pub fn cached<T: Payload>(
     id: &str,
     make: impl FnOnce() -> Result<T>,
 ) -> Result<Artifact<T>> {
+    derive(root, id, None, make)
+}
+
+pub(crate) fn audio<T: Payload>(
+    p: &crate::Project,
+    id: &str,
+    make: impl FnOnce() -> Result<T>,
+) -> Result<Artifact<T>> {
+    derive(&p.state, id, p.meter_budget.as_ref().map(|_| p), make)
+}
+
+fn derive<T: Payload>(
+    root: &Path,
+    id: &str,
+    reader: Option<&crate::Project>,
+    make: impl FnOnce() -> Result<T>,
+) -> Result<Artifact<T>> {
     let file = root.join("objects").join(id);
-    if let Ok(data) = fs::read(&file)
+    let cached = match reader {
+        Some(p) => p.read_local(&file, 64 << 20).ok(),
+        None => fs::read(&file).ok(),
+    };
+    if let Some(data) = cached
         && let Some((proof, payload)) = data.split_at_checked(64)
     {
         let digest = sha256(payload);
@@ -59,6 +80,13 @@ pub fn cached<T: Payload>(
     let value = make()?;
     let payload = value.pack()?;
     let digest = sha256(&payload);
+    if reader.is_some() {
+        return Ok(Artifact {
+            value,
+            digest,
+            hit: false,
+        });
+    }
     // Disposable derived bytes, not originals or history: publish atomically
     // without imposing a device flush for every half-second. Any power-loss
     // damage is detected by the recipe + payload signature on the next read.

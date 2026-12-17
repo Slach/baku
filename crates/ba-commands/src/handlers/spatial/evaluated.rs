@@ -1,5 +1,7 @@
 //! Only owned coordinates and topology leave the RNA scope. In particular
 //! depsgraph instance iterator pointers cannot be retained across calls.
+mod batch;
+mod capture;
 use super::{
     lint::{geometry::Surface, mesh},
     validation,
@@ -217,6 +219,23 @@ impl Geometry {
     }
 }
 
+fn snapshot(scene: R, name: &str) -> Result<Arc<Geometry>, CommandError> {
+    let source = scene
+        .ptr("objects")
+        .map_err(validation)?
+        .named(name)
+        .map_err(validation)?
+        .ok_or_else(|| validation(format!("Unknown object: {name}")))?;
+    let out = Geometry::object(source, DMat4::IDENTITY, 0)
+        .map_err(|e| validation(format!("{name}: {e}")))?;
+    if out.faces.is_empty() || out.points.iter().any(|p| !p.is_finite()) {
+        return Err(validation(format!(
+            "{name}: expected a nonempty finite triangle mesh"
+        )));
+    }
+    Ok(out)
+}
+
 pub(super) fn read<const N: usize>(
     ctx: &CommandContext<'_>,
     params: &Value,
@@ -230,22 +249,17 @@ pub(super) fn read<const N: usize>(
             let scene = R::context()
                 .and_then(|c| c.ptr("scene"))
                 .map_err(validation)?;
-            let objects = scene.ptr("objects").map_err(validation)?;
-            let mut meshes = std::array::from_fn(|_| Arc::default());
-            for (name, out) in names.into_iter().zip(&mut meshes) {
-                let source = objects
-                    .named(name)
-                    .map_err(validation)?
-                    .ok_or_else(|| validation(format!("Unknown object: {name}")))?;
-                *out = Geometry::object(source, DMat4::IDENTITY, 0)
-                    .map_err(|e| validation(format!("{name}: {e}")))?;
-                if out.faces.is_empty() || out.points.iter().any(|p| !p.is_finite()) {
-                    return Err(validation(format!(
-                        "{name}: expected a nonempty finite triangle mesh"
-                    )));
-                }
-            }
-            Ok((meshes, unit_scale_cm(scene) * 10.))
+            crate::handlers::scene::with_viewport_enabled(
+                ctx.engine,
+                &names.map(str::to_owned),
+                || {
+                    let mut meshes = std::array::from_fn(|_| Arc::default());
+                    for (name, out) in names.into_iter().zip(&mut meshes) {
+                        *out = snapshot(scene, name)?;
+                    }
+                    Ok((meshes, unit_scale_cm(scene) * 10.))
+                },
+            )
         })
     })
 }
@@ -290,6 +304,7 @@ fn measure(x: &Arc<Geometry>, y: &Arc<Geometry>) -> Measurement {
             g.surface();
         };
         if x.faces.len().min(y.faces.len()) >= 4096
+            && rayon::current_thread_index().is_none()
             && x.surface.get().is_none()
             && y.surface.get().is_none()
         {
@@ -316,6 +331,12 @@ pub(super) fn clearance(
     if near < contact {
         return Err(validation("near_gap_mm must be at least contact_mm"));
     }
+    if ["pairs", "frames", "frame_start", "frame_end", "frame_step"]
+        .iter()
+        .any(|k| params.get(k).is_some())
+    {
+        return batch::run(ctx, params, contact, near);
+    }
     let a = params["a"].as_str().unwrap_or_default();
     let b = params["b"].as_str().unwrap_or_default();
     if a == b {
@@ -326,6 +347,13 @@ pub(super) fn clearance(
     let (distance, p, q, hit) = measure(&x, &y);
     let (p, q) = if a < b { (p, q) } else { (q, p) };
     let signed = distance * mm;
+    let state = classify(signed, hit, contact, near)?;
+    Ok(
+        json!({"a":a,"b":b,"gap_mm":signed.max(0.),"signed_distance_mm":signed,"state":state,"closest_a":p.to_array(),"closest_b":q.to_array()}),
+    )
+}
+
+fn classify(signed: f64, hit: bool, contact: f64, near: f64) -> Result<&'static str, CommandError> {
     if !signed.is_finite() {
         return Err(validation("Non-finite surface distance"));
     }
@@ -338,7 +366,5 @@ pub(super) fn clearance(
     } else {
         "DISJOINT"
     };
-    Ok(
-        json!({"a":a,"b":b,"gap_mm":signed.max(0.),"signed_distance_mm":signed,"state":state,"closest_a":p.to_array(),"closest_b":q.to_array()}),
-    )
+    Ok(state)
 }

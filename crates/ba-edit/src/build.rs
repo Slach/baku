@@ -403,6 +403,16 @@ impl Project {
     fn read_proof(&self, head: &Summary, t: &Timeline) -> Result<(Build, PathBuf, String)> {
         let masters = self.root.join("masters");
         let current: Current = project::load(&masters.join("current.json"))?;
+        self.proof_for(head, t, current)
+    }
+
+    fn proof_for(
+        &self,
+        head: &Summary,
+        t: &Timeline,
+        current: Current,
+    ) -> Result<(Build, PathBuf, String)> {
+        let masters = self.root.join("masters");
         ensure!(
             current.revision == t.revision,
             "REV_CONFLICT: build the current revision first"
@@ -413,7 +423,12 @@ impl Project {
             "bad generation"
         );
         let dir = masters.join(&current.generation);
-        let proof = fs::read(dir.join("proof.json"))?;
+        let path = dir.join("proof.json");
+        let proof = if self.meter_budget.is_some() {
+            self.read_local(&path, 64 << 20)?
+        } else {
+            fs::read(path)?
+        };
         ensure!(ba_frames::sha256(&proof) == current.proof, "damaged proof");
         let b: Build = serde_json::from_slice(&proof)?;
         ensure!(
@@ -529,6 +544,26 @@ impl Project {
         b.aac_encoded = false;
         b.remixed.clear();
         Ok(Reuse::Staged(b, deps))
+    }
+
+    pub(crate) fn meter_master(&self, t: &Timeline) -> Result<Vec<f32>> {
+        let head = self.summary()?;
+        ensure!(
+            head.revision == t.revision,
+            "REV_CONFLICT: current {}",
+            head.revision
+        );
+        // A published mix may include an AAC compensation pass. An unbuilt
+        // cut still has a well-defined first-pass pre-encode master.
+        let mut calibration = master::Calibration::default();
+        let pointer = self.root.join("masters/current.json");
+        if pointer.try_exists()? {
+            let current: Current = serde_json::from_slice(&self.read_local(&pointer, 4096)?)?;
+            if current.revision == t.revision {
+                calibration = self.proof_for(&head, t, current)?.0.sound.calibration;
+            }
+        }
+        sound::master_pcm(self, t, calibration)
     }
 
     fn published(&self, rev: Option<u64>) -> Result<(Timeline, Build, PathBuf)> {

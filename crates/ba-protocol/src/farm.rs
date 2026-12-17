@@ -101,6 +101,9 @@ pub enum Calibration {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunSpec {
+    /// A resolved public ID only. Selectors never cross the scheduling fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
     #[serde(default)]
     pub calibration: Calibration,
     pub session: String,
@@ -130,7 +133,101 @@ pub enum Outcome {
 /// may impose a smaller local quota; this is not a memory reservation.
 pub const MAX_SCENE_BYTES: u64 = 64 << 30;
 
+/// Live, generation-authorized workers returned by the local broker.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Worker {
+    pub id: String,
+    pub hostname: String,
+    pub label: String,
+    pub state: String,
+    pub device: Device,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize)]
+pub struct Roster {
+    pub workers: Vec<Worker>,
+    pub aliases: std::collections::BTreeMap<String, String>,
+}
+
+pub fn is_home(selector: &str) -> bool {
+    selector.eq_ignore_ascii_case("home") || selector.eq_ignore_ascii_case("local")
+}
+
+impl Roster {
+    /// Configured names remain reserved even when the named peer is offline.
+    /// Never let a self-advertised hostname silently take over a pinned alias.
+    pub fn resolve(&self, selector: &str) -> Result<Option<&Worker>, CommandError> {
+        if is_home(selector) {
+            return Ok(None);
+        }
+        let prefix = selector.len() >= 8 && selector.bytes().all(|b| b.is_ascii_hexdigit());
+        let aliases: Vec<_> = self
+            .aliases
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(selector))
+            .map(|(_, id)| id)
+            .collect();
+        let matches: Vec<_> = self
+            .workers
+            .iter()
+            .filter(|w| {
+                // A name must never impersonate a disconnected key or a configured alias.
+                if prefix {
+                    return w
+                        .id
+                        .get(..selector.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(selector));
+                }
+                if !aliases.is_empty() {
+                    return aliases.iter().any(|id| id.eq_ignore_ascii_case(&w.id));
+                }
+                !selector.is_empty()
+                    && (w.hostname.eq_ignore_ascii_case(selector)
+                        || w.label.eq_ignore_ascii_case(selector))
+            })
+            .collect();
+        match matches.as_slice() {
+            [] => Err(self.error(serde_json::json!({"reason":"unknown_offline_or_unauthorized"}))),
+            [w] if w.state == "idle" => Ok(Some(w)),
+            [w] => Err(self.error(serde_json::json!({"reason":"worker_busy","worker":w.id}))),
+            _ => Err(self.error(serde_json::json!({"reason":"ambiguous_worker",
+                "matches":matches.iter().map(|w|&w.id).collect::<Vec<_>>()}))),
+        }
+    }
+
+    /// Only public IDs and closed broker diagnostics are safe in receipts.
+    pub fn error(&self, mut detail: serde_json::Value) -> CommandError {
+        let mut ids = vec!["home"];
+        ids.extend(self.workers.iter().map(|w| w.id.as_str()));
+        detail["available_workers"] = serde_json::json!(ids);
+        let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
+        let message = detail["detail"].as_str().unwrap_or(match reason {
+            "unknown_offline_or_unauthorized" => {
+                "unknown, offline or not authorized for this session"
+            }
+            "ambiguous_worker" => "ambiguous worker name or ID prefix",
+            "strict_requires_home_comparison" => "strict calibration would require a home frame",
+            "session_not_granted" => "no worker grant for this session",
+            "local_priority" => "worker yielded to local work",
+            _ => reason,
+        });
+        CommandError::new(
+            crate::ErrorCode::InvalidState,
+            format!(
+                "Cannot render on requested worker: {message}. Available workers: {}",
+                ids.join(", ")
+            ),
+        )
+        .with_hint("Check ba status and the session grant; use an unambiguous worker ID.")
+        .with_details(detail)
+    }
+}
+
 pub trait FarmClient {
+    fn roster(&self) -> Result<Roster, &'static str> {
+        Err("broker_unavailable")
+    }
+
     /// Cheap eligibility check before exporting a scene. Never starts a broker.
     fn available(&self, session: &str) -> bool;
     fn ineligible(&self, session: &str) -> Option<&'static str> {
@@ -167,4 +264,37 @@ fn scaled_sides_fit_the_result_protocol() {
             None
         );
     }
+}
+
+#[test]
+fn configured_and_hex_selectors_cannot_be_redirected_by_advertised_names() {
+    let id = "a".repeat(64);
+    let mut roster = Roster {
+        workers: vec![Worker {
+            id: id.clone(),
+            hostname: "deadbeef".into(),
+            label: "linux".into(),
+            state: "idle".into(),
+            device: Device::Optix,
+        }],
+        aliases: [
+            ("Linux".into(), "b".repeat(64)),
+            ("Studio".into(), id.clone()),
+        ]
+        .into(),
+    };
+    assert_eq!(roster.resolve("STUDIO").unwrap().unwrap().id, id);
+    for input in ["linux", "DEADBEEF", "/private/path", "bakuwrk-secret"] {
+        let error = roster.resolve(input).unwrap_err();
+        assert!(!error.message.contains(input));
+        assert_eq!(
+            error.details.unwrap()["available_workers"],
+            serde_json::json!(["home", id])
+        );
+    }
+    roster.workers[0].state = "rendering".into();
+    assert_eq!(
+        roster.resolve("studio").unwrap_err().details.unwrap()["reason"],
+        "worker_busy"
+    );
 }

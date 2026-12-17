@@ -301,3 +301,101 @@ fn mesh_evaluate_parity() {
         assert!(normals[0][2] > 0.999 && normals[3][1] > 0.999);
     }
 }
+
+#[test]
+#[ignore = "requires a hardware compute adapter and Blender"]
+fn clearance_pose_batch_matches_blender() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
+    let engine = BlenderEngine::init_default(false).unwrap();
+    let handlers = HandlerRegistry::new();
+    let specs = SpecRegistry::load_all();
+    let mut state = SessionState::new("pose-clearance");
+    let mut config = BaConfig::default();
+    let mut call = |cmd: &str, p: Value| {
+        handlers
+            .dispatch(cmd, &p, &engine, &mut state, &mut config, &specs)
+            .unwrap()
+    };
+    call("session.reset", json!({"width":32,"height":32,"samples":1}));
+    call("script.run", json!({"code":SETUP,"atomic":false}));
+    call(
+        "script.run",
+        json!({"code":r#"
+      D.objects["Target"].location=[0,0,-4];
+      D.objects["LBS"].scale=[-1,1,1];
+      C.scene.frame_set(7,{subframe:0.25});
+    "#}),
+    );
+    let frames = [5, 2, 1, 3, 5];
+    let pairs = [["LBS", "Target"], ["DQ", "Unsupported"], ["LBS", "DQ"]];
+    let batch = call("spatial.clearance", json!({"pairs":pairs,"frames":frames}));
+    assert_eq!(batch["gpu"], json!([]));
+    for (i, frame) in frames.iter().enumerate() {
+        for (j, [a, b]) in pairs.iter().enumerate() {
+            let single = call("spatial.clearance", json!({"a":a,"b":b,"frame":frame}));
+            let measured = &batch["results"][i * pairs.len() + j];
+            for key in ["state", "gap_mm", "signed_distance_mm"] {
+                assert_eq!(single[key], measured[key], "{a}/{b} frame {frame}");
+            }
+        }
+    }
+    call(
+        "script.run",
+        json!({"code":r#"
+      const arm=D.armatures.new("ProxyRig"),rig=D.objects.new("ProxyRig",arm);
+      C.scene.collection.objects.link(rig);
+      C.view_layer.objects.active=rig;rig.select_set(true);
+      await bpy.ops.object.mode_set({mode:"EDIT"},{object:rig});
+      const bone=arm.edit_bones.new("Palm");bone.head=[0,0,0];bone.tail=[0,1,0];
+      await bpy.ops.object.mode_set({mode:"OBJECT"},{object:rig});
+      const pb=rig.pose.bones.get("Palm");
+      for(const frame of [1,3,5]){
+        pb.location=[0,0,frame-3];pb.keyframe_insert("location",{frame});
+      }
+      const me=D.meshes.new("Palm");
+      me.from_pydata([[0,0,0],[1,0,0],[0,1,0]],[],[[0,1,2]]);
+      const ob=D.objects.new("Palm",me);C.scene.collection.objects.link(ob);
+      bulk.vertex_groups({object:"Palm",groups:[{name:"Palm",weights:new Float32Array(3).fill(1)}]});
+      ob.modifiers.new("Skin","ARMATURE").object=rig;
+      C.scene.frame_set(7,{subframe:0.25});
+    "#}),
+    );
+    // The interactive command falls back rather than queueing. In this
+    // hardware test, wait for normal admission to exercise the GPU branch.
+    use ba_commands::handlers::gpu;
+    let direct = gpu::run_command(gpu::settings(&BaConfig::default(), true), || {
+        gpu::acquire()?;
+        Ok(call(
+            "spatial.clearance",
+            json!({"a":"Palm","b":"Target","frames":frames}),
+        ))
+    })
+    .unwrap();
+    assert_eq!(direct["gpu"], json!(["Palm"]), "{direct}");
+    for (i, frame) in frames.iter().enumerate() {
+        let exact = call(
+            "spatial.clearance",
+            json!({"a":"Palm","b":"Target","frame":frame}),
+        );
+        assert_eq!(
+            direct["results"][i]["signed_distance_mm"],
+            exact["signed_distance_mm"]
+        );
+    }
+    assert_eq!(
+        call(
+            "script.run",
+            json!({"code":"return D.objects['Palm'].modifiers[0].show_viewport"})
+        )["result"],
+        true
+    );
+    assert_eq!(
+        call(
+            "script.run",
+            json!({"code":"return [C.scene.frame_current,C.scene.frame_subframe]"})
+        )["result"],
+        json!([7, 0.25])
+    );
+}

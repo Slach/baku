@@ -9,6 +9,13 @@ Model
     {name:"Trim",color:[.09,.07,.03],metallic:.9,roughness:.34}
   ]})
   Packed 2K GPU presets: brick (8×16 running bond), ceramic (glazed tiles), wood (figured, grain across), fabric (128 yarns), plaster (hairline cracks), concrete, stone, asphalt, wet_asphalt (broken puddles), metal_painted (chipped enamel), metal_rusted, metal_brushed. Set jointless:true on brick or ceramic for individually modeled pieces. scale = metres per world tile; rotation = quarter turns in degrees (0, ±90, ±180, ±270). pigment sets linear RGB while keeping texture value variation; tint multiplies. wear, grime, wetness, dust, coat are 0–1; omit roughness/metallic to keep maps. Shared finishes use Cycles pointiness and noise; object assigns the active slot and enables curvature/AO baking on a valid UV atlas. Add layers:[{mask:"height",invert:true,strength:.6,color:[.035,.02,.01]}] for ground dirt. The graph stays editable: customize node_tree.nodes.get("Principled BSDF") for special effects after building; rebuilding replaces it. Compare with render.contact_sheet variants. ba describe material.build --full for details.
+  Two or more independent shots/fixes: seed once and dispatch ready work concurrently.
+  CLI: printf '%s' '[{"title":"Pose","to":"rig"},{"title":"Floor","to":"look"}]' | ba tasks add-batch --as lead
+  Run ba tasks ready. Launch workers explicitly or issue concurrent calls yourself. Share
+  BAKU_RUNTIME_DIR; isolate each --session NAME, scratch and output. Serialize shared writes.
+  Before Cycles, check motion in one spatial.clearance {pairs:[{a:"Hand",b:"Coat"}],
+  frame_start:1,frame_end:36}. Check worst_frame and failing_frames (intersections).
+  Preview render.contact_sheet {path:"check.png",frames:[1,18,36],preset:"workbench"}.
   One warm Blender 5.3 per session. Every command has the
   same params, results and errors as CLI `ba render.frame --frame 12`, MCP tool render_frame
   (dots become _) and, inside script.run, `await ba.render.frame({frame: 12})`.
@@ -316,6 +323,8 @@ edit
   Only audio.json and aligned stereo 48 kHz PCM24 WAVs are written (post-FX and ducking, pre-master). Unselected keys still drive ducking.
   Use audio[].path from the receipt: ba edit get --project check --args '{"wav":"stem-0.wav"}'
   For source format and 48 kHz levels: ba edit get --project reel --args '{"audio":"voice.mp3"}' (alias: wav)
+  Meter post-FX pre-master stems: ba edit verify --project reel --stems or get --args '{"mix":true,"meter":true}' (optional "stem_ids":["bed"]); peak_sample & rms_dbfs match aligned PCM24, active_rms_dbfs spans the cue.
+  get --args '{"audio":"film.mp4","step_ms":250}' (also wav or "mix":true pre-AAC master); or "windows":[[0,48000]] half-open, unit samples (48 kHz), seconds or frames (file needs "rate":[30,1]); ≤4096 slices, peak_sample local, timeline_peak_sample absolute.
   Audio inspection also reports clipped_samples (|x| ≥ .999), clipped_runs per channel, dc_offset (largest absolute channel mean, signed), noise_floor_p10_dbfs and estimated_snr_db (P90−P10 of 50 ms RMS, ignore a tail under 25 ms after a full frame; silence/undefined = null). Use "analyze":false for levels only.
   bands_dbfs edges: 40/160/300/3000/8000 Hz. hum_peaks: strongest 30–1000 Hz DC-removed Blackman-Harris Welch peaks (Hz, main-lobe RMS dBFS, prominence ≥8 dB over local median). warnings are advisory: speech and music can also produce peaks; compare before cutting.
   Optional ordered fx on stem.set (after source mapping, before trim/duck/pan; duck keys stay dry) or mastering.set (after sum, before mastering). ba edit export --out prints stem fx only. Max 16 inserts per chain, one denoise.
@@ -362,6 +371,7 @@ farm
   At home: ba --session NAME worker host <worker-id>; paste the printed ticket into that
   prompt. The grant shares the session's whole scene. ba status shows the lanes (idle: ready);
   renders then use them with no extra parameters. ba worker revoke <id> removes access.
+  render.sequence --worker linux pins all frames to one hostname, label or unique ID prefix (8+ hex); home/local pins here. No fallback.
   Workers prefer GPU. A CPU pin in farm-policy.json overrides AUTO; yielded means local work has priority.
   ba update restarts idle brokers; active workers finish their lease first.
   render.sequence --farm-calibration default compares mixed profiles on the first frame:
@@ -491,7 +501,7 @@ return out;
   heredoc's EOF stands alone on its line. Modules: ba --session s1 script - --module_paths ./helpers.
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
   session.save, then ba daemon restart --session <name>, and session.open the file again.
-  Multi-agent productions only (config tasks, on by default; one agent needs none of it); every
+  Task coordination (config tasks, on by default); every
   write says --as ROLE. ba task add "<title>" --as ROLE --origin-file FILE [--to ROLE] [--needs
   tN...] files the user's words verbatim, never changed; ba task set tN, ba task note tN "<text>"
   (wakes only the assignee); ba put NAME PATH --as ROLE [--from NAME...] versions an output,
@@ -516,7 +526,7 @@ return out;
   Config keys: {config_keys}
 
 MCP primer
-  Baku: one live scene/session. Open once; never reset or reopen to inspect.
+  Baku: one live scene/session. Run independent shots concurrently in separate pooled sessions. Open once; never reset or reopen to inspect.
   Start: scene_inspect {} (type_filter, name_prefix, limit); scene_object_inspect for one.
   In script_run: await ba.scene.inspect({}).
   MCP: typed JSON, underscored names. Code Mode: await tools.baku.<tool>(args).
