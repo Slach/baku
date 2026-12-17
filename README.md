@@ -52,11 +52,13 @@ The reply is JSON with what changed and where the image is. The agent opens the 
 
 When a script fails, the reply says where, how to fix it, and that nothing changed (abridged):
 
-```json
+```text
 {"ok": false, "error": {
   "code": "INVALID_STATE",
   "message": "<program>:5:14: Error: render.frame: No active camera in scene",
-  "fix_hint": "The scene has no active camera. Open a .blend with a scene camera or configure one first (camera.fit), then render again. The scene was rolled back to before the run.",
+  "fix_hint": "The scene has no active camera. Open a .blend with a scene camera or configure
+               one first (camera.fit), then render again. The scene was rolled back to before
+               the run.",
   "details": {"rolled_back": true, "line": 5, "column": 14}}}
 ```
 <p align="center">
@@ -73,9 +75,11 @@ The mushroom above took these rounds on an M4 Pro:
 <p align="center">
   <img alt="A contact sheet of four angles on the mushroom: hero, eye close-up, three-quarter and ground contact" src="assets/readme/sheet.jpg" width="820">
 </p>
+<p align="center"><sub>The contact sheet from round 2, as Baku wrote it.</sub></p>
 <p align="center">
   <img alt="The eye close-up before and after the fix: the highlight floats above the pupil, then sits on it" src="assets/readme/fix.jpg" width="560">
 </p>
+<p align="center"><sub>The eye close-up before and after round 3.</sub></p>
 
 ## Why not Blender with Python?
 
