@@ -377,9 +377,12 @@ pub fn inspector(s: Studio, mut v: ui.slab.View<Msg>) {
     let pane = v.col("inspector", .Fixed(SIDE), .Fill, 10.0)
     paint(mut v, BASE, 0.0)
     v.pad(ui.slab.Insets { left: 16.0, top: 11.0, right: 16.0, bottom: 0.0 })
-    segments(mut v, k, "inspector", ["Shot", "Audio", "Retakes", "Farm"],
-        ["active=${s.tab == 0}", "active=${s.tab == 1}", "active=${s.tab == 2}", "active=${s.tab == 3}"],
-        [if s.scene { "Scene" } else { "Shot" }, "Audio", "Retakes", "Farm"], s.tab, INNER, BASE, pick_tab)
+    inspector_tabs(s,mut v)
+    if live_view(s) && s.tab >= FIRST_EXTENSION && s.tab-FIRST_EXTENSION < s.vp.ext.tabs.len() {
+        extension_panel(s,mut v)
+        v.end(move pane)
+        return
+    }
     if live_view(s) && s.tab == 0 {
         live_outliner(s,mut v)
         v.end(move pane)

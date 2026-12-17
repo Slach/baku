@@ -1,0 +1,70 @@
+namespace baku
+
+// Opt-in measurement through the actual window and watch. Sequential cold
+// seeks, followed by unpaced loops over just those poses. Restore the
+// original session frame before leaving the benchmark.
+struct PlaybackBench {
+    started: u64 = 0, warm: u64 = 0, count: u64 = 0, loops: u64 = 0
+    original: i64 = 0, first: i64 = 0, target: i64 = 0
+    requests: u64 = 0, hits: u64 = 0, paints: u64 = 0, restore: bool = false
+}
+
+fn PlaybackBench.step(mut b: PlaybackBench, mut vp: SceneView, mut link: SceneLink, now: u64) -> i32 needs { std.sys.Stdio } {
+    if vp.version == 0 { return 0 }
+    if vp.offline || vp.read_only { return -1 }
+    if b.started == 0 {
+        if vp.time.end-vp.time.start < 5 { return -1 }
+        vp.time.playing = false
+        vp.time.tick = 0
+        b.original = vp.packet.frame
+        b.first = std.num.clamp(b.original,vp.time.start,vp.time.end-5)
+        if b.first != b.original { return -1 }
+        b.started = now
+        b.target = b.first+1
+        vp.time.dragging = true
+        vp.time.seek(b.target)
+        return 0
+    }
+    if b.restore {
+        if link.seek.raw < 0 && link.state.packet.frame == b.original { return 1 }
+        return 0
+    }
+    if now-b.started > 300000000000 { return -1 }
+    if b.warm == 0 {
+        if link.seek.raw >= 0 || vp.packet.frame != b.target { return 0 }
+        b.count += 1
+        if b.count < 5 { b.target += 1; vp.time.seek(b.target); return 0 }
+        let interval = (now-b.started).to_f64()/5.0e6
+        std.sys.Stdio.eprintln("Watch: 5 uncached seeks, $interval ms/frame, ${1000.0/interval} fps")
+        b.warm = now; b.hits = link.cache.hits; b.requests = link.cache.requests
+        b.paints = vp.presented
+    } else {
+        if vp.packet.frame != b.target || link.cache.requests != b.requests { return -1 }
+        b.loops += 1
+        if b.loops == 240 || b.loops == 480 {
+            let interval = (now-b.warm).to_f64()/240.0e6
+            let draws = vp.presented-b.paints
+            let draw_ms = link.draw_ns.to_f64()/std.num.max(1u64,draws).to_f64()/1.0e6
+            let phase = if b.loops == 240 { "Cached" } else { "Forced redraw" }
+            std.sys.Stdio.eprintln("$phase: ${link.cache.hits-b.hits} hits, ${link.cache.requests-b.requests} seeks, $interval ms/frame, ${1000.0/interval} fps, $draws 3D draws, $draw_ms ms/draw, ${link.apply_ns.to_f64()/240.0e6} ms/pose")
+            if b.loops == 480 {
+                b.restore = true
+                vp.time.dragging = false
+                link.cache.invalidate()
+                vp.time.seek(b.original)
+                return 0
+            }
+            // A static hold may have required no draw. Time the complete
+            // viewport path separately even when the poses are identical.
+            b.hits = link.cache.hits
+            b.paints = vp.presented
+            link.apply_ns = 0
+            link.draw_ns = 0
+            b.warm = now
+        }
+    }
+    if b.loops >= 240 { vp.dirty = true }
+    b.target = b.first+(b.loops%6).to_i64()
+    vp.time.seek(b.target)
+    0
+}

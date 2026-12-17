@@ -186,12 +186,16 @@ fn inspect_entities(mut t: Outliner, objects: Vec<std.json.Value>, collections: 
         let name = get(item,"name")
         if name == "" { continue }
         let collection = first(get(item,"collection"),first(index(field(item,"collections"),0),by_name.get(name) ?? ""))
-        nodes.push(EntityNode { name,kind:first(get(item,"type"),"MESH"),parent:get(item,"parent"),collection })
+        nodes.push(EntityNode { name,kind:first(get(item,"object_type"),first(get(item,"type"),"MESH")),parent:get(item,"parent"),collection })
     }
     build_tree(mut t,move nodes)
 }
 
 fn watch_entities(mut t: Outliner, p: engine.Packet, doc: std.json.Value) {
+    if field(doc,"outliner") is .List { .. } {
+        inspect_entities(mut t,values(field(doc,"outliner")),field(doc,"collections"))
+        return
+    }
     let provided = values(field(doc,"entities"))
     if provided.len() > 0 { inspect_entities(mut t,provided,field(doc,"collections")); return }
     let nodes: Vec<EntityNode> = []
@@ -201,7 +205,7 @@ fn watch_entities(mut t: Outliner, p: engine.Packet, doc: std.json.Value) {
     for name in p.objects {
         if ids.get_cloned_str(name) is .Some(i) {
             let ob = info[i]
-            nodes.push(EntityNode { name:name.clone(),kind:first(get(ob,"type"),"MESH"),parent:get(ob,"parent"),
+            nodes.push(EntityNode { name:name.clone(),kind:first(get(ob,"object_type"),first(get(ob,"type"),"MESH")),parent:get(ob,"parent"),
                 collection:first(get(ob,"collection"),index(field(ob,"collections"),0)) })
         } else { nodes.push(EntityNode { name:name.clone(),kind:"MESH" }) }
     }
@@ -282,11 +286,6 @@ fn entity_row(s: Studio, mut v: ui.slab.View<Msg>, i: u64) {
 
 fn live_outliner(s: Studio, mut v: ui.slab.View<Msg>) {
     let t = s.vp.tree
-    let top = v.aligned("outline-head",.Fill,.Fixed(26.0),6.0,.Center)
-    word(mut v,"title","Outliner",15.0,ui.FACE_BOLD,TEXT)
-    v.spacer("space",.Fill,.Fill)
-    chip(mut v,s.kit,"session",short(s.vp.session,16),Role.Ok,BASE)
-    v.end(move top)
     let n = grouped_number(t.nodes.len()-t.roots.len())
     note_field(mut v,s.kit,"search","baku.scene.search\tSearch $n objects…",t.search,BASE,search_edit)
     filter_bar(t,mut v,s.kit)

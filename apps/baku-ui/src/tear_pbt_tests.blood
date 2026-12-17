@@ -1256,3 +1256,264 @@ test "P-UI-12 collections keep parent links and the most specific membership" {
     assert tree.nodes[tree.nodes[0].owner].name == "stage"
     assert tree.nodes[1].prefix == "stage" && tree.counts[0] == 2
 }
+
+fn example_panel() -> std.json.Value {
+    parse(std.text.join(["{\"schema\":\"baku.panel/1\",\"sections\":[{\"id\":\"tools\",\"title\":\"Tools\",\"collapsible\":true,\"controls\":[",
+        "{\"id\":\"amount\",\"type\":\"slider\",\"label\":\"Amount\",\"op\":\"set\",\"param\":\"value\",\"min\":-1,\"max\":1,\"step\":0.25,\"unit\":\"m\",\"value\":0},",
+        "{\"id\":\"enabled\",\"type\":\"toggle\",\"label\":\"Enable\",\"op\":\"set\",\"param\":\"flag\",\"value\":false},",
+        "{\"id\":\"choice\",\"type\":\"select\",\"label\":\"Mode\",\"op\":\"set\",\"param\":\"mode\",\"options\":[{\"label\":\"First\",\"value\":\"a\"},{\"label\":\"Second\",\"value\":\"b\"}],\"value\":\"a\"},",
+        "{\"id\":\"color\",\"type\":\"color\",\"label\":\"Tint\",\"op\":\"set\",\"param\":\"rgb\",\"value\":[0.1,0.2,0.3]},",
+        "{\"id\":\"run\",\"type\":\"button\",\"label\":\"Apply\",\"op\":\"apply\",\"input\":{\"items\":[4,5]}},",
+        "{\"id\":\"state\",\"type\":\"readonly\",\"label\":\"Status\",\"value\":\"Ready\"}]}]}"],""))
+}
+
+test "P-UI-13 dynamic panel renders typed controls and dispatches declared actions only" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.scene = true
+        s.live.session = "paired:demo"
+        s.vp = SceneView { session:"paired:demo",version:1 }
+        let list = next_extension(mut s.vp.ext,0)
+        assert list.cmd == "ext.list"
+        let meta = parse("{\"extensions\":[{\"id\":\"absent\"},{\"id\":\"one\",\"panel\":{\"schema\":\"baku.panel/1\",\"title\":\"Editor\",\"state_op\":\"read\",\"actions\":[\"set\",\"apply\"]}}]}")
+        extension_reply(mut s.vp,list,meta,"")
+        assert s.vp.ext.tabs.len() == 1
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1180.0,860.0)
+        w.prefer(.Instant)
+        let sh = ui.slab.FakeShell {}
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert press(mut w,mut s,"baku.inspector.ext.one")
+        let id = extension_target(s)
+        assert id == "one"
+        panel_target(mut s.vp.ext,id,"A")
+        let stale = next_extension(mut s.vp.ext,1)
+        panel_target(mut s.vp.ext,id,"B")
+        extension_reply(mut s.vp,stale,example_panel(),"")
+        assert s.vp.ext.page.controls.len() == 0
+        let read = next_extension(mut s.vp.ext,2)
+        let params = query_params(read,s.live.session)
+        assert read.cmd == "ext.panel" && index(field(params,"selection"),0) == "B" && get(params,"peer") == "paired"
+        extension_reply(mut s.vp,read,example_panel(),"")
+        w.invalidate()
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        for name in ["amount","enabled","choice","color","run","state"] { assert !ax_id(w,"baku.panel.control.$name").is_none() }
+        assert check_frame(w,s,true) == ""
+        assert press(mut w,mut s,"baku.panel.section.tools")
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert ax_id(w,"baku.panel.control.amount").is_none()
+        assert press(mut w,mut s,"baku.panel.section.tools")
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let r = centre(w,"baku.panel.rail.0.0")
+        assert parameter_input(mut s,w,.Down { x:r.x+0.15*r.w,y:r.y })
+        assert parameter_input(mut s,w,.Up { x:r.x+0.24*r.w,y:r.y })
+        assert s.vp.ext.queue.len() == 1
+        assert press(mut w,mut s,"baku.panel.control.enabled")
+        assert press(mut w,mut s,"baku.panel.control.choice")
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert press(mut w,mut s,"baku.panel.option.choice.1")
+        assert press(mut w,mut s,"baku.panel.control.color")
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert check_frame(w,s,true) == ""
+        let green = centre(w,"baku.panel.rail.3.1")
+        assert parameter_input(mut s,w,.Down { x:green.x,y:green.y })
+        assert parameter_input(mut s,w,.Up { x:green.right(),y:green.y })
+        assert press(mut w,mut s,"baku.panel.control.run")
+        assert s.vp.ext.queue.len() == 5
+        let write = next_extension(mut s.vp.ext,100)
+        assert write.cmd == "ext.invoke" && write.operation == "set" && number_value(field(write.input,"value")) == 0.5
+        assert std.json.encode(field(s.vp.ext.queue[0].input,"flag")) == "true"
+        assert get(s.vp.ext.queue[1].input,"mode") == "b"
+        assert number_value(field(s.vp.ext.queue[2].input,"rgb").at(1) ?? .Null) == 1.0
+        assert nth(field(s.vp.ext.queue[3].input,"items"),1) == 5
+        let bad = parse(std.json.encode(example_panel()).replace("\"op\":\"apply\"","\"op\":\"not-declared\""))
+        assert panel_page(s.vp.ext.tabs[0],bad).is_none()
+        extension_reply(mut s.vp,write,.Null,"PERMISSION_DENIED")
+        assert s.vp.read_only && s.vp.ext.queue.len() == 0
+        panel_click(mut s.vp,"toggle",1,0)
+        scene_transport(mut s,"next")
+        assert !s.vp.time.pending && s.vp.ext.queue.len() == 0
+        w.invalidate()
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert check_frame(w,s,true) == ""
+    }
+}
+
+test "P-UI-13 watch metadata replaces whole arrays, preserves partial updates and separates broker capabilities" {
+    let root = "/tmp/session-root"
+    assert broker_path(root,"ext.panel") == "$root/farm/watch.sock"
+    assert broker_path(root,"ext.invoke") == "$root/farm/control.sock"
+    assert broker_path(root,"scene.set_frame") != broker_path(root,"session.watch")
+    let long = "$root/$root/$root/$root/$root/$root/$root"
+    assert broker_path(long,"ext.invoke") != broker_path(long,"ext.list")
+    let d = DeltaState {}
+    let t = Outliner {}
+    let clock = SceneTime {}
+    let doc = parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":1,\"frame_start\":2,\"frame_end\":90,\"fps\":23.976,\"cameras\":[{\"name\":\"A\",\"is_active\":true,\"is_ortho\":false,\"lens_mm\":32,\"sensor_width_mm\":24,\"ortho_scale\":6,\"matrix_world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,3,1]}],\"outliner\":[{\"name\":\"Lamp\",\"object_type\":\"LIGHT\",\"parent\":null,\"collections\":[\"Stage\"]},{\"name\":\"Prop\",\"object_type\":\"MESH\",\"collections\":[\"Set\"]}]}")
+    assert instance_delta(mut d,doc)
+    clock.range(doc)
+    watch_entities(mut t,d.packet,doc)
+    assert clock.start == 2 && clock.end == 90 && clock.fps == 23.976
+    assert t.counts[3] == 1 && t.nodes[1].collection == "Set"
+    assert d.packet.camera == "A" && d.packet.cameras[0].ortho == 0.0
+    assert std.f32.abs(std.f32.tan(d.packet.pose[9]*0.5)-0.25) < 0.001
+    assert instance_delta(mut d,parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":2,\"frame\":10}"))
+    assert d.packet.cameras.len() == 1
+    let empty = parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":3,\"camera\":null,\"cameras\":[],\"outliner\":[]}")
+    assert instance_delta(mut d,empty)
+    watch_entities(mut t,d.packet,empty)
+    assert d.packet.cameras.len() == 0 && t.rows.len() == 0
+}
+
+// Opt-in, disposable session only. Its first panel contains a reversible
+// mesh-changing slider; the fixture owns the session and extension install.
+fn receive_fixture(mut r: Rpc) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Sleep } {
+    let until = std.sys.Clock.now()+60000000000
+    while std.sys.Clock.now() < until {
+        let status = r.poll()
+        if status != 0 { return status == 1 }
+        std.sys.Sleep.sleep(2000000)
+    }
+    false
+}
+
+fn exercise_panel(target: str, root: str, inspect_only: bool)
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Sleep, std.sys.Fs } {
+    let watch = Rpc {}
+    let call = Rpc {}
+    defer watch.close()
+    defer call.close()
+    assert watch.open(root,target,"session.watch") && receive_fixture(mut watch)
+    let snapshot = watch.header.clone()
+    assert values(field(snapshot,"cameras")).len() >= 2
+    assert values(field(snapshot,"outliner")).len() > values(field(snapshot,"objects")).len()
+    let first = num(snapshot,"frame_start")
+    assert first > 0 && num(snapshot,"frame_end") > first && number_value(field(snapshot,"fps")) > 0.0
+    watch.advance()
+    let vp = SceneView {}
+    assert call.open(root,target,"ext.list") && receive_fixture(mut call)
+    panel_list(mut vp.ext,call.header)
+    assert vp.ext.tabs.len() > 0
+    let id = vp.ext.tabs[0].id.clone()
+    let ob = field(snapshot,"objects").at(0) ?? std.json.Value.Null
+    panel_target(mut vp.ext,id,get(ob,"name"))
+    let read = next_extension(mut vp.ext,0)
+    assert call.request(root,target,read) && receive_fixture(mut call)
+    extension_reply(mut vp,read,call.header,"")
+    let slider = 0u64
+    while slider < vp.ext.page.controls.len() && vp.ext.page.controls[slider].kind != "slider" { slider += 1 }
+    assert slider < vp.ext.page.controls.len()
+    let original = vp.ext.page.controls[slider].value.clone()
+    let c = vp.ext.page.controls[slider]
+    let x = number_value(original)
+    let next = if x+c.step <= c.high { x+c.step } else { x-c.step }
+    panel_set(mut vp.ext,slider,parse(std.json.encode(next)))
+    let write = next_extension(mut vp.ext,1)
+    assert call.request(root,target,write)
+    let ok = receive_fixture(mut call)
+    extension_reply(mut vp,write,call.header,call.error)
+    if inspect_only {
+        assert !ok && vp.read_only && call.error == "PERMISSION_DENIED"
+    } else {
+        assert ok && !vp.read_only
+        assert receive_fixture(mut watch)
+        assert num(watch.header,"revision") == 2 && watch.size > 0
+        let changed = field(watch.header,"objects").at(0) ?? std.json.Value.Null
+        assert get(changed,"mesh_hash") != get(ob,"mesh_hash") && get(changed,"mesh_hash") != ""
+        watch.advance()
+        panel_set(mut vp.ext,slider,original)
+        assert call.request(root,target,next_extension(mut vp.ext,2)) && receive_fixture(mut call)
+        assert receive_fixture(mut watch)
+        watch.advance()
+    }
+    let seek = Query { cmd:"scene.set_frame", frame:first.to_i64()+1 }
+    assert call.request(root,target,seek)
+    if inspect_only {
+        assert !receive_fixture(mut call) && call.error == "PERMISSION_DENIED"
+    } else {
+        assert receive_fixture(mut call) && num(call.header,"frame") == first+1
+        assert receive_fixture(mut watch) && num(watch.header,"frame") == first+1
+        assert call.request(root,target,Query { cmd:"scene.set_frame",frame:first.to_i64() }) && receive_fixture(mut call)
+    }
+}
+
+test "P-UI-13 live panel edits wake a mesh watch; inspect peers cannot write" {
+    provide { SceneSocket, std.sys.Host, std.os.Libc } {
+        let target = std.os.env("BAKU_TEST_PANEL_SESSION") ?? ""
+        if target == "" { return }
+        let root = std.os.env("BAKU_RUNTIME_DIR") ?? ""
+        assert root != ""
+        exercise_panel(target,root,(std.os.env("BAKU_TEST_PANEL_INSPECT") ?? "") == "1")
+    }
+}
+
+test "P-UI-14 frame-only patches preserve the tree; structural and same-frame edits invalidate poses" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        let link = SceneLink { root:"" }
+        let snapshot = parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":1,\"frame\":1,\"objects\":[],\"outliner\":[{\"name\":\"A\",\"object_type\":\"LIGHT\"}]}")
+        assert instance_delta(mut link.state,snapshot)
+        publish_delta(mut s,mut link,snapshot)
+        let epoch = s.vp.tree.epoch
+        for i in 2..6u64 {
+            let patch = parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":$i,\"frame\":$i,\"objects\":[],\"meshes\":[],\"removed\":[]}")
+            assert instance_delta(mut link.state,patch)
+            publish_delta(mut s,mut link,patch)
+        }
+        assert s.vp.tree.epoch == epoch && s.vp.tree.counts[3] == 1
+        assert link.cache.frames.len() == 5 && link.cache.requests == 0
+        let edit = parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":6,\"objects\":[],\"camera\":null}")
+        assert instance_delta(mut link.state,edit)
+        publish_delta(mut s,mut link,edit)
+        assert link.cache.frames.len() == 1 && !link.cache.replay(mut s.vp,2)
+        let change = parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":7,\"frame\":6,\"outliner\":[]}")
+        assert instance_delta(mut link.state,change)
+        publish_delta(mut s,mut link,change)
+        assert s.vp.tree.epoch > epoch && !link.cache.replay(mut s.vp,5)
+    }
+}
+
+test "P-UI-14 bounded pose LRU restores transforms and deformation slots in under one millisecond" {
+    provide { std.sys.Host, std.os.Libc, SceneSocket } {
+        let s = Studio { project:Project { dir:"",title:"Test",revision:0,fps:24.0 } }
+        let link = SceneLink { root:"",cache:FrameCache { capacity:3 } }
+        let p = engine.Packet {}
+        for i in 0..1285u64 {
+            p.parts.push(engine.Part { name:"part$i",slot:i%64,count:3,color:[0.5,0.5,0.5],bounds:[0.0,0.0,0.0,1.0,1.0,1.0],
+                world:[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0] })
+        }
+        for i in 1..4u64 {
+            p.frame = i.to_i64()
+            p.parts[0].world[12] = i.to_f32()
+            p.parts[1284].slot = 100+i
+            let _ = link.cache.store(p,true)
+        }
+        s.vp.packet = p.clone()
+        assert link.cache.replay(mut s.vp,1)
+        p.frame = 4
+        let _ = link.cache.store(p,true)
+        assert link.cache.frames.len() == 3 && !link.cache.replay(mut s.vp,2)
+        let samples: Vec<u64> = []
+        for i in 0..101u64 {
+            let frame = if i%2 == 0 { 3i64 } else { 1i64 }
+            s.vp.time.seek(frame)
+            let start = std.sys.Clock.now()
+            assert poll_frame(mut s,mut link)
+            samples.push(std.sys.Clock.now()-start)
+            assert s.vp.packet.parts[0].world[12] == frame.to_f32()
+            assert s.vp.packet.parts[1284].slot == 100+frame.to_u64()
+        }
+        samples.sort()
+        dbg("Pose median ns: ${samples[50]}")
+        assert samples[50] < 1000000 && link.cache.requests == 0 && link.seek.raw < 0
+    }
+}
+
+test "P-UI-14 scrubbing coalesces misses; looping wraps at the inclusive end" {
+    let t = SceneTime { start:3,end:8,frame:8,playing:true,fps:25.0,tick:100 }
+    assert t.advance(100) && t.frame == 3 && t.playing
+    for i in 0..100u64 { t.seek((3+i%6).to_i64()) }
+    assert t.pending && t.frame == 6
+    let q = Query { cmd:"scene.set_frame",frame:6 }
+    assert num(query_params(q,"host:room"),"frame") == 6
+    assert query_params(Query { cmd:"script.run",frame:6 },"host:room") is .Null
+}

@@ -1,0 +1,262 @@
+namespace baku
+
+const PANEL_SCHEMA: str = "baku.panel/1"
+const FIRST_EXTENSION: u64 = 4
+
+struct PanelTab { id: str, title: str, icon: str, actions: Vec<str> }
+struct PanelSection { id: str, title: str, collapsible: bool, start: u64, end: u64 }
+struct PanelControl {
+    id: str, label: str, kind: str, op: str, param: str, unit: str
+    value: std.json.Value, options: Vec<std.json.Value>
+    low: f64 = 0.0, high: f64 = 1.0, step: f64 = 0.01
+}
+
+struct PanelPage {
+    sections: Vec<PanelSection> = [], controls: Vec<PanelControl> = []
+}
+
+struct Extensions {
+    tabs: Vec<PanelTab> = [], listed: bool = false
+    id: str = "", selection: str = "", page: PanelPage = PanelPage {}
+    folded: Vec<str> = [], menu: u64 = NONE, error: str = ""
+    reload: bool = false, loading: bool = false
+    queue: Vec<Query> = [], drag: u64 = NONE, channel: u64 = 0
+    left: f32 = 0.0, width: f32 = 1.0, next_write: u64 = 0
+}
+
+// Transport authority lives on the session. Once the destination declines
+// control, keep inspecting it without repeatedly sending doomed writes.
+fn deny_control(mut vp: SceneView) {
+    vp.read_only = true
+    vp.time.playing = false
+    vp.time.dragging = false
+    vp.time.waiting = false
+    vp.time.pending = false
+    vp.time.frame = vp.packet.frame
+    vp.ext.drag = NONE
+    vp.ext.menu = NONE
+    vp.ext.queue.clear()
+    vp.ext.reload = true
+}
+
+fn panel_list(mut e: Extensions, reply: std.json.Value) {
+    e.tabs.clear()
+    e.listed = true
+    let seen: Vec<str> = []
+    for item in values(field(reply,"extensions")) {
+        let meta = field(item,"panel")
+        let id = get(item,"id")
+        let title = get(meta,"title")
+        if get(meta,"schema") != PANEL_SCHEMA || id == "" || seen.contains(id) || title.trim() == "" ||
+            title.len > 48 || get(meta,"state_op") == "" { continue }
+        let actions = std.json.decode<Vec<str>>(std.json.encode(field(meta,"actions"))) ?? []
+        seen.push(id.clone())
+        e.tabs.push(PanelTab { id,title,icon:get(meta,"icon"),actions })
+    }
+}
+
+fn number_value(v: std.json.Value) -> f64 { std.num.parse_f64(scalar(v,"0")) ?? 0.0 }
+
+fn panel_page(tab: PanelTab, doc: std.json.Value) -> Option<PanelPage> {
+    if get(doc,"schema") != PANEL_SCHEMA || !(field(doc,"sections") is .List { .. }) { return .None }
+    let page = PanelPage {}
+    let ids = std.Set.new<str>()
+    for section in values(field(doc,"sections")) {
+        let id = get(section,"id")
+        let title = get(section,"title")
+        if id == "" || title == "" || !ids.insert(id.clone()) || !(field(section,"controls") is .List { .. }) { return .None }
+        let start = page.controls.len()
+        for raw in values(field(section,"controls")) {
+            let kind = get(raw,"type")
+            let key = get(raw,"id")
+            let label = get(raw,"label")
+            let op = get(raw,"op")
+            let param = get(raw,"param")
+            if key == "" || label == "" || !ids.insert(key.clone()) { return .None }
+            if kind != "readonly" && (!tab.actions.contains(op) || (kind != "button" && param == "")) { return .None }
+            let value = field(raw,"value")
+            let options = values(field(raw,"options"))
+            let low = number_value(field(raw,"min"))
+            let high = number_value(field(raw,"max"))
+            let step = number_value(field(raw,"step"))
+            match kind {
+                "slider" => {
+                    if !(value is .Number { .. }) || low >= high || step <= 0.0 || number_value(value) < low || number_value(value) > high { return .None }
+                }
+                "color" => {
+                    let rgb = std.json.decode<Vec<f64>>(std.json.encode(value)) ?? return .None
+                    if rgb.len() != 3 { return .None }
+                    for x in rgb { if x < 0.0 || x > 1.0 { return .None } }
+                }
+                "select" => {
+                    let found = false
+                    for option in options { if get(option,"value") == scalar(value,"") { found = true } }
+                    if !found { return .None }
+                }
+                "toggle" => {
+                    let b = std.json.encode(value)
+                    if b != "true" && b != "false" { return .None }
+                }
+                "button" => {
+                    value = field(raw,"input")
+                    if value is .Null { value = parse("{}") }
+                    if !(value is .Object { .. }) { return .None }
+                }
+                "readonly" => { if (value is .Object { .. }) || (value is .List { .. }) { return .None } }
+                _ => { return .None }
+            }
+            page.controls.push(PanelControl { id:key,label,kind,op,param,unit:get(raw,"unit"),value,options,low,high,step })
+        }
+        page.sections.push(PanelSection { id,title,collapsible:std.json.encode(field(section,"collapsible")) == "true",
+            start,end:page.controls.len() })
+    }
+    .Some(page)
+}
+
+fn extension_target(s: Studio) -> str {
+    if !live_view(s) || s.tab < FIRST_EXTENSION || s.tab-FIRST_EXTENSION >= s.vp.ext.tabs.len() { return "" }
+    s.vp.ext.tabs[s.tab-FIRST_EXTENSION].id.clone()
+}
+
+fn panel_target(mut e: Extensions, id: str, selection: str) {
+    if e.id == id && e.selection == selection { return }
+    if e.id != id { e.folded.clear() }
+    e.id = id.clone()
+    e.selection = selection.clone()
+    e.page = PanelPage {}
+    e.menu = NONE
+    e.drag = NONE
+    e.reload = id != ""
+    e.error = ""
+}
+
+fn panel_set(mut e: Extensions, i: u64, value: std.json.Value) {
+    if e.id == "" || i >= e.page.controls.len() { return }
+    let c = e.page.controls[i]
+    if c.kind == "readonly" || c.op == "" { return }
+    let input = std.json.object()
+    if c.kind != "button" {
+        if std.json.encode(value) == std.json.encode(c.value) { return }
+        input.add(c.param,value.clone())
+    }
+    let q = Query { cmd:"ext.invoke", id:e.id.clone(), selection:e.selection.clone(),operation:c.op.clone(),
+        input:if c.kind == "button" { c.value.clone() } else { input.finish() } }
+    // Coalesce just the tail of the same drag. Preserve discrete button
+    // actions and ordering across controls, tabs and selection changes.
+    let n = e.queue.len()
+    if n > 0 && (c.kind == "slider" || c.kind == "color") && e.queue[n-1].id == e.id &&
+        e.queue[n-1].selection == e.selection && e.queue[n-1].operation == c.op &&
+        keys_of(e.queue[n-1].input).contains(c.param) { e.queue[n-1] = move q }
+    else if n < 32 { e.queue.push(move q) }
+    else { e.error = "Waiting for edits to finish"; return }
+    if c.kind != "button" { e.page.controls[i].value = value.clone() }
+    e.error = ""
+}
+
+fn panel_click(mut vp: SceneView, action: str, i: u64, choice: u64) {
+    if action == "fold" {
+        if i >= vp.ext.page.sections.len() || !vp.ext.page.sections[i].collapsible { return }
+        let key = vp.ext.page.sections[i].id.clone()
+        for j in 0..vp.ext.folded.len() {
+            if vp.ext.folded[j] == key { let _ = try vp.ext.folded.remove(j); return }
+        }
+        vp.ext.folded.push(key)
+        return
+    }
+    if action == "refresh" { vp.ext.reload = true; return }
+    if vp.read_only || vp.offline || i >= vp.ext.page.controls.len() { return }
+    let c = vp.ext.page.controls[i]
+    if action == "menu" { vp.ext.menu = if vp.ext.menu == i { NONE } else { i }; return }
+    vp.ext.menu = NONE
+    match c.kind {
+        "button" => panel_set(mut vp.ext,i,.Null)
+        "toggle" => panel_set(mut vp.ext,i,parse(if std.json.encode(c.value) == "true" { "false" } else { "true" }))
+        "select" => {
+            if choice < c.options.len() { panel_set(mut vp.ext,i,field(c.options[choice],"value")) }
+        }
+        _ => ()
+    }
+}
+
+fn panel_slide(mut e: Extensions, x: f32) {
+    let i = e.drag
+    if i >= e.page.controls.len() || e.width <= 0.0 { return }
+    let f = std.num.clamp(((x-e.left)/e.width).to_f64(),0.0,1.0)
+    let c = e.page.controls[i]
+    if c.kind == "slider" {
+        let n = std.f64.round(f*(c.high-c.low)/c.step)
+        let amount = std.num.clamp(c.low+n*c.step,c.low,c.high)
+        panel_set(mut e,i,parse(std.json.encode(amount)))
+    } else if c.kind == "color" && e.channel < 3 {
+        let rgb = std.json.decode<Vec<f64>>(std.json.encode(c.value)) ?? return
+        rgb[e.channel] = std.f64.round(f*255.0)/255.0
+        panel_set(mut e,i,parse(std.json.encode(rgb)))
+    }
+}
+
+fn extension_reply(mut vp: SceneView, sent: Query, doc: std.json.Value, error: str) {
+    vp.ext.loading = false
+    if error == "PERMISSION_DENIED" && control_method(sent.cmd) { deny_control(mut vp); return }
+    if sent.cmd == "ext.list" {
+        panel_list(mut vp.ext,doc)
+        return
+    }
+    if vp.ext.id != sent.id || vp.ext.selection != sent.selection { return }
+    if error != "" {
+        vp.ext.error = short(error,72)
+        if sent.cmd == "ext.invoke" { vp.ext.reload = true }
+        return
+    }
+    if sent.cmd == "ext.invoke" {
+        vp.ext.reload = true
+        return
+    }
+    if vp.ext.queue.len() > 0 || vp.ext.drag != NONE { vp.ext.reload = true; return }
+    for tab in vp.ext.tabs {
+        if tab.id != sent.id { continue }
+        if panel_page(tab,doc) is .Some(page) { vp.ext.page = move page }
+        else { vp.ext.error = "Invalid panel response" }
+        return
+    }
+}
+
+fn next_extension(mut e: Extensions, now: u64) -> Query {
+    if !e.listed { return Query { cmd:"ext.list" } }
+    if e.queue.len() > 0 {
+        if e.drag != NONE && now < e.next_write { return Query {} }
+        e.next_write = now+40000000
+        return e.queue.remove(0) ?? Query {}
+    }
+    if e.id != "" && e.reload && e.drag == NONE {
+        e.reload = false
+        return Query { cmd:"ext.panel",id:e.id.clone(),selection:e.selection.clone() }
+    }
+    Query {}
+}
+
+fn poll_extensions(mut s: Studio, mut link: SceneLink) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    if s.vp.offline || link.watch.raw < 0 { return false }
+    let id = extension_target(s)
+    let changed = s.vp.ext.id != id || s.vp.ext.selection != s.object
+    if changed { panel_target(mut s.vp.ext,id,s.object) }
+    if link.panels.raw >= 0 {
+        let status = link.panels.poll()
+        if status == 0 { return changed }
+        link.panels.close()
+        let why = if status < 0 { first(link.panels.error,"Panel unavailable") } else { "" }
+        if link.sent.cmd == "ext.invoke" && status > 0 { link.cache.invalidate() }
+        extension_reply(mut s.vp,link.sent,link.panels.header,why)
+        changed = true
+    }
+    if s.vp.ext.queue.len() > 0 && (s.vp.time.waiting || s.vp.time.pending || link.seek.raw >= 0) { return changed }
+    let q = next_extension(mut s.vp.ext,std.sys.Clock.now())
+    if q.cmd == "" { return changed }
+    if !link.panels.request(link.root,s.vp.session,q) {
+        extension_reply(mut s.vp,q,.Null,"Panel service unavailable")
+        return true
+    }
+    s.vp.ext.loading = q.cmd == "ext.panel"
+    link.sent = move q
+    true
+}

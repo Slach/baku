@@ -14,7 +14,7 @@ const MESH_LIMIT: u64 = 67108864
 const SNAPSHOT_LIMIT: u64 = 134217728
 
 struct Rpc {
-    raw: i32 = -1
+    code: str = "", raw: i32 = -1
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
     header: std.json.Value = std.json.Value.Null
     offset: u64 = 0, size: u64 = 0, error: str = "", last: u64 = 0
@@ -28,13 +28,16 @@ fn Rpc.close(mut r: Rpc) needs { std.sys.Net } {
     }
 }
 
-fn broker_path(root: str) -> str {
-    let plain = "$root/farm/watch.sock"
+fn control_method(cmd: str) -> bool { cmd == "scene.set_frame" || cmd == "ext.invoke" }
+
+fn broker_path(root: str, cmd: str) -> str {
+    let kind = if control_method(cmd) { "control" } else { "watch" }
+    let plain = "$root/farm/$kind.sock"
     if plain.len <= (if std.os.macos() { 103u64 } else { 107u64 }) { return plain }
     let hash = 14695981039346656037u64
     for i in 0..root.len { hash = std.u64.wrapping_mul(hash ^ root.byte(i).to_u64(),1099511628211) }
     hash = std.u64.wrapping_mul(hash,1099511628211)
-    for i in 0..5u64 { hash = std.u64.wrapping_mul(hash ^ "watch".byte(i).to_u64(),1099511628211) }
+    for i in 0..kind.len { hash = std.u64.wrapping_mul(hash ^ kind.byte(i).to_u64(),1099511628211) }
     let hex = ""
     for i in 0..16u64 {
         let digit = (hash >> ((15-i)*4)) & 15
@@ -60,58 +63,83 @@ fn be32(b: [u8]) -> u64 {
     (b[0].to_u64()<<24) | (b[1].to_u64()<<16) | (b[2].to_u64()<<8) | b[3].to_u64()
 }
 
-fn Rpc.open(mut r: Rpc, root: str, target: str, cmd: str) -> bool
-    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    r.request(root,target,cmd,[],0)
+@derive(Clone)
+struct Query {
+    cmd: str = "", frame: i64 = 0, id: str = "", selection: str = ""
+    operation: str = "", input: std.json.Value = std.json.Value.Null
 }
 
-fn Rpc.request(mut r: Rpc, root: str, target: str, cmd: str, names: Vec<str>, frame: i64) -> bool
+fn query_params(q: Query, target: str) -> std.json.Value {
+    let params = std.json.object()
+    let peer = machine_of(target)
+    if peer != "local" { params.add("peer",.Str { value:peer.clone() }) }
+    if q.cmd != "session.list" && q.cmd != "scene.lint" && q.cmd != "script.run" {
+        params.add("session",.Str { value:session_of(target) })
+    }
+    match q.cmd {
+        "session.watch" => params.add("interval_ms",parse("40"))
+        "scene.preview" => params.add("samples",parse("4"))
+        "script.run" => {
+            // Only an explicit UNKNOWN_COMMAND on a direct legacy session
+            // enables this fixed fallback. Never send source to a broker.
+            if peer != "local" || q.frame < -1048574 || q.frame > 1048574 { return .Null }
+            params.add("code",.Str { value:"C.scene.frame_set(params.frame); return C.scene.frame_current" })
+            params.add("atomic",parse("false"))
+            let data = std.json.object()
+            data.add("frame",parse("${q.frame}"))
+            params.add("params",data.finish())
+        }
+        "scene.set_frame" => {
+            if q.frame < -1048574 || q.frame > 1048574 { return .Null }
+            params.add("frame",parse("${q.frame}"))
+        }
+        "ext.panel" => {
+            params.add("id",.Str { value:q.id.clone() })
+            let selected: Vec<str> = []
+            if q.selection != "" { selected.push(q.selection.clone()) }
+            params.add("selection",parse(std.json.encode(selected)))
+        }
+        "ext.invoke" => {
+            if q.id == "" || q.operation == "" || !(q.input is .Object { .. }) { return .Null }
+            params.add("id",.Str { value:q.id.clone() })
+            params.add("operation",.Str { value:q.operation.clone() })
+            params.add("input",q.input.clone())
+        }
+        "scene.lint" => {
+            if peer != "local" { return .Null }
+            params.add("include_static",parse("true"))
+            params.add("top",parse("20"))
+        }
+        "session.list" | "ext.list" => ()
+        _ => { return .Null }
+    }
+    params.finish()
+}
+
+fn Rpc.open(mut r: Rpc, root: str, target: str, cmd: str) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    r.request(root,target,Query { cmd:cmd.clone() })
+}
+
+fn Rpc.request(mut r: Rpc, root: str, target: str, q: Query) -> bool
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     r.close()
     r.rx.clear()
-    r.offset = 0; r.size = 0; r.header = .Null; r.error = ""
+    r.offset = 0; r.size = 0; r.header = .Null; r.error = ""; r.code = ""
+    let cmd = q.cmd
     let name = session_of(target)
     if name.contains("/") || name.contains("\\") || name == "." || name == ".." { return false }
     let peer = machine_of(target)
     let broker = peer != "local" || target == ""
     let registration = if broker { std.json.Value.Null } else { read("$root/sessions/$name.json") }
-    let path = if broker { broker_path(root) } else { get(registration,"socket_path") }
+    let path = if broker { broker_path(root,cmd) } else { get(registration,"socket_path") }
     let .Some(address) = UnixAddress.new(path) else { return false }
-    let params = std.json.object()
-    if broker && peer != "local" { params.add("peer",.Str { value:peer.clone() }) }
-    if cmd != "session.list" && broker { params.add("session",.Str { value:name.clone() }) }
-    if cmd == "session.watch" { params.add("interval_ms",parse("40")) }
-    if cmd == "scene.preview" { params.add("samples",parse("4")) }
-    if cmd == "script.run" {
-        if broker || frame < -1048574 || frame > 1048574 { return false }
-        // The daemon's native scene API exposes frame_set via script.run.
-        // Source is constant; the only input is a bounded numeric parameter.
-        params.add("code",.Str { value:"C.scene.frame_set(params.frame); return C.scene.frame_current" })
-        let data = std.json.object()
-        data.add("frame",parse("$frame"))
-        params.add("params",data.finish())
-        params.add("atomic",parse("false"))
-    }
-    if cmd == "scene.inspect" || cmd == "scene.object_inspect" {
-        if broker { return false }
-        if cmd == "scene.inspect" {
-            if names.len() > 0 { params.add("type_filter",parse("[\"CAMERA\"]")) }
-            // An unfiltered detail request also carries the collection tree.
-            params.add("detail",parse("true"))
-        } else {
-            if names.len() == 0 { return false }
-            params.add("objects",parse(std.json.encode(names)))
-        }
-    }
-    if cmd == "scene.lint" {
-        if broker { return false }
-        params.add("include_static",parse("true"))
-        params.add("top",parse("20"))
-    }
+    let params = query_params(q,target)
+    if params is .Null { return false }
     let query = std.json.object()
     query.add("protocol",parse("6"))
     query.add("cmd",.Str { value:cmd.clone() })
-    query.add("params",params.finish())
+    query.add("params",params)
     let request = std.bytes.Bytes.new()
     if broker {
         let cap = std.sys.Fs.read("$path.cap") ?? return false
@@ -151,7 +179,10 @@ fn Rpc.inspect(mut r: Rpc) -> i32 {
         r.header = parse(text)
         if !(r.header is .Object { .. }) { return -1 }
         if !(field(r.header,"error") is .Null) {
-            r.error = short(first(get(r.header,"error"),get(field(r.header,"error"),"message")),100)
+            let error = field(r.header,"error")
+            r.code = first(get(error,"code"),get(r.header,"error"))
+            r.error = if get(error,"code") == "PERMISSION_DENIED" { "PERMISSION_DENIED" }
+                else { short(first(get(r.header,"error"),get(error,"message")),100) }
             return -1
         }
         r.offset = n+4

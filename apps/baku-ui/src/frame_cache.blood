@@ -1,0 +1,142 @@
+namespace baku
+
+// One contiguous slab per pose, never a copy of vertex data, material
+// names, outliner rows, or GPU handles. Slots live for one watch epoch.
+@derive(Copy)
+struct PosePart {
+    slot: u64, count: u64, matrix: [f32;16], bounds: [f32;6], color: [f32;3]
+}
+
+struct CachedFrame {
+    frame: i64, used: u64, parts: Vec<PosePart> = [], bounds: Vec<f32> = []
+    camera: str = "", pose: Vec<f32> = [], cameras: Vec<engine.SceneCamera> = []
+    lens: f32 = 0.0, aspect: f32 = 1.0, serial: u64 = 0
+}
+
+struct FrameCache {
+    frames: Vec<CachedFrame> = [], clock: u64 = 0, capacity: u64 = 512
+    serial: u64 = 0, displayed: u64 = 0, local: bool = false
+    hits: u64 = 0, requests: u64 = 0
+}
+
+fn FrameCache.invalidate(mut cache: FrameCache) {
+    cache.frames.clear()
+    cache.local = false
+    cache.displayed = 0
+}
+
+fn capture_frame(p: engine.Packet, serial: u64, used: u64) -> CachedFrame {
+    let pose = CachedFrame { frame:p.frame,used,serial,camera:p.camera.clone(),lens:p.lens,aspect:p.aspect,
+        cameras:p.cameras.clone(),pose:p.pose.clone(),bounds:p.bounds.clone(),parts:Vec.with_capacity<PosePart>(p.parts.len()) }
+    for part in p.parts {
+        let item = PosePart { slot:part.slot,count:part.count,matrix:[0.0f32;16],bounds:[0.0f32;6],color:[0.0f32;3] }
+        for i in 0..16u64 { item.matrix[i] = part.world[i] }
+        for i in 0..6u64 { item.bounds[i] = part.bounds[i] }
+        for i in 0..3u64 { item.color[i] = part.color[i] }
+        pose.parts.push(item)
+    }
+    pose
+}
+
+fn FrameCache.store(mut cache: FrameCache, p: engine.Packet, changed: bool) -> u64 {
+    cache.clock += 1
+    if changed || cache.serial == 0 { cache.serial += 1 }
+    // Bound CPU pose storage even at the protocol's object limit.
+    let limit = std.num.max(1u64,std.num.min(cache.capacity,1000000/std.num.max(1u64,p.parts.len())))
+    let at = cache.frames.len()
+    let oldest = 0u64
+    for i in 0..cache.frames.len() {
+        if cache.frames[i].frame == p.frame { at = i; break }
+        if cache.frames[i].used < cache.frames[oldest].used { oldest = i }
+    }
+    let pose = capture_frame(p,cache.serial,cache.clock)
+    if at == cache.frames.len() && at < limit { cache.frames.push(move pose) }
+    else {
+        if at == cache.frames.len() { at = oldest }
+        cache.frames[at] = move pose
+    }
+    at
+}
+
+fn apply_pose(mut vp: SceneView, pose: CachedFrame, changed: bool) {
+    vp.packet.frame = pose.frame
+    if !changed { return }
+    let choice = if vp.rig.gate && vp.rig.choice != 0 { vp.rig.current(vp.packet).name.clone() } else { "" }
+    for i in 0..pose.parts.len() {
+        let part = pose.parts[i]
+        vp.packet.parts[i].slot = part.slot
+        vp.packet.parts[i].count = part.count
+        for j in 0..16u64 { vp.packet.parts[i].world[j] = part.matrix[j] }
+        for j in 0..6u64 { vp.packet.parts[i].bounds[j] = part.bounds[j] }
+        for j in 0..3u64 { vp.packet.parts[i].color[j] = part.color[j] }
+    }
+    vp.packet.bounds = pose.bounds.clone()
+    vp.packet.camera = pose.camera.clone()
+    vp.packet.lens = pose.lens
+    vp.packet.aspect = pose.aspect
+    vp.packet.pose = pose.pose.clone()
+    vp.packet.cameras = pose.cameras.clone()
+    vp.packet.zones.clear()
+    rebind_camera(mut vp,choice)
+    vp.dirty = true
+}
+
+fn FrameCache.show(mut cache: FrameCache, mut vp: SceneView, at: u64) {
+    cache.clock += 1
+    cache.frames[at].used = cache.clock
+    apply_pose(mut vp,cache.frames[at],cache.displayed != cache.frames[at].serial)
+    cache.displayed = cache.frames[at].serial
+}
+
+fn FrameCache.replay(mut cache: FrameCache, mut vp: SceneView, frame: i64) -> bool {
+    for i in 0..cache.frames.len() {
+        if cache.frames[i].frame != frame { continue }
+        if cache.frames[i].parts.len() != vp.packet.parts.len() { cache.invalidate(); return false }
+        cache.show(mut vp,i)
+        cache.local = true
+        cache.hits += 1
+        return true
+    }
+    false
+}
+
+fn patch_has(doc: std.json.Value, key: str) -> bool {
+    let items = field(doc,key)
+    (try items.at(0)).is_ok()
+}
+
+// A frame-only patch never pays for inspecting or rebuilding the hierarchy.
+// Watch outliner arrays are complete replacements, not object patches.
+fn publish_delta(mut s: Studio, mut link: SceneLink, doc: std.json.Value) {
+    let keys = keys_of(doc)
+    let first = link.state.revision == 1
+    let tree = keys.contains("outliner")
+    let moving = keys.contains("frame") && !first
+    let geometry = patch_has(doc,"objects") || patch_has(doc,"removed")
+    let layout = first || tree || keys.contains("blend_path") || (geometry && link.state.packet.objects != s.vp.packet.objects)
+    let edit = !moving || layout || keys.contains("frame_start") || keys.contains("frame_end") || keys.contains("fps")
+    if edit { link.cache.invalidate() }
+    if tree { link.state.streamed_tree = true }
+    if tree || (!link.state.streamed_tree && layout) {
+        watch_entities(mut s.vp.tree,link.state.packet,doc)
+    }
+    let at = link.cache.store(link.state.packet,edit || geometry || keys.contains("camera") || keys.contains("cameras"))
+    s.vp.time.range(doc)
+    let late = !edit && link.cache.local && s.vp.time.waiting && link.state.packet.frame == s.vp.time.sent
+    if late {
+        s.vp.time.waiting = false
+        return
+    }
+    link.cache.local = false
+    s.vp.time.observe(link.state.packet.frame)
+    if edit {
+        let p = link.state.packet.clone()
+        adopt_scene(mut s,move p,.Null)
+        link.cache.displayed = link.cache.serial
+    } else {
+        link.cache.show(mut s.vp,at)
+        s.vp.version += 1
+        if s.linted { lint_report(mut s,.Null) }
+        if !s.vp.time.playing && !s.vp.time.dragging { s.event = "scene_delta" }
+    }
+}

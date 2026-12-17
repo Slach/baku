@@ -1,0 +1,233 @@
+namespace baku
+
+// One short title sits alongside the standard four tabs. More or longer
+// titles share a second, scrollable strip without squeezing the native tabs.
+fn inspector_tabs(s: Studio, mut v: ui.slab.View<Msg>) {
+    let tabs = s.vp.ext.tabs
+    let ids: Vec<str> = ["Shot","Audio","Retakes","Farm"]
+    let labels: Vec<str> = [if s.scene { "Scene" } else { "Shot" },"Audio","Retakes","Farm"]
+    let states: Vec<str> = []
+    if live_view(s) && tabs.len() == 1 && tabs[0].title.len <= 7 {
+        ids.push("ext.${tabs[0].id}")
+        labels.push(tabs[0].title.clone())
+    }
+    for i in 0..ids.len() { states.push("active=${s.tab == i}") }
+    segments(mut v,s.kit,"inspector",ids.view_of(),states.view_of(),labels.view_of(),s.tab,INNER,BASE,pick_tab)
+    if !live_view(s) || ids.len() == 5 || tabs.len() == 0 { return }
+    let strip = v.scroll("extension-tabs",.Fill,.Fixed(if tabs.len() > 2 { 62.0 } else { 30.0 }),2.0)
+    for i in 0..tabs.len() {
+        if i%2 != 0 { continue }
+        let line = v.row("pair$i",.Fill,.Fixed(30.0),4.0)
+        for j in i..i+2 {
+            if j >= tabs.len() { continue }
+            let tab = tabs[j]
+            let chosen = s.tab == FIRST_EXTENSION+j
+            button(mut v,s.kit,Btn { key:"inspector.ext.${tab.id}",label:tab.title.clone(),shown:header_name(tab.title,14),
+                value:"active=$chosen",fill:true,height:28.0,selected:chosen,tone:Tone.Ghost },.Tab { i:FIRST_EXTENSION+j })
+        }
+        v.end(move line)
+    }
+    v.end(move strip)
+}
+
+fn panel_text(value: std.json.Value) -> str {
+    if value is .Null { return "—" }
+    scalar(value,std.json.encode(value))
+}
+
+fn panel_color(value: std.json.Value) -> u32 {
+    let rgb = 0u32
+    for i in 0..3u64 {
+        let channel = std.num.clamp(number_value(value.at(i) ?? .Null),0.0,1.0)
+        rgb = (rgb<<8) | (channel*255.0+0.5).to_u32()
+    }
+    rgb
+}
+
+@derive(Copy)
+struct RailInk { fraction: f32, color: u32, dim: bool }
+
+fn paint_parameter(r: RailInk, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    let w = c.bounds.w
+    let y = c.bounds.h*0.5
+    let p = 6.0+(w-12.0)*r.fraction
+    let track = ui.canvas.StrokeStyle { width:3.0,ink:rgb(0x414145),caps:ui.CAP_ROUND }
+    let fill = ui.canvas.StrokeStyle { width:3.0,ink:rgb(if r.dim { FAINT } else { r.color }),caps:ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(6.0,y),ui.canvas.Pt.new(w-6.0,y),track)
+    c.line(ui.canvas.Pt.new(6.0,y),ui.canvas.Pt.new(p,y),fill)
+    c.arc(ui.canvas.Pt.new(p,y),3.0,0.0,6.2832,ui.canvas.StrokeStyle { width:5.8,ink:rgb(if r.dim { FAINT } else { TEXT }) })
+    c
+}
+
+fn parameter_rail(mut v: ui.slab.View<Msg>, i: u64, channel: u64, fraction: f64, ink: u32, dim: bool) {
+    let box = v.stack("slider$channel",.Fill,.Fixed(24.0))
+    ax(mut v,"panel.rail.$i.$channel","Adjust value","$fraction")
+    v.canvas("bar",ui.slab.Size { w:INNER-20.0,h:24.0 },
+        RailInk { fraction:std.num.clamp(fraction,0.0,1.0).to_f32(),color:ink,dim },paint_parameter)
+    v.decorative()
+    v.end(move box)
+}
+
+fn panel_number(amount: f64, step: f64) -> str {
+    let precision = 0u64
+    let scaled = step
+    while precision < 6 && std.f64.abs(scaled-std.f64.round(scaled)) > 0.0000001 {
+        precision += 1
+        scaled *= 10.0
+    }
+    std.text.fmt_f64_fixed(amount,precision)
+}
+
+fn parameter(s: Studio, mut v: ui.slab.View<Msg>, i: u64) {
+    let c = s.vp.ext.page.controls[i]
+    let dim = s.vp.read_only || s.vp.offline
+    let ink = if dim { MUTED } else { TEXT }
+    let caption = header_name(c.label,22)
+    let key = "panel.control.${c.id}"
+    let expanded = s.vp.ext.menu == i
+    if c.kind == "button" {
+        button(mut v,s.kit,Btn { key,label:c.label.clone(),shown:header_name(c.label,30),fill:true,height:30.0,ground:CARD,dim },
+            .Panel { action:"invoke",i,choice:0 })
+        return
+    }
+    let cell = v.stack("control$i",.Fill,.Fixed(29.0))
+    let display = panel_text(c.value)
+    if c.kind == "toggle" || c.kind == "select" || c.kind == "color" {
+        hit(mut v,s.kit,key,c.label,"value=$display disabled=$dim",false,CARD,R_SM,
+            .Panel { action:if c.kind == "toggle" { "toggle" } else { "menu" },i,choice:0 })
+    } else { ax(mut v,key,c.label,display) }
+    let row = v.aligned("line",.Fill,.Fill,6.0,.Center)
+    v.decorative()
+    word(mut v,"name",caption,12.5,MEDIUM,ink)
+    v.spacer("push",.Fill,.Fill)
+    match c.kind {
+        "slider" => {
+            let unit = if c.unit == "" { "" } else { " ${short(c.unit,6)}" }
+            word(mut v,"number","${panel_number(number_value(c.value),c.step)}$unit",11.5,MONO,MUTED)
+        }
+        "toggle" => {
+            let on = display == "true"
+            let toggle = v.aligned("toggle",.Fixed(32.0),.Fixed(19.0),0.0,.Center)
+            v.style(ui.slab.Style { corners:.Capsule,fill_color:.Some(rgb(if on && !dim { ACCENT } else { 0x525259 })),
+                pad:ui.slab.Insets.xy(3.0,0.0) })
+            if on { v.spacer("left",.Fill,.Fill) }
+            block(mut v,"knob",.Fixed(13.0),.Fixed(13.0),if on && !dim { BASE } else { ink },6.5)
+            v.end(move toggle)
+        }
+        "select" => {
+            for option in c.options {
+                if get(option,"value") == display { word(mut v,"choice",header_name(get(option,"label"),15),12.0,MEDIUM,MUTED); break }
+            }
+            word(mut v,"expand",if expanded { "▴" } else { "▾" },14.0,MEDIUM,MUTED)
+        }
+        "color" => {
+            block(mut v,"swatch",.Fixed(46.0),.Fixed(18.0),panel_color(c.value),4.0)
+            word(mut v,"expand",if expanded { "▴" } else { "▾" },14.0,MEDIUM,MUTED)
+        }
+        _ => word(mut v,"value",header_name(display,17),11.5,MONO,MUTED)
+    }
+    v.end(move row)
+    v.end(move cell)
+    if c.kind == "slider" {
+        parameter_rail(mut v,i,0,(number_value(c.value)-c.low)/(c.high-c.low),ACCENT,dim)
+    } else if c.kind == "select" && expanded {
+        for j in 0..c.options.len() {
+            let option = c.options[j]
+            let text = get(option,"label")
+            button(mut v,s.kit,Btn { key:"panel.option.${c.id}.$j",label:text.clone(),shown:header_name(text,27),fill:true,
+                selected:get(option,"value") == display,ground:CARD,tone:Tone.Ghost,height:26.0 },.Panel { action:"select",i,choice:j })
+        }
+    } else if c.kind == "color" && expanded {
+        for j in 0..3u64 {
+            let f = number_value(c.value.at(j) ?? .Null)
+            let color = [0xf38981u32,0x83dca8,0x80b9ff][j]
+            let title = ["Red","Green","Blue"][j]
+            label(mut v,"channel$j","$title  ${std.text.fmt_f64_fixed(f,3)}",0.0,18.0,11.0,MONO,color)
+            parameter_rail(mut v,i,j,f,color,dim)
+        }
+    }
+}
+
+fn extension_panel(s: Studio, mut v: ui.slab.View<Msg>) {
+    let e = s.vp.ext
+    let index = s.tab-FIRST_EXTENSION
+    if index >= e.tabs.len() { return }
+    let tab = e.tabs[index]
+    let header = v.aligned("head",.Fill,.Fixed(30.0),7.0,.Center)
+    if tab.icon != "" { icon(mut v,s.kit,"icon",if tab.icon == "sliders" { "slider.horizontal.3" } else { tab.icon.clone() },18.0,13.0,MUTED) }
+    word(mut v,"title",header_name(tab.title,20),15.0,ui.FACE_BOLD,TEXT)
+    v.spacer("gap",.Fill,.Fill)
+    if s.vp.read_only { chip(mut v,s.kit,"access","Read only",Role.Muted,BASE) }
+    button(mut v,s.kit,Btn { key:"panel.refresh",label:"Refresh panel",symbol:"arrow.clockwise",icon_only:true,
+        width:26.0,height:26.0,tone:Tone.Ghost },.Panel { action:"refresh",i:0,choice:0 })
+    v.end(move header)
+    if e.error != "" { label(mut v,"error",short(e.error,39),0.0,24.0,12.0,MEDIUM,Role.Warn.ink()) }
+    if e.id != tab.id || e.page.sections.len() == 0 {
+        label(mut v,"empty",if e.loading || e.reload || e.id != tab.id { "Loading controls…" } else { "No controls for this selection" },0.0,26.0,12.0,MEDIUM,MUTED)
+        return
+    }
+    let scroll = v.scroll("panel.${tab.id}",.Fill,.Fill,9.0)
+    for i in 0..e.page.sections.len() {
+        let part = e.page.sections[i]
+        let open = !part.collapsible || !e.folded.contains(part.id)
+        let box = v.col("section$i",.Fill,.Hug,2.0)
+        card(mut v,s.kit)
+        v.pad(ui.slab.Insets.xy(10.0,7.0))
+        let title = v.stack("heading",.Fill,.Fixed(28.0))
+        if part.collapsible {
+            hit(mut v,s.kit,"panel.section.${part.id}",part.title,"expanded=$open",false,CARD,R_SM,.Panel { action:"fold",i,choice:0 })
+        }
+        let line = v.aligned("title",.Fill,.Fill,7.0,.Center)
+        v.decorative()
+        if part.collapsible { word(mut v,"arrow",disclosure(open),14.0,MEDIUM,MUTED) }
+        word(mut v,"text",header_name(part.title,30),13.0,BOLD,TEXT)
+        v.end(move line)
+        v.end(move title)
+        if open {
+            for j in part.start..part.end {
+                let group = v.col("param$j",.Fill,.Hug,0.0)
+                parameter(s,mut v,j)
+                v.end(move group)
+            }
+        }
+        v.end(move box)
+    }
+    v.spacer("end",.Fill,.Fixed(12.0))
+    v.end(move scroll)
+}
+
+// Resolve the displayed track, including scroll displacement. A drag owns
+// the pointer through release, even when it leaves the inspector.
+fn parameter_input(mut s: Studio, w: ui.slab.Window<Msg>, input: ui.slab.Input) -> bool {
+    if s.tab < FIRST_EXTENSION || s.vp.read_only || s.vp.offline || s.desk.panel != 0 { return false }
+    match input {
+        .Down { x,y } => {
+            if x < w.slab.v.vw-SIDE { return false }
+            let bytes = w.a11y.curr.bytes.view_of()
+            for node in w.a11y.curr.nodes {
+                let info = std.text.from_utf8_slice(bytes[node.value_at.to_u64()..(node.value_at+node.value_len).to_u64()]) ?? ""
+                if !info.starts_with("baku.panel.rail.") { continue }
+                let .Some(ix) = w.slab.v.decl.find(node.id) else { continue }
+                let r = w.slab.shown.presented[ix.to_u64()]
+                if x < r.x || x >= r.right() || y < r.y || y >= r.bottom() { continue }
+                let parts = info.split("\t")[0].split(".")
+                if parts.len() != 5 { continue }
+                s.vp.ext.drag = std.num.parse_u64(parts[3]) ?? NONE
+                s.vp.ext.channel = std.num.parse_u64(parts[4]) ?? 0
+                s.vp.ext.left = r.x+6.0
+                s.vp.ext.width = r.w-12.0
+                panel_slide(mut s.vp.ext,x)
+                return true
+            }
+        }
+        .Move { x,.. } | .Up { x,.. } => {
+            if s.vp.ext.drag == NONE { return false }
+            panel_slide(mut s.vp.ext,x)
+            if input is .Up { .. } { s.vp.ext.drag = NONE }
+            return true
+        }
+        .Cancel => { s.vp.ext.drag = NONE }
+        _ => ()
+    }
+    false
+}

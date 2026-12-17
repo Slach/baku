@@ -6,6 +6,7 @@ namespace baku
 struct SceneTime {
     start: i64 = 1, end: i64 = 250, fps: f64 = 24.0
     frame: i64 = 1, playing: bool = false, dragging: bool = false
+    sent_at: u64 = 0
     pending: bool = false, waiting: bool = false, tick: u64 = 0, sent: i64 = 1
 }
 
@@ -28,7 +29,7 @@ fn SceneTime.seek(mut t: SceneTime, n: i64) {
 }
 
 fn scene_transport(mut s: Studio, action: str) {
-    if !live_view(s) || s.vp.offline || machine_of(s.vp.session) != "local" { return }
+    if !live_view(s) || s.vp.version == 0 || s.vp.offline || s.vp.read_only { return }
     let t = s.vp.time
     if action == "play" {
         s.vp.time.playing = !t.playing
@@ -57,34 +58,63 @@ fn SceneTime.advance(mut t: SceneTime, now: u64) -> bool {
     if now < t.tick { return false }
     let n = 1+(now-t.tick)/period
     t.tick += n*period
-    t.seek(t.frame+n.to_i64())
-    if t.frame == t.end { t.playing = false }
+    let span = t.end-t.start+1
+    t.seek(t.start+(std.num.max(0i64,t.frame-t.start)+n.to_i64())%span)
     true
 }
 
 fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
-    if s.vp.offline || machine_of(s.vp.session) != "local" { return false }
-    let changed = s.vp.time.advance(std.sys.Clock.now())
+    if s.vp.offline || s.vp.read_only { return false }
+    let now = std.sys.Clock.now()
+    let changed = s.vp.time.advance(now)
+    // Playback itself never synchronizes a cache hit. A subsequent render
+    // or edit, however, must operate on the frame shown in the viewport.
+    let commit = (s.vp.requested || s.vp.ext.queue.len() > 0) && link.cache.local &&
+        (s.vp.packet.frame != link.state.packet.frame || s.vp.time.waiting)
+    if commit {
+        s.vp.time.playing = false
+        s.vp.time.seek(s.vp.packet.frame)
+    }
+    let measuring = link.measure && s.vp.time.pending
+    if !commit && s.vp.time.pending && link.cache.replay(mut s.vp,s.vp.time.frame) {
+        if measuring { link.apply_ns += std.sys.Clock.now()-now }
+        s.vp.time.pending = false
+        if !s.vp.time.playing && !s.vp.time.dragging { s.event = "scene_frame" }
+        changed = true
+    }
     let failed = false
     if link.seek.raw >= 0 {
         let status = link.seek.poll()
         if status == 0 { return changed }
         link.seek.close()
-        failed = status < 0 || std.json.encode(field(link.seek.header,"ok")) != "true"
-        if !failed && s.vp.packet.frame == s.vp.time.sent { s.vp.time.waiting = false }
+        if link.seek.error == "PERMISSION_DENIED" { deny_control(mut s.vp); return true }
+        if !link.legacy && link.seek.code == "UNKNOWN_COMMAND" && machine_of(s.vp.session) == "local" {
+            link.legacy = true
+            s.vp.time.waiting = false
+            if !link.cache.local { s.vp.time.pending = true }
+        } else if link.legacy {
+            failed = status < 0 || std.json.encode(field(link.seek.header,"ok")) != "true"
+        } else { failed = status < 0 || get(link.seek.header,"frame") != "${s.vp.time.sent}" }
+        if !failed && link.state.packet.frame == s.vp.time.sent { s.vp.time.waiting = false }
     }
-    if !failed && s.vp.time.pending {
+    if s.vp.time.waiting && now-s.vp.time.sent_at > 30000000000 { s.vp.time.waiting = false }
+    if !failed && s.vp.time.pending && !s.vp.time.waiting {
+        link.cache.local = false
+        link.cache.requests += 1
+        s.vp.time.sent_at = now
         s.vp.time.pending = false
         s.vp.time.sent = s.vp.time.frame
         s.vp.time.waiting = true
-        failed = !link.seek.request(link.root,s.vp.session,"script.run",[],s.vp.time.frame)
+        failed = !link.seek.request(link.root,s.vp.session,Query { cmd:if link.legacy { "script.run" } else { "scene.set_frame" },frame:s.vp.time.frame })
     }
     if failed {
         s.vp.time.playing = false
         s.vp.time.pending = false
         s.vp.time.waiting = false
         s.vp.time.frame = s.vp.packet.frame
+        s.vp.ext.queue.clear()
+        leave_render(mut s.vp)
         s.status = first(link.seek.error,"Scene seek unavailable")
         return true
     }
@@ -103,7 +133,7 @@ fn scene_scrub(mut t: SceneTime, x: f32, width: f32) {
 }
 
 fn scene_drag(mut s: Studio, input: ui.slab.Input, width: f32, height: f32) -> bool {
-    if s.vp.offline || machine_of(s.vp.session) != "local" { return false }
+    if s.vp.offline || s.vp.read_only { return false }
     match input {
         .Down { x,y } => {
             if y < height-14.0-SCENE_DECK || y > height-14.0 || x < RAIL_X || x > RAIL_X+rail_span(width) { return false }
@@ -151,7 +181,7 @@ fn scene_deck(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
     let row = v.aligned("scene-time",.Fill,.Fixed(SCENE_DECK),0.0,.Center)
     v.style(ui.slab.Style { fill_color:.Some(ui.Color.srgb(23,23,26,0.96)),radius:12.0,
         border_w:s.kit.hair,border_color:.Some(rgb(0x444448)),pad:ui.slab.Insets.xy(10.0,0.0) })
-    let live = machine_of(s.vp.session) == "local" && !s.vp.offline
+    let live = !s.vp.read_only && !s.vp.offline
     if live {
         let names = ["Start","Step back",if t.playing { "Pause" } else { "Play" },"Step forward","End"]
         let symbols = ["backward.end.fill","backward.frame.fill",if t.playing { "pause.fill" } else { "play.fill" },"forward.frame.fill","forward.end.fill"]

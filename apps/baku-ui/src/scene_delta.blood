@@ -6,10 +6,10 @@ struct MeshInfo { bounds: Vec<f32>, count: u64, slot: u64 }
 struct Instance { name: str, hash: str = "", visible: bool = true, world: Vec<f32> = [], color: Vec<f32> = [] }
 
 struct DeltaState {
-    streamed_cameras: bool = false
+    streamed_cameras: bool = false, streamed_tree: bool = false
     revision: u64 = 0, bytes: u64 = 0, meshes: Vec<MeshInfo> = []
     hashes: std.Map<str,u64> = std.Map.new<str,u64>()
-    instances: Vec<Instance> = []
+    instances: Vec<Instance> = [], names: std.Map<str,u64> = std.Map.new<str,u64>()
     packet: engine.Packet = engine.Packet {}
 }
 
@@ -94,26 +94,42 @@ fn instance_delta(mut d: DeltaState, doc: std.json.Value) -> bool {
         for raw in values(field(doc,"cameras")) {
             let m = world_matrix(field(raw,"matrix_world"))
             let aspect = decimal_field(raw,"aspect",d.packet.aspect)
-            if camera_record(get(raw,"name"),raw,m,aspect) is .Some(cam) { d.packet.cameras.push(move cam) }
+            if camera_record(get(raw,"name"),raw,m,aspect) is .Some(cam) {
+                if std.json.encode(field(raw,"is_active")) == "true" {
+                    d.packet.camera = cam.name.clone()
+                    d.packet.lens = cam.lens
+                    d.packet.aspect = cam.aspect
+                    d.packet.pose = cam.pose.clone()
+                }
+                d.packet.cameras.push(move cam)
+            }
         }
     }
     if fields.contains("blend_path") { d.packet.blend = get(doc,"blend_path") }
+    if !patch_has(doc,"objects") && !patch_has(doc,"removed") {
+        d.revision += 1
+        return true
+    }
     for removed in values(field(doc,"removed")) {
         let name = scalar(removed,"")
         for i in 0..d.instances.len() {
             if d.instances[i].name == name { let _ = try d.instances.remove(i); break }
         }
     }
-    let by_name = std.Map.new<str,u64>()
-    for i in 0..d.instances.len() { by_name.insert(d.instances[i].name.clone(),i) }
+    let compact = !patch_has(doc,"removed") && d.instances.len() == d.packet.parts.len()
+    if !compact {
+        d.names.clear()
+        for i in 0..d.instances.len() { d.names.insert(d.instances[i].name.clone(),i) }
+    }
     for item in values(field(doc,"objects")) {
         let name = get(item,"name")
         if name == "" { return false }
-        let i = by_name.get(name) ?? d.instances.len()
+        let i = d.names.get(name) ?? d.instances.len()
         if i == d.instances.len() {
             if i >= 32768 { return false }
             d.instances.push(Instance { name:name.clone() })
-            by_name.insert(name.clone(),i)
+            d.names.insert(name.clone(),i)
+            compact = false
         }
         let keys = keys_of(item)
         if keys.contains("visible") { d.instances[i].visible = std.json.decode<bool>(std.json.encode(field(item,"visible"))) ?? false }
@@ -124,6 +140,29 @@ fn instance_delta(mut d: DeltaState, doc: std.json.Value) -> bool {
             if color.len() < 3 { return false }
             d.instances[i].color = [color[0],color[1],color[2]]
         }
+        if compact {
+            let inst = d.instances[i]
+            if !inst.visible { compact = false; continue }
+            let idx = d.hashes.get(inst.hash) ?? return false
+            let mesh = d.meshes[idx]
+            if mesh.count == 0 { compact = false; continue }
+            if inst.world.len() != 16 || inst.color.len() != 3 { return false }
+            d.packet.parts[i].world = inst.world.clone()
+            d.packet.parts[i].bounds = transform_bounds(mesh.bounds,inst.world)
+            d.packet.parts[i].slot = mesh.slot
+            d.packet.parts[i].count = mesh.count
+            if keys.contains("material_rgba") { d.packet.parts[i].color = inst.color.clone() }
+        }
+    }
+    if compact {
+        d.packet.bounds.clear()
+        for part in d.packet.parts {
+            let b = part.bounds
+            include_point(mut d.packet.bounds,b[0],b[1],b[2])
+            include_point(mut d.packet.bounds,b[3],b[4],b[5])
+        }
+        d.revision += 1
+        return true
     }
     d.packet.parts.clear()
     d.packet.bounds.clear()
@@ -151,6 +190,7 @@ fn accept_frame(mut d: DeltaState, r: Rpc, mut gpu: engine.Monitor) -> bool need
     if r.size > SNAPSHOT_LIMIT || num(r.header,"png_bytes") != 0 { return false }
     let first = d.revision == 0
     let start = d.meshes.len()
+    if !patch_has(r.header,"meshes") && !first { return instance_delta(mut d,r.header) }
     let slot = 0u64
     for m in d.meshes { if m.count > 0 { slot += 1 } }
     for desc in values(field(r.header,"meshes")) {

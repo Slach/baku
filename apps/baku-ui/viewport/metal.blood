@@ -2,6 +2,7 @@ namespace engine
 
 pub const HAS_SCENE: bool = true
 pub struct Monitor {
+    runs: PlaybackRuns = PlaybackRuns {}
     shared: bool = true
     reversed: Vec<engine.gpu.Buffer> = []
     apps: Vec<App> = [], bank: Vec<Mesh> = [], pixels: Vec<u8> = []
@@ -128,6 +129,7 @@ pub fn Monitor.reset(mut m: Monitor) needs { engine.gpu.Dawn } {
         m.apps[0].renderer.meshes.clear()
     }
     m.bank.clear()
+    m.runs = PlaybackRuns {}
 }
 
 fn word32(b: [u8], i: u64) -> u64 {
@@ -307,6 +309,71 @@ fn reflected(mut m: Monitor, slot: u64) -> MeshId needs { engine.gpu.Dawn } fail
     id
 }
 
+// Stable transforms keep the same instancing order. Rebuild the order only
+// when the set of referenced slots changes (including a deformation).
+struct PlaybackRuns {
+    slots: Vec<u64> = [], order: Vec<u64> = [], batches: Vec<Batch> = []
+}
+
+fn PlaybackRuns.prepare(mut runs: PlaybackRuns, list: DrawList, meshes: u64) {
+    let same = runs.slots.len() == list.items.len()
+    if same {
+        for i in 0..list.items.len() {
+            if runs.slots[i] != list.items[i].mesh.index() { same = false; break }
+        }
+    }
+    if same { return }
+    runs.slots.clear()
+    runs.batches.clear()
+    runs.order = Vec.filled(list.items.len(),0u64)
+    let starts = Vec.filled(meshes,0u64)
+    for item in list.items {
+        let slot = item.mesh.index()
+        runs.slots.push(slot)
+        starts[slot] = starts[slot]+1
+    }
+    let first = 0u64
+    for slot in 0..meshes {
+        let n = starts[slot]
+        if n == 0 { continue }
+        runs.batches.push(Batch { mesh:slot,first:first.to_u32(),count:n.to_u32(),coverage:.Solid })
+        starts[slot] = first
+        first += n
+    }
+    for i in 0..runs.slots.len() {
+        let slot = runs.slots[i]
+        runs.order[starts[slot]] = i
+        starts[slot] = starts[slot]+1
+    }
+}
+
+// Single world pass while the playhead moves. The shader, mesh bank and
+// instance layout are shared with the full-quality resting frame.
+fn draw_playback(mut r: Renderer, runs: PlaybackRuns, list: DrawList, view: View, overlay: Overlay, wire: bool)
+    needs { engine.gpu.Dawn } fails { GpuError } {
+    r.ensure_capacity(list.items.len())?
+    r.staged.clear()
+    for i in runs.order {
+        let item = list.items[i]
+        push_instance(mut r.staged,item.world,item.material)
+    }
+    let lit = r.lit_slot(if wire { Coverage.Faded } else { Coverage.Solid },REGULAR_PASS,r.world_plan.samples)?
+    let n = overlay.vertex_count()
+    r.ensure_overlay(n)?
+    push_frame(mut r.frame,view,r.world_plan.width,r.world_plan.height)
+    engine.gpu.Dawn.write_f32(r.queue,r.frame_ubo,0,r.frame)
+    if r.staged.len() > 0 { engine.gpu.Dawn.write_f32(r.queue,r.instances,0,r.staged) }
+    if n > 0 { engine.gpu.Dawn.write_f32(r.queue,r.overlay_vb,0,overlay.verts) }
+    if engine.gpu.Dawn.frame_acquire(r.ctx) == 0 { return }
+    let world = r.begin_world(view.fog.color)
+    engine.gpu.Dawn.set_pipeline(world,r.lit[lit].pipeline)
+    engine.gpu.Dawn.pass_bind_group(world,0,r.lit[lit].bind)
+    for batch in runs.batches { draw_batch(world,r.meshes[batch.mesh],batch) }
+    let composite = r.finish_world(world)
+    if n > 0 { r.draw_overlay(composite,overlay,n) }
+    engine.gpu.Dawn.frame_end(r.ctx)
+}
+
 fn paint_scene(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flagged: Vec<str>, w: u64, h: u64) -> bool needs { engine.gpu.Dawn } fails { GpuError } {
     if m.apps.len() == 0 { return false }
     let .Some(v) = c.resolved(p,w.to_f32(),h.to_f32()) else { return false }
@@ -314,7 +381,7 @@ fn paint_scene(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flag
     // upward-facing clay at grazing incidence; keep wire contrast in Wire.
     let sky = if mode == 2 { vec3(0.105,0.12,0.145) } else { vec3(0.84,0.86,0.90) }
     let view = v.to_view(Light { direction: vec3(-0.55,0.84,0.6) }, Fog { color:sky,density:0.0 },0.0)
-    if mode != 2 && (!c.gate || c.current(p).ortho == 0.0) {
+    if !c.fast && mode != 2 && (!c.gate || c.current(p).ortho == 0.0) {
         view.ao = Ao { mode: .Full, radius: c.ao_radius() }
         view.contacts = Contacts { mode: .High }
     }
@@ -344,7 +411,14 @@ fn paint_scene(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flag
         }
     }
     m.apps[0].renderer.resize(w.to_u32(),h.to_u32())
-    m.apps[0].renderer.render(view,list,overlay)?
+    if c.fast {
+        m.runs.prepare(list,m.apps[0].renderer.meshes.len())
+        draw_playback(mut m.apps[0].renderer,m.runs,list,view,overlay,mode == 2)?
+    } else {
+        m.apps[0].renderer.render(view,list,overlay)?
+        // Warm the motion variant once. lit_slot is a lookup thereafter.
+        let _ = m.apps[0].renderer.lit_slot(.Solid,REGULAR_PASS,m.apps[0].renderer.world_plan.samples)?
+    }
     if m.shared { return true }
     if m.pixels.len() != w*h*4 { m.pixels = Vec.filled(w*h*4,0u8) }
     engine.gpu.Dawn.read_pixels(m.apps[0].renderer.ctx,mut m.pixels) == w*h*4

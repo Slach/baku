@@ -9,7 +9,7 @@ pub struct SceneView {
     surface: ViewportSurface = ViewportSurface {}, preview: ViewportSurface = ViewportSurface {}
     session: str = ""
     cycles: bool = false, requested: bool = false, refresh: bool = false
-    menu: bool = false, inspect: bool = false
+    menu: bool = false, read_only: bool = false, ext: Extensions = Extensions {}
     expanded: bool = false
     held: bool = false, pan: bool = false, moved: bool = false, x: f32 = 0.0, y: f32 = 0.0
 }
@@ -69,7 +69,6 @@ fn scene_action(mut s: Studio, action: str) {
     if action == "findings" { s.vp.expanded = !s.vp.expanded; return }
     if action == "dismiss" { s.vp.menu = false; return }
     if action == "picker" {
-        s.vp.inspect = true
         if s.vp.packet.cameras.len() > 1 { s.vp.menu = !s.vp.menu; return }
     }
     s.vp.menu = false
@@ -167,7 +166,7 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, 
             if !s.vp.moved && !s.vp.pan && !s.vp.cycles {
                 let hit = gpu.pick(s.vp.packet,s.vp.rig,(x-left)/iw,(y-top)/ih)
                 choose_object(mut s,hit)
-                s.tab = 0
+                if s.tab < 4 { s.tab = 0 }
                 return true
             }
         }
@@ -291,6 +290,11 @@ fn adopt_scene(mut s: Studio, move p: engine.Packet, lint: std.json.Value) {
     s.vp.dirty = true
     lint_report(mut s,lint)
     let name = if s.vp.packet.objects.contains(s.object) { s.object.clone() } else { "" }
+    if name == "" && s.object != "" {
+        for node in s.vp.tree.nodes {
+            if node.kind != "GROUP" && node.name == s.object { name = s.object.clone(); break }
+        }
+    }
     choose_object(mut s,name)
     s.event = "scene_delta"
     s.status = ""
@@ -320,16 +324,24 @@ fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut
     if !live_view(s) { return false }
     let changed = watch_scene(mut s,mut link,mut gpu)
     if poll_frame(mut s,mut link) { changed = true }
-    if ((!s.vp.time.playing && !s.vp.time.dragging && link.seek.raw < 0) || link.cameras.raw >= 0) && poll_cameras(mut s,mut link) { changed = true }
+    if poll_extensions(mut s,mut link) { changed = true }
     if poll_preview(mut s,mut link,mut sh) { changed = true }
     if poll_lint(mut s,mut link,gpu) { changed = true }
+    let moving = s.vp.time.playing || s.vp.time.dragging
+    let fast = moving || s.vp.time.pending || s.vp.time.waiting
+    if fast != s.vp.rig.fast {
+        s.vp.rig.fast = fast
+        s.vp.dirty = true
+    }
     if s.vp.dirty && s.vp.version > 0 {
         let w = s.vp.pixel_w
         let h = s.vp.pixel_h
+        let begin = if link.measure { std.sys.Clock.now() } else { 0u64 }
         if present_scene(s,mut gpu,mut sh,w,h) {
+            if link.measure { link.draw_ns += std.sys.Clock.now()-begin }
             s.vp.presented += 1
             s.vp.surface = ViewportSurface { image: ui.ImageId.external(SCENE_SLOT), aspect: w.to_f32()/h.to_f32() }
-            if s.event == "" { s.event = "camera_pose" }
+            if s.event == "" && !moving { s.event = "camera_pose" }
         } else { s.status = "3D frame failed" }
         s.vp.dirty = false
         changed = true

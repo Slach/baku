@@ -77,16 +77,23 @@ project inventory on Linux and macOS.
   from the Edit playhead. When metadata is unavailable it starts at 1–250,
   24 fps. Playback can skip intermediate frames while the daemon evaluates
   geometry. Only one seek is in flight; later input replaces the pending seek.
-  Local seeks use the native daemon socket and a fixed `script.run` call to
-  `C.scene.frame_set` with a numeric parameter. The farm watch port is
-  read-only: remote timelines follow the host.
+  Playback wraps at the last frame. Local and paired seeks use
+  `scene.set_frame`. Only an explicit `UNKNOWN_COMMAND` from an older local
+  session enables the compatibility call to `script.run`.
+- A session-local LRU holds up to 512 frames of matrices, bounds, camera
+  poses, colors and mesh-slot references. Large sets also have an instance
+  budget. Scrubbing or looping through these poses is local; rendering a
+  still or applying an edit synchronizes the chosen frame first. Edits,
+  membership changes and disconnects invalidate the cache. During motion,
+  an instanced single pass uses the resident GPU geometry; full occlusion
+  and contact shadows return when the playhead rests.
 - **Outliner**: search the complete session inventory by name or filter
   by type. Expand a collection, parent or name group with its disclosure.
   Search reveals ancestors without changing saved disclosure state. The
   branch uses abbreviated child labels; selection keeps the full name.
   Select a camera to look through it. The tree realizes only the rows near
-  the scroll position. Local inspection includes hidden objects, helpers
-  and non-mesh types; peers show the inventory available on their stream.
+  the scroll position. The watch inventory includes hidden objects, helpers
+  and non-mesh types on both direct and paired connections.
 - Drag to orbit, Shift-drag or middle-drag to pan, scroll to dolly. Click
   geometry to select its nearest front face. **F** frames the selection,
   **A** fits the set and **0** resets the orbit. Initial fit uses the active
@@ -106,14 +113,23 @@ project inventory on Linux and macOS.
   highlights local findings. Select an outliner row to follow it in the view.
 - **Render** toggles a still from the session's active camera. Its highlighted
   state ends on another press, a shading change, orbit, pan or dolly.
-- The reader accepts a complete optional `cameras` array of camera records
-  alongside the active `camera`. Without it, local sessions supply lenses
-  and evaluated transforms through read-only `scene.inspect` and
-  `scene.object_inspect` calls. Paired sessions expose the active camera
-  until the watch producer includes that array. The viewer never submits
-  inspection commands to the remote observation port.
+- `cameras` and `outliner` are full replacements when present. Frame and
+  transform patches leave the hierarchy intact. A legacy feed with just
+  `camera` falls back to that camera and the visible mesh inventory.
+- **Extension tabs** come from `ext.list` at connection time. A session
+  with a bound extension project can advertise any number of `baku.panel/1`
+  panels. Open a tab or change the selection to load `ext.panel`. The native
+  inspector draws headings, sliders with units, switches, selects, RGB
+  swatches, action buttons and scalar readouts. A change sends `ext.invoke`
+  with the advertised operation and JSON input. The panel is refreshed
+  after the operation; geometry arrives separately over the existing watch.
+  See [session setup and panel schema](../../SESSION-WATCH.md#session-edits-and-extension-panels)
+  for extension binding, pairing and control grants.
 - Blood connects to the registered session socket below `BAKU_RUNTIME_DIR`
-  (default `~/.baku`) or to `farm/watch.sock` for a paired peer. The
+  (default `~/.baku`) or to `farm/watch.sock` for a paired peer.
+  Remote edits use the distinct `farm/control.sock` capability. If control
+  is denied, the inspector stays usable in read-only mode and playback
+  follows the host. The
   nonblocking reader consumes length-prefixed JSON and binary mesh data,
   validates sizes, indices and BLAKE3 digests, and applies revisions in order.
   Each hash owns one picking mesh and GPU slot for the subscription. Moving
@@ -132,6 +148,11 @@ project inventory on Linux and macOS.
   renderer with `read_pixels` and `upload_external`. A failed take or bind
   migrates the resident mesh bank and redraws on this path. `--rgba` forces
   the fallback for comparison.
+- Use `--playback-bench` on an idle session with at least five frames
+  remaining. It measures five sequential cold seeks and 240 unpaced cached
+  advances, 240 forced redraws, then restores the original frame. The log separates per-pose
+  application time from elapsed UI time and actual draws. Identical geometry
+  reuses the existing texture; UI throughput is not a GPU timing.
 - Add `--orbit-bench` to an interactive session launch for 20 warmup frames
   and 240 timed orbit frames, or `--resize-bench` to change the render
   target size on each frame. Both print the active path, frame interval,

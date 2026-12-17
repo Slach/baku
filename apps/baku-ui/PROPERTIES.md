@@ -130,6 +130,20 @@ Outliner tests search a 2,005-entity inventory, open a result beyond the
 first screen, exercise filtering and disclosure, distinguish entity icons,
 and retain parent links in nested collection metadata.
 
+**P-UI-13** drives discovered tabs and all six panel controls through the
+slab, checks JSON dispatch and stale-selection rejection, and verifies the
+separate broker routes. For the opt-in socket test set `BAKU_RUNTIME_DIR`
+and `BAKU_TEST_PANEL_SESSION` to a disposable test session (local or
+`peer:session`) with two cameras, a mesh, and a first panel whose first slider
+reversibly changes that mesh. The test invokes the slider, checks for a new
+mesh hash on the open watch, resets it, and seeks one frame and back. Set
+`BAKU_TEST_PANEL_INSPECT=1` to require both mutations to be denied instead.
+
+**P-UI-14** verifies frame-only hierarchy stability, LRU eviction, cache
+invalidation, retention of deformed mesh slots, inclusive looping and
+coalescing. A 1,285-instance timing test uses the actual playhead path and
+requires median pose application under one millisecond with zero RPCs.
+
 For a live regression, build the [Metal viewer](README.md#live-scene-on-apple-silicon)
 and observe a disposable session with `--scene-stats` and a separate UI home.
 Add, move and remove a visible object from a second client. Compare inventory,

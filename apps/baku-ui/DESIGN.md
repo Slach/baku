@@ -39,6 +39,14 @@ answer the first. Keep the other two in one 48 pt bar.
   Search reveals matching branches; clearing it restores the user's tree.
   Attach scene context to a conversation silently.
 
+- Extension tabs use the same inspector controls as the studio. Keep
+  numeric values and units beside their sliders, expand choices in place,
+  and pair read-only styling with an explicit access label. The selected
+  tab stays open while the director picks another object.
+- Replaying a known pose should not depend on a network round trip. Keep
+  only the newest outstanding scrub target. Reuse the last surface when
+  nothing visual has changed.
+
 ## Establish a quiet hierarchy
 
 - Use the shared neutral surfaces, ink, spacing and motion tokens. Separate

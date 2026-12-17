@@ -78,7 +78,9 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
     // Benchmark the full orbit loop, including context publication and UI submission.
     let resize = args.contains("--resize-bench")
     let benchmark = args.contains("--orbit-bench") || resize
-    if benchmark && (!s.scene || output != "" || session == "" || !engine.HAS_SCENE) {
+    let playback_bench = args.contains("--playback-bench")
+    let bench = PlaybackBench {}
+    if (benchmark || playback_bench) && (!s.scene || output != "" || session == "" || !engine.HAS_SCENE) {
         std.sys.Stdio.eprintln("Scene benchmark requires an interactive Metal window and --session NAME.")
         return 2
     }
@@ -168,8 +170,8 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
             // Drain an active burst without a window sleep per socket buffer.
             // A paused peer returns to the normal idle cadence after one tick.
             let burst = link.watch.rx.len() > 0 && std.sys.Clock.now()-link.watch.last < 4000000
-            let wait = if burst || (benchmark && s.vp.version > 0) { 0u64 } else if s.vp.held { 1u64 }
-                else if s.playing || s.vp.time.playing || rolling { 4u64 } else { 30u64 }
+            let wait = if burst || (benchmark && s.vp.version > 0) || (playback_bench && bench.warm > 0) { 0u64 } else if s.vp.held || s.vp.time.waiting || s.vp.time.playing || s.vp.time.dragging { 1u64 }
+                else if s.playing || rolling { 4u64 } else { 30u64 }
             sh.poll_window(wait, mut batch, mut w, text)
         }
         let old = s.frame
@@ -178,6 +180,10 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
         for i in 0..n {
             let e = ev.get(i)
             if e.input(w.eph.pointer_x, w.eph.pointer_y) is .Some(input) {
+                // The benchmark owns its entire seek sequence. Ignore input
+                // delivered to the window during the initial scene load.
+                if playback_bench { continue }
+                if parameter_input(mut s,w,input) { w.invalidate(); continue }
                 if search_input(mut s,mut w,input,e,sh) { continue }
                 if chat_input(mut s,mut w,input,e,sh) { continue }
                 let armed = s.armed
@@ -291,6 +297,10 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
             if s.vp.fitted && !s.vp.rig.gate && s.vp.version > 0 { frame_scene(mut s,false) }
         }
         if scroll_tree(mut s,w) { w.invalidate() }
+        if playback_bench {
+            let result = bench.step(mut s.vp,mut link,std.sys.Clock.now())
+            if result != 0 { failed = result < 0; open = false; continue(client) }
+        }
         let before_frame = s.vp.presented
         let orbiting = benchmark && s.vp.version > 0
         let begin = if orbiting { std.sys.Clock.now() } else { 0u64 }
@@ -304,8 +314,21 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
             s.vp.dirty = true
             measured += 1
         }
+        link.measure = playback_bench && bench.warm > 0 && !bench.restore
         if update_scene(mut s,mut link,mut gpu,mut sh) { w.invalidate() }
         if s.event != "" { emit(mut s, home, sh) }
+        // Reserve from the validated panel, including an open option list.
+        if s.tab >= FIRST_EXTENSION && live_view(s) {
+            let page = s.vp.ext.page
+            let options = if s.vp.ext.menu < page.controls.len() { page.controls[s.vp.ext.menu].options.len() } else { 0u64 }
+            let need = 1024+page.sections.len()*8+page.controls.len()*14+options*9+s.vp.ext.tabs.len()*9
+            if need > reserved {
+                reserved = need+512
+                let size = ui.slab.Size { w:w.slab.v.vw,h:w.slab.v.vh }
+                w = ui.slab.Window.open<Msg>(reserved,size.w,size.h)
+                w.prefer(.Instant)
+            }
+        }
         // Envelopes arrive a few cues a turn, so a zoom out never stalls a frame on a hundred WAVs.
         if warm(mut s, 3) { w.invalidate() }
         // The readout's wheels turn on the frame clock and stop asking for frames once they rest.

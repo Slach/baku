@@ -4,22 +4,22 @@ namespace baku
 // sweep never takes ownership of the persistent subscription socket.
 struct SceneLink {
     root: str, watch: Rpc = Rpc {}, preview: Rpc = Rpc {}, lint: Rpc = Rpc {}
-    seek: Rpc = Rpc {}, full: bool = true, fetching_all: bool = false
-    cameras: Rpc = Rpc {}, inventory: std.json.Value = std.json.Value.Null, cameras_at: u64 = 0
+    seek: Rpc = Rpc {}, panels: Rpc = Rpc {}, sent: Query = Query {}
+    cache: FrameCache = FrameCache {}, legacy: bool = false
     state: DeltaState = DeltaState {}, retry_at: u64 = 0, lint_at: u64 = 0
-    trace: bool = false
+    trace: bool = false, measure: bool = false, apply_ns: u64 = 0, draw_ns: u64 = 0
 }
 
 fn SceneLink.close(mut link: SceneLink) needs { std.sys.Net } {
     link.seek.close()
-    link.full = true
-    link.cameras.close()
-    link.inventory = .Null
-    link.cameras_at = 0
+    link.panels.close()
+    link.sent = Query {}
     link.watch.close()
     link.preview.close()
     link.lint.close()
     link.state = DeltaState {}
+    link.cache = FrameCache {}
+    link.legacy = false
     link.watch.rx.clear()
     link.retry_at = 0
     link.lint_at = 0
@@ -34,6 +34,7 @@ fn connect(mut s: Studio, mut link: SceneLink) needs { std.sys.Net } {
         s.findings.clear()
         s.details.clear()
     }
+    if s.tab >= 4 { s.tab = 0 }
     s.vp = SceneView {}
     if !s.scene || !engine.HAS_SCENE || s.live.session == "" { return }
     // Only attaching to a live session replaces the film transport.
@@ -47,6 +48,9 @@ fn disconnect(mut s: Studio, mut link: SceneLink, now: u64) needs { std.sys.Net 
     let why = link.watch.error.clone()
     link.close()
     link.retry_at = now + 1000000000
+    if s.tab >= FIRST_EXTENSION { s.tab = 0 }
+    s.vp.ext = Extensions {}
+    s.vp.read_only = false
     s.vp.time.playing = false
     s.vp.time.pending = false
     s.vp.time.dragging = false
@@ -86,21 +90,12 @@ fn watch_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> b
     if link.trace {
         std.sys.Stdio.eprintln("Scene revision ${link.state.revision}: ${link.watch.offset} header bytes, ${link.watch.size} mesh bytes, ${link.state.meshes.len()} cached")
     }
-    s.vp.time.range(link.watch.header)
-    s.vp.time.observe(link.state.packet.frame)
-    if link.state.revision == 1 || s.vp.packet.objects != link.state.packet.objects ||
-        keys_of(link.watch.header).contains("entities") || keys_of(link.watch.header).contains("cameras") {
-        watch_entities(mut s.vp.tree,link.state.packet,link.watch.header)
-        link.full = true
-    }
+    publish_delta(mut s,mut link,link.watch.header)
     link.watch.advance()
     link.lint.close()
     // Lint shares the daemon scene thread. Run only on explicit request;
     // an automatic sweep would block seeking and animation playback.
     link.lint_at = 0
-    link.cameras_at = if link.full { 1u64 } else { std.sys.Clock.now()+1000000000 }
-    let p = link.state.packet.clone()
-    adopt_scene(mut s,move p,.Null)
     true
 }
 
@@ -108,6 +103,7 @@ fn poll_preview(mut s: Studio, mut link: SceneLink, mut sh: ui.WindowShell) -> b
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
     if !s.vp.cycles { link.preview.close(); return false }
     if s.vp.requested {
+        if s.vp.time.waiting || s.vp.time.pending || link.seek.raw >= 0 { return false }
         s.vp.requested = false
         let _ = link.preview.open(link.root,s.vp.session,"scene.preview")
     } else if link.preview.raw < 0 { return false }
@@ -136,9 +132,6 @@ fn poll_lint(mut s: Studio, mut link: SceneLink, gpu: engine.Monitor) -> bool
         link.lint_at = 1
         s.vp.refresh = false
     }
-    // Both requests share the scene thread. Finish the camera inventory
-    // before starting a potentially long lint sweep.
-    if link.lint.raw < 0 && link.cameras.raw >= 0 { return false }
     if link.lint_at != 0 && std.sys.Clock.now() >= link.lint_at {
         link.lint_at = 0
         let _ = link.lint.open(link.root,s.vp.session,"scene.lint")
