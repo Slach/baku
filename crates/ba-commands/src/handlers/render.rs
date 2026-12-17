@@ -3235,6 +3235,7 @@ pub fn handle_contact_sheet(
     let mut warnings: Vec<String> = Vec::new();
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
+    let fallback_start = denoise::fallbacks();
     #[cfg(feature = "farm")]
     let farm_render = if ctx.config.farm && views.is_none() && isolation.is_none() {
         farm::run_sheet(
@@ -3361,6 +3362,7 @@ pub fn handle_contact_sheet(
 
     let shot_images = match (&shot_plan, &mut shot_render) {
         (Some(plan), Some(sr)) => {
+            sr.check_denoiser(fallback_start, denoise::fallbacks());
             let images = finish_shot_tiles(
                 &mut ctx.state.shot_tiles,
                 plan,
@@ -4528,6 +4530,44 @@ struct ShotRender {
     digest_ms: f64,
     /// Shot cameras with their own digest (edits to them keep other shots' tiles).
     isolated_cameras: Vec<String>,
+}
+
+impl ShotRender {
+    fn check_denoiser(&mut self, before: u64, after: u64) {
+        if before != after {
+            // Block both the immediate inserts and the settled-scene rekey.
+            self.keys.fill(None);
+            self.cache_off = Some("CPU denoising retry".into());
+        }
+    }
+}
+
+#[test]
+fn fallback_tiles_do_not_fill_gpu_keys() {
+    let mut sr = ShotRender {
+        keys: vec![Some(7)],
+        cached: vec![None],
+        missing_frames: vec![1],
+        cache_off: None,
+        digest_ms: 0.,
+        isolated_cameras: vec![],
+    };
+    sr.check_denoiser(0, 1);
+    let mut cache = crate::shots::TileCache::default();
+    let plan = ShotTilePlan {
+        shots: vec![],
+        tiles: vec![ShotTile { shot: 0, frame: 1 }],
+        per_shot: 1,
+    };
+    let image = RgbaImage {
+        width: 1,
+        height: 1,
+        data: vec![1, 2, 3, 255],
+    };
+    let tiles = finish_shot_tiles(&mut cache, &plan, &mut sr, &[1], &[image]).unwrap();
+    assert_eq!(tiles[0].1.data, [1, 2, 3, 255]);
+    assert!(cache.is_empty());
+    assert!(sr.cache_off.is_some());
 }
 
 /// Cache key of every tile of the plan in the scene's current state.

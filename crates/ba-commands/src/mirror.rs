@@ -95,18 +95,34 @@ pub struct Delta {
     frame: Option<Frame>,
 }
 
-/// A nested script already owns the main-thread RNA handle table.
+/// Share the table with nested scripts, render guards and exporters. Starting
+/// another table invalidates the handles their Drop implementations must use.
 pub(crate) fn with_scope<T>(
     f: impl FnOnce() -> Result<T, ba_protocol::CommandError>,
 ) -> Result<T, ba_protocol::CommandError> {
-    if crate::handlers::script::rna_active() {
-        return f();
-    }
-    rna::begin().map_err(crate::handlers::session::map_shim_err)?;
-    let value = f();
-    rna::end();
-    value
+    let _handles = crate::handlers::asset::Handles::acquire().map_err(|error| {
+        ba_protocol::CommandError::new(ba_protocol::ErrorCode::BlenderError, error)
+    })?;
+    f()
 }
+
+#[test]
+fn nested_mirror_scope_preserves_outer_render_handles() {
+    use crate::handlers::asset::{Handles, rna::R};
+    blender_sys::shared_engine(|_| {
+        let _handles = Handles::acquire().unwrap();
+        let render = R::context()
+            .unwrap()
+            .ptr("scene")
+            .unwrap()
+            .ptr("render")
+            .unwrap();
+        let original = render.string("compositor_device").unwrap();
+        with_scope(|| Ok(())).unwrap();
+        assert_eq!(render.string("compositor_device").unwrap(), original);
+    });
+}
+
 // Type IDs live for the lifetime of the RNA registry, unlike handles
 // which are scoped to one run. Never cache a handle, only its descriptor.
 pub(crate) fn descriptor(h: f64) -> Option<std::rc::Rc<Value>> {

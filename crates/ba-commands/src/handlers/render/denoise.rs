@@ -72,6 +72,8 @@ impl Drop for Override {
 
 thread_local! {
     static FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // Timing vectors are drained before the attempt returns, even on error.
+    static EMITTED: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
     static REPLAY_PREFIX: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
@@ -80,6 +82,7 @@ pub(super) fn fallbacks() -> u64 {
 }
 
 pub(super) fn replayed(done: i32) -> bool {
+    EMITTED.set(EMITTED.get().max(done));
     done <= REPLAY_PREFIX.get()
 }
 
@@ -102,6 +105,7 @@ pub(super) fn render<T>(
     };
     // A failed attempt's console diagnostics must not contaminate the CPU retry.
     // Both draws stay inside GPU admission, before any public file is published.
+    EMITTED.set(0);
     let (result, log) = render_console::attempt(&mut draw);
     guard.restore()?;
     if retry(&result, &log, jobs::is_cancelled()) {
@@ -116,7 +120,7 @@ pub(super) fn render<T>(
         if jobs::is_cancelled() {
             return Err(super::cancelled_render());
         }
-        let done = super::FRAME_MARKS.with_borrow(|m| m.len() as i32);
+        let done = EMITTED.get();
         let _replay = Replay(REPLAY_PREFIX.replace(done));
         eprintln!("[baku] GPU denoising unavailable; retrying on CPU");
         let (second, retry_log) = render_console::attempt(&mut draw);
@@ -192,11 +196,24 @@ mod tests {
         assert_eq!(state(), (false, false));
 
         let previous = fallbacks();
-        super::super::FRAME_MARKS.with_borrow_mut(|m| *m = vec![std::time::Instant::now(); 2]);
+
         let mut attempts = Vec::new();
         let result = render(&eng, None, || {
             attempts.push(state());
             if attempts.len() == 1 {
+                for frame in 1..=2 {
+                    unsafe {
+                        super::super::on_timed_frame(
+                            frame,
+                            frame,
+                            4,
+                            frame as f32 / 4.,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                }
+                // Both native drivers consume timing marks before returning.
+                super::super::FRAME_MARKS.with_borrow_mut(Vec::clear);
                 return Err(CommandError::new(
                     ErrorCode::BlenderError,
                     "OIDN error: out of memory",
