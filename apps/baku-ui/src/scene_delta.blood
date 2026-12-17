@@ -6,6 +6,7 @@ struct MeshInfo { bounds: Vec<f32>, count: u64, slot: u64 }
 struct Instance { name: str, hash: str = "", visible: bool = true, world: Vec<f32> = [], color: Vec<f32> = [] }
 
 struct DeltaState {
+    streamed_cameras: bool = false
     revision: u64 = 0, bytes: u64 = 0, meshes: Vec<MeshInfo> = []
     hashes: std.Map<str,u64> = std.Map.new<str,u64>()
     instances: Vec<Instance> = []
@@ -83,7 +84,19 @@ fn instance_delta(mut d: DeltaState, doc: std.json.Value) -> bool {
     if fields.contains("objects") && !(field(doc,"objects") is .List { .. }) { return false }
     if fields.contains("removed") && !(field(doc,"removed") is .List { .. }) { return false }
     if fields.contains("frame") { d.packet.frame = std.num.parse_i64(get(doc,"frame")) ?? 1 }
-    if fields.contains("camera") { camera_delta(mut d.packet,field(doc,"camera")) }
+    if fields.contains("camera") {
+        camera_delta(mut d.packet,field(doc,"camera"))
+        if !d.streamed_cameras && d.packet.cameras.len() <= 1 { active_only(mut d.packet) }
+    }
+    if fields.contains("cameras") {
+        d.streamed_cameras = true
+        d.packet.cameras.clear()
+        for raw in values(field(doc,"cameras")) {
+            let m = world_matrix(field(raw,"matrix_world"))
+            let aspect = decimal_field(raw,"aspect",d.packet.aspect)
+            if camera_record(get(raw,"name"),raw,m,aspect) is .Some(cam) { d.packet.cameras.push(move cam) }
+        }
+    }
     if fields.contains("blend_path") { d.packet.blend = get(doc,"blend_path") }
     for removed in values(field(doc,"removed")) {
         let name = scalar(removed,"")

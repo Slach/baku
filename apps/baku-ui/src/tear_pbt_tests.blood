@@ -1026,3 +1026,114 @@ test "P-UI-9 transforms retain slots and color; removal retains hashes until rec
     state = DeltaState {}
     assert !instance_delta(mut state,parse("${doc}1,\"objects\":[$item]}"))
 }
+
+test "P-UI-10 Open sections and project disclosures never reclassify a hidden file" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.desk.panel = WORKSPACES
+        let manifest = "/shows/room/edit/film/project.json"
+        let scene = "/shows/room/scenes/s1.blend"
+        s.desk.rows = [
+            Destination { kind:"blend",title:"s1.blend",path:scene.clone() },
+            Destination { kind:"film",title:"Room",path:manifest.clone() },
+            Destination { kind:"session",title:"Live",path:"live" },
+            Destination { kind:"blend",title:"prop.blend",path:"/shows/room/assets/prop.blend" },
+            Destination { kind:"film",title:"Insert",path:"/shows/room/insert/project.json" },
+            Destination { kind:"blend",title:"close.blend",path:"/shows/room/insert/close.blend" },
+            Destination { kind:"blend",title:"loose.blend",path:"/shows/room-old/loose.blend" }
+        ]
+        nest_scenes(mut s.desk.rows)
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1180.0,900.0)
+        let sh = ui.slab.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let sessions = "baku.workspace.section.sessions"
+        let projects = "baku.workspace.section.projects"
+        let files = "baku.workspace.section.files"
+        let expand = "baku.workspace.expand.1"
+        let film = "baku.workspace.film.1"
+        let child = "baku.workspace.blend.0"
+        assert centre(w,sessions).y < centre(w,projects).y && centre(w,projects).y < centre(w,files).y
+        assert verify_ax(w,files,"FILES","expanded=true count=1")
+        assert ax_id(w,child).is_none() && !ax_id(w,"baku.workspace.blend.6").is_none()
+        assert press(mut w,mut s,sessions)
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert ax_id(w,"baku.workspace.session.live").is_none()
+        assert press(mut w,mut s,expand)
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert s.desk.request == "" && verify_ax(w,child,"scenes/s1.blend","$scene selected=false")
+        assert centre(w,child).x > centre(w,film).x && centre(w,child).y < centre(w,files).y
+        assert ax_id(w,"baku.workspace.blend.5").is_none()
+        assert check_frame(w,s,true) == ""
+        assert press(mut w,mut s,files)
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert ax_id(w,"baku.workspace.blend.6").is_none() && !ax_id(w,child).is_none()
+        assert press(mut w,mut s,projects)
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert ax_id(w,film).is_none() && ax_id(w,child).is_none()
+        assert press(mut w,mut s,projects)
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert press(mut w,mut s,child) && s.desk.path == scene && s.desk.request == "asset"
+        assert press(mut w,mut s,expand)
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert ax_id(w,child).is_none()
+        assert press(mut w,mut s,film) && s.desk.path == manifest
+        let _ = try s.desk.rows.pop()
+        w.invalidate()
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert ax_id(w,files).is_none()
+    }
+}
+
+test "P-UI-10 Camera dropdown, single camera and Render gestures keep the orbit" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.scene = true
+        s.live.session = "studio"
+        s.vp = SceneView { session:"studio",version:1 }
+        s.vp.surface = ViewportSurface { image:ui.ImageId.external(ui.ExternalSlot { raw:2 }),aspect:1.5 }
+        let a = "{\"name\":\"Wide\",\"lens_mm\":26,\"aspect\":1.5,\"matrix_world\":[1,0,0,0,0,1,0,0,0,0,1,0,1,2,3,1]}"
+        let b = "{\"name\":\"Detail\",\"lens_mm\":85,\"aspect\":2,\"matrix_world\":[1,0,0,0,0,1,0,0,0,0,1,0,9,8,7,1]}"
+        let d = DeltaState {}
+        assert instance_delta(mut d,parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":1,\"camera\":$a,\"cameras\":[$a,$b]}"))
+        s.vp.packet = d.packet.clone()
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project),900.0,800.0)
+        w.prefer(.Instant)
+        let sh = ui.slab.FakeShell {}
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert press(mut w,mut s,"baku.viewport.gate")
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let pill = centre(w,"baku.viewport.gate")
+        let free = centre(w,"baku.viewport.camera.0")
+        assert free.y > pill.y && free.y < pill.y+64.0 && std.f32.abs(free.x-pill.x) < free.w/2.0
+        assert verify_ax(w,"baku.viewport.camera.2","Detail · 85 mm","selected=false")
+        assert check_frame(w,s,true) == ""
+        assert press(mut w,mut s,"baku.viewport.camera.2")
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert s.vp.rig.gate && !s.vp.menu && s.vp.rig.aspect(s.vp.packet) == 2.0
+        let cam = s.vp.rig.current(s.vp.packet)
+        assert cam.name == "Detail" && cam.pose[0] == 9.0 && cam.pose[1] == 7.0 && cam.pose[2] == -8.0
+        assert s.vp.packet.camera == "Wide"
+        assert press(mut w,mut s,"baku.viewport.gate")
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert press(mut w,mut s,"baku.viewport.camera.0") && !s.vp.rig.gate
+        active_only(mut s.vp.packet)
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert press(mut w,mut s,"baku.viewport.gate") && s.vp.rig.gate && !s.vp.menu
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert press(mut w,mut s,"baku.viewport.gate") && !s.vp.rig.gate
+        assert press(mut w,mut s,"baku.viewport.cycles")
+        s.vp.preview = ViewportSurface { image:ui.ImageId.external(ui.ExternalSlot { raw:3 }),aspect:1.5 }
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert verify_ax(w,"baku.viewport.cycles","Render","selected=true camera=Wide")
+        let gpu = engine.Monitor {}
+        let _ = scene_input(mut s,gpu,w,.Down { x:300.0,y:350.0 },0,900.0,800.0)
+        assert scene_input(mut s,gpu,w,.Move { x:320.0,y:365.0 },0,900.0,800.0)
+        assert !s.vp.cycles && !s.vp.requested && s.vp.preview.image.is_none()
+        for i in 0..4u64 {
+            scene_action(mut s,"cycles")
+            let _ = ui.slab.App.on(mut s,Msg.Shade { i })
+            assert !s.vp.cycles && s.vp.shading == i
+        }
+    }
+}

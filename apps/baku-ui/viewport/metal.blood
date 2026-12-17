@@ -30,16 +30,34 @@ pub fn Rig.drag(mut c: Rig, dx: f32, dy: f32, pan: bool) {
 fn triple(a: Vec<f32>, i: u64) -> Vec3 { vec3(a[i], a[i+1], a[i+2]) }
 
 fn Rig.resolved(c: Rig, p: Packet, w: f32, h: f32) -> Option<ResolvedView> {
-    if c.gate && p.pose.len() == 12 {
-        let a = p.pose
+    if c.gate {
+        let cam = c.current(p)
+        let a = cam.pose
+        if a.len() != 12 { return .None }
         let .Some(basis) = CameraPose.look_at(triple(a,0), triple(a,3), triple(a,6), 0.0) else { return .None }
-        return resolve_view(basis, Lens { fov_y: a[9], near: a[10], far: a[11] }, Viewport { width: w, height: h })
+        let lens = Lens { fov_y:a[9],near:a[10],far:a[11] }
+        let .Some(v) = resolve_view(basis,lens,Viewport { width:w,height:h }) else { return .None }
+        let projection = Mat4.perspective(lens.fov_y,cam.aspect,lens.near,lens.far)
+        if cam.ortho > 0.0 {
+            projection = Mat4.identity()
+            projection.m[0] = 2.0/(cam.ortho*cam.aspect)
+            projection.m[5] = 2.0/cam.ortho
+            projection.m[10] = 1.0/(lens.near-lens.far)
+            projection.m[12] = -cam.shift_x
+            projection.m[13] = -cam.shift_y
+            projection.m[14] = lens.near/(lens.near-lens.far)
+        } else {
+            projection.m[8] = cam.shift_x
+            projection.m[9] = cam.shift_y
+        }
+        v.view_proj = projection.mul(v.view)
+        return .Some(v)
     }
     c.orbiter().resolve(w,h)
 }
 
 pub fn Rig.pose(c: Rig, p: Packet) -> Vec<f32> {
-    if c.gate { return p.pose.clone() }
+    if c.gate { return c.current(p).pose.clone() }
     let a = c.orbiter()
     let e = a.eye()
     [e.x,e.y,e.z,c.x,c.y,c.z,0.0,1.0,0.0,c.fov,a.near,a.far]
@@ -152,6 +170,52 @@ pub fn Monitor.mark_triangle(m: Monitor, part: Part, face: u64, mut zones: Vec<f
     }
 }
 
+// Construct in the same camera basis and lens as the look-through view.
+// Only the drawing depth is symbolic; changing it preserves the field angle.
+fn camera_points(cam: SceneCamera, depth: f32) -> Vec<Vec3> {
+    let a = cam.pose
+    if a.len() != 12 { return [] }
+    let .Some(basis) = CameraPose.look_at(triple(a,0),triple(a,3),triple(a,6),0.0) else { return [] }
+    let half = if cam.ortho > 0.0 { cam.ortho*0.5 } else { depth*std.f32.tan(a[9]*0.5) }
+    let x = basis.right.scale(half*cam.aspect)
+    let y = basis.up.scale(half)
+    let mid = basis.eye.add(basis.forward.scale(depth)).add(x.scale(cam.shift_x)).add(y.scale(cam.shift_y))
+    let top = mid.add(y.scale(1.14))
+    let side = basis.right.scale(half*0.33)
+    [basis.eye,mid.sub(x).sub(y),mid.add(x).sub(y),mid.add(x).add(y),mid.sub(x).add(y),
+        top.sub(side),top.add(side),top.add(y.scale(0.46))]
+}
+
+fn camera_line(mut o: Overlay, v: ResolvedView, start: Vec3, end: Vec3, active: bool) {
+    // Clip before perspective division, including when orbit crosses a gizmo.
+    let da = start.sub(v.pose.eye).dot(v.pose.forward)
+    let db = end.sub(v.pose.eye).dot(v.pose.forward)
+    let near = v.lens.near
+    if std.f32.max(da,db) < near || std.f32.min(da,db) > v.lens.far { return }
+    let a = if da < near { start.add(end.sub(start).scale((near-da)/(db-da))) } else { start }
+    let b = if db < near { end.add(start.sub(end).scale((near-db)/(da-db))) } else { end }
+    if v.project(a) is .Some(p) && v.project(b) is .Some(q) {
+        o.line(p.x,p.y,q.x,q.y,2.4,vec4(0.015,0.018,0.025,if active { 0.86 } else { 0.56 }))
+        let ink = if active { vec4(1.0,0.58,0.12,1.0) } else { vec4(0.84,0.9,1.0,0.96) }
+        o.line(p.x,p.y,q.x,q.y,if active { 1.55 } else { 1.0 },ink)
+    }
+}
+
+fn camera_gizmos(mut o: Overlay, v: ResolvedView, p: Packet, c: Rig) {
+    let viewed = if c.gate { c.current(p).name.clone() } else { "" }
+    for cam in p.cameras {
+        if cam.name == viewed { continue }
+        let active = cam.name == p.camera
+        let pt = camera_points(cam,std.f32.max(0.02,c.radius*0.105))
+        if pt.len() != 8 { continue }
+        for i in 0..4u64 {
+            camera_line(mut o,v,pt[0],pt[i+1],active)
+            camera_line(mut o,v,pt[i+1],pt[1+(i+1)%4],active)
+        }
+        for i in 0..3u64 { camera_line(mut o,v,pt[5+i],pt[5+(i+1)%3],active) }
+    }
+}
+
 fn gate_lines(mut o: Overlay, w: f32, h: f32) {
     let ink = vec4(1.0,1.0,1.0,0.46)
     o.frame(w*0.05,h*0.05,w*0.9,h*0.9,1.2,ink)
@@ -193,7 +257,7 @@ fn paint_scene(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flag
     if m.apps.len() == 0 { return false }
     let .Some(v) = c.resolved(p,w.to_f32(),h.to_f32()) else { return false }
     let view = v.to_view(Light { direction: vec3(-0.55,0.84,0.6) }, Fog { color: vec3(0.105,0.12,0.145), density: 0.0 },0.0)
-    if mode != 2 {
+    if mode != 2 && (!c.gate || c.current(p).ortho == 0.0) {
         view.ao = Ao { mode: .Full, radius: c.ao_radius() }
         view.contacts = Contacts { mode: .High }
     }
@@ -213,6 +277,7 @@ fn paint_scene(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flag
     }
     let overlay = Overlay.new()
     overlay.begin(w.to_f32(),h.to_f32())
+    camera_gizmos(mut overlay,v,p,c)
     if c.gate { gate_lines(mut overlay,w.to_f32(),h.to_f32()) }
     if mode == 3 {
         for j in 0..p.zones.len()/6 {
@@ -249,7 +314,7 @@ fn triangle(ray: Ray, a: Vec3, b: Vec3, c: Vec3) -> f32 {
 
 pub fn Monitor.pick(m: Monitor, p: Packet, c: Rig, u: f32, v: f32) -> str {
     let .Some(view) = c.resolved(p, c.aspect(p)*1000.0,1000.0) else { return "" }
-    let ray = view.ray(u*view.viewport.width,v*view.viewport.height)
+    let ray = screen_ray(view.view_proj,u*view.viewport.width,v*view.viewport.height,view.viewport.width,view.viewport.height)
     let nearest = view.lens.far / ray.dir.dot(view.pose.forward)
     let name = ""
     for i in 0..p.parts.len() {
@@ -398,4 +463,22 @@ test "P-UI-8 shot axis excludes parked actors and backdrop from depth and visibi
     assert c.y < -39.0
     c.frame(p,"Floor")
     assert c.radius > 250.0
+}
+
+test "P-UI-10 projected frustum corners agree with the selected camera including roll" {
+    let p = Packet { camera:"Other" }
+    p.cameras.push(SceneCamera { name:"Close",lens:50.0,aspect:2.0,
+        pose:[1.0,3.0,7.0,1.0,3.0,6.0,1.0,0.0,0.0,0.6,0.02,100.0] })
+    let c = Rig { gate:true,choice:1 }
+    let pt = camera_points(p.cameras[0],1.0)
+    assert pt.len() == 8 && pt[0].near(vec3(1.0,3.0,7.0))
+    let .Some(v) = c.resolved(p,1200.0,600.0) else { assert false; return }
+    for i in 0..4u64 {
+        let .Some(q) = v.project(pt[1+i]) else { assert false; return }
+        let x = if i == 1 || i == 2 { 1200.0f32 } else { 0.0f32 }
+        let y = if i < 2 { 600.0f32 } else { 0.0f32 }
+        assert std.f32.abs(q.x-x) < 0.01 && std.f32.abs(q.y-y) < 0.01
+    }
+    let .Some(top) = v.project(pt[7]) else { assert false; return }
+    assert top.y < 0.0 && std.f32.abs(top.x-600.0) < 0.01
 }

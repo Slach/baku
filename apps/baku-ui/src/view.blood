@@ -147,7 +147,8 @@ pub fn workspace(s: Studio, mut v: ui.slab.View<Msg>) {
     v.key(.Char { ch:111 },ui.slab.Mods { cmd:true },.Drawer { panel:WORKSPACES })
     v.key(.Char { ch:107 },ui.slab.Mods { cmd:true },.Drawer { panel:WORKSPACES })
     v.key(.Char { ch:108 },ui.slab.Mods { cmd:true },.Drawer { panel:DIRECTOR })
-    if s.desk.panel != 0 && s.armed == 0 { v.key(.Escape,ui.slab.Mods {},.Drawer { panel:0 }) }
+    if s.vp.menu { v.key(.Escape,ui.slab.Mods {},.View { action:"dismiss" }) }
+    else if s.desk.panel != 0 && s.armed == 0 { v.key(.Escape,ui.slab.Mods {},.Drawer { panel:0 }) }
     if !s.typing {
         v.key(.Space, ui.slab.Mods {}, .Play)
         v.key(.Left, ui.slab.Mods {}, .Back)

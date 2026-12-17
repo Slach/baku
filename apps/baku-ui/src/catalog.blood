@@ -42,6 +42,42 @@ fn list_live(mut out: Catalog, runtime: str, peer: str) needs { SceneSocket, std
     }
 }
 
+// Keep the trailing separator: /set/ must not claim /set-old/. Film
+// metadata in edit/film describes the whole production, including sibling
+// scenes/ and asset directories, not just the timeline directory.
+fn project_prefix(manifest: str) -> str {
+    for suffix in ["/edit/film/project.json","/project.json"] {
+        if manifest.ends_with(suffix) { return manifest[0..manifest.len-suffix.len+1].clone() }
+    }
+    ""
+}
+
+// Resolve ownership after discovery, independent of scan order and UI
+// expansion. A nested project's more specific root wins over its parent.
+fn nest_scenes(mut rows: Vec<Destination>) {
+    let roots: Vec<str> = []
+    let projects: Vec<u64> = []
+    for i in 0..rows.len() {
+        if rows[i].kind != "film" { continue }
+        roots.push(project_prefix(rows[i].path))
+        projects.push(i)
+    }
+    for i in 0..rows.len() {
+        if rows[i].kind != "blend" { continue }
+        let path = rows[i].path.clone()
+        let length = 0u64
+        let owner = ""
+        for j in 0..roots.len() {
+            if roots[j].len > length && path.starts_with(roots[j]) {
+                owner = rows[projects[j]].path.clone()
+                length = roots[j].len
+            }
+        }
+        rows[i].owner = owner
+        if length > 0 { rows[i].title = path[length..path.len].clone() }
+    }
+}
+
 fn add_file(mut out: Catalog, path: str) needs { std.sys.Fs } {
     if out.rows.len() >= 224 || !(std.sys.Fs.exists(path) ?? false) { return }
     for item in out.rows { if item.path == path { return } }
@@ -110,10 +146,18 @@ fn open_worker(box: str) -> u8 needs { SceneSocket, std.os.Libc, std.sys.Net, st
         list_live(mut out,req.runtime,"")
         for item in values(read("${req.home}/ui-recent.json")) { add_file(mut out,scalar(item,"")) }
         let budget = 4096u64
+        let scanned: Vec<str> = []
         for roots in req.roots {
             for root in roots.split(":") {
                 if root != "" {
                     let dir = std.sys.Fs.resolve(root) ?? ""
+                    if dir.ends_with("/edit/film") && (std.sys.Fs.exists("$dir/project.json") ?? false) {
+                        add_file(mut out,"$dir/project.json")
+                        let prefix = project_prefix("$dir/project.json")
+                        if prefix.len > 1 { dir = prefix[0..prefix.len-1].clone() }
+                    }
+                    if dir == "" || scanned.contains(dir) { continue }
+                    scanned.push(dir.clone())
                     scan(mut out,dir,0,mut budget)
                 }
             }

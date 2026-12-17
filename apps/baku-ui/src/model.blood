@@ -4,8 +4,8 @@ namespace baku
 pub enum Msg {
     Attach { id: str }, SecretEdit { change: ui.FieldChange }, UserEdit { change: ui.FieldChange }, AbortTurn
     Connection { action: str }, ServerEdit { change: ui.FieldChange }, ThreadEdit { change: ui.FieldChange }
-    Drawer { panel: u64 }, Destination { kind: str, path: str }, Prompt { change: ui.FieldChange }, Send
-    View { action: str }, Shade { i: u64 }
+    Drawer { panel: u64 }, Disclosure { key: str }, Destination { kind: str, path: str }, Prompt { change: ui.FieldChange }, Send
+    View { action: str }, CameraView { name: str }, Shade { i: u64 }
     Play, Previous, Next, Back, Forward, In, Out, Fit, Ruler, Flag, Copy, Build, Cancel, Disarm, Lint, Analyze
     Confirm { deadline: u64 }, Compare, Reviewed, Reveal, Changes
     Mode { scene: bool }, Tab { i: u64 }, ClipAt { i: u64 }, StemAt { i: u64 }, Pick { i: u64 }
@@ -145,9 +145,11 @@ impl ui.slab.App<Msg> for Studio {
             }
             .ThreadEdit { change } => { let _ = s.chat.resume.apply_change(change) }
             .Drawer { panel } => panel_toggle(mut s,panel)
+            .Disclosure { key } => toggle_branch(mut s.desk,key)
             .Destination { kind,path } => choose_workspace(mut s,kind,path)
             .Prompt { change } => { let _ = s.chat.field.apply_change(change) }
             .Send => send_chat(mut s)
+            .CameraView { name } => look_through(mut s,name)
             .View { action } => scene_action(mut s,action)
             .Shade { i } => { if i < 4 { s.vp.shading = i; scene_action(mut s,"shade") } }
             .Play => {

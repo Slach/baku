@@ -1,14 +1,18 @@
 namespace baku
 
-// All three readers are nonblocking and independent. A preview or a lint
+// The readers are nonblocking and independent. A preview or a lint
 // sweep never takes ownership of the persistent subscription socket.
 struct SceneLink {
     root: str, watch: Rpc = Rpc {}, preview: Rpc = Rpc {}, lint: Rpc = Rpc {}
+    cameras: Rpc = Rpc {}, inventory: std.json.Value = std.json.Value.Null, cameras_at: u64 = 0
     state: DeltaState = DeltaState {}, retry_at: u64 = 0, lint_at: u64 = 0
     trace: bool = false
 }
 
 fn SceneLink.close(mut link: SceneLink) needs { std.sys.Net } {
+    link.cameras.close()
+    link.inventory = .Null
+    link.cameras_at = 0
     link.watch.close()
     link.preview.close()
     link.lint.close()
@@ -75,6 +79,7 @@ fn watch_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> b
     link.watch.advance()
     link.lint.close()
     link.lint_at = now+1200000000
+    link.cameras_at = if link.state.revision == 1 { 1u64 } else { now+120000000 }
     let p = link.state.packet.clone()
     adopt_scene(mut s,move p,.Null)
     true
@@ -112,6 +117,9 @@ fn poll_lint(mut s: Studio, mut link: SceneLink, gpu: engine.Monitor) -> bool
         link.lint_at = 1
         s.vp.refresh = false
     }
+    // Both requests share the scene thread. Finish the camera inventory
+    // before starting a potentially long lint sweep.
+    if link.lint.raw < 0 && link.cameras.raw >= 0 { return false }
     if link.lint_at != 0 && std.sys.Clock.now() >= link.lint_at {
         link.lint_at = 0
         let _ = link.lint.open(link.root,s.vp.session,"scene.lint")

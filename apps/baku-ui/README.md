@@ -76,16 +76,25 @@ project inventory on Linux and macOS.
   **A** fits the set and **0** resets the orbit. Initial fit uses the active
   perspective camera's viewing direction. Large planar backdrops and actors
   parked outside the shot stay in the scene but do not determine its scale.
-  A manual orbit is preserved through resize. **C** switches between the
-  orbit and the camera gate (36 mm AUTO sensor fit) with safe area and thirds.
+  A manual orbit is preserved through resize. **C** toggles the scene camera.
+  For multiple cameras, use **Camera ▾** to choose a lens or **Free Orbit**.
+  A single camera has a named toggle. The scene camera is amber; each
+  frustum shows the frame and up direction. The current view hides its own
+  frustum. View changes are local and do not edit the session.
 - **Clay** uses studio illumination, full-resolution ambient occlusion and
   high-quality contact shadows. The viewport smooths the visibility masks
   before applying them to the light, leaving material edges sharp.
   **Shaded** reads material base colors. Both wire modes mask out
   triangulation diagonals using the original polygon edge masks. **Lint**
   highlights local findings. Select an outliner row to follow it in the view.
-- **Preview** requests a PNG from the active camera using the session's
-  render engine. **Back to 3D** restores the interactive view.
+- **Render** toggles a still from the session's active camera. Its highlighted
+  state ends on another press, a shading change, orbit, pan or dolly.
+- The reader accepts a complete optional `cameras` array of camera records
+  alongside the active `camera`. Without it, local sessions supply lenses
+  and evaluated transforms through read-only `scene.inspect` and
+  `scene.object_inspect` calls. Paired sessions expose the active camera
+  until the watch producer includes that array. The viewer never submits
+  inspection commands to the remote observation port.
 - Blood connects to the registered session socket below `BAKU_RUNTIME_DIR`
   (default `~/.baku`) or to `farm/watch.sock` for a paired peer. The
   nonblocking reader consumes length-prefixed JSON and binary mesh data,
@@ -122,7 +131,10 @@ project inventory on Linux and macOS.
 ## Workspaces and steering
 
 Click the **BAKU** breadcrumb or press **⌘O / ⌘K** for the left workspace
-sheet. Press Escape or click outside it to dismiss. Choose an existing
+sheet. Press Escape or click outside it to dismiss. Collapse **Live Sessions**,
+**Projects** or **Files** independently. Expand a project with its triangle
+to browse relative scene paths; the project name opens the film. Only
+unowned scenes appear under **Files**. Choose an existing
 session, a `.blend` or a film's `project.json`. **Open file…** invokes the
 macOS chooser. File opens and session discovery run in a worker. The
 switcher checks local and configured remote session registries with

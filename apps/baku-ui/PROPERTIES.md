@@ -112,6 +112,13 @@ checks malformed lengths and indices, applies a transform-only patch,
 clears a camera, removes and restores an instance and rejects stale hashes
 after a new subscription.
 
+**P-UI-10** exercises the actual disclosure and open hit targets, including
+nested projects, a sibling with a common path prefix, section order and
+absence of Files when every scene belongs to a project. It checks the camera
+menu, focal-length labels, one-camera toggle, orbit and shading exits from
+Render. On Metal the projected corners of a rolled camera must land on its
+own frame, with the up marker outside the top edge.
+
 For a live regression, build the [Metal viewer](README.md#live-scene-on-apple-silicon)
 and observe a disposable session with `--scene-stats` and a separate UI home.
 Add, move and remove a visible object from a second client. Compare inventory,

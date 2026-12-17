@@ -9,6 +9,10 @@ answer the first. Keep the other two in one 48 pt bar.
 - The workspace name opens a left sheet immediately below the trigger.
   Director opens on the right. Never send the eye across the canvas to find
   the result of a click. A shortcut opens the same surface as its button.
+- Put live sessions first, projects second, and loose files last. Omit an
+  empty Files group. A triangle changes disclosure, the name opens the
+  document. Show paths relative to the closest containing project, even
+  when the film metadata lives in `edit/film`.
 - Keep the canvas size stable between drawers. A drawer appears complete
   on the next frame. Escape or a press outside dismisses the switcher;
   that press must not also select an object or move the playhead.
@@ -46,6 +50,12 @@ answer the first. Keep the other two in one 48 pt bar.
 - Start and fit on the active camera's viewing axis, framing the on-set
   geometry. Exclude oversized flat backdrops and parked actors from fit,
   not rendering or explicit selection. C shows the authored camera gate.
+- A camera choice changes only the view. Show the full lens list beneath
+  the picker, with Free Orbit first. A single camera is a named toggle.
+  Project wireframe frames, sight lines and up marks from the same axes
+  as the view. Hide the camera we are looking through.
+- Render is a toggle, not a workspace. Its label stays fixed. Shading,
+  orbit, pan and dolly resume live interaction.
 - Scale zoom, depth precision and ambient occlusion to the subject. Preserve
   a hand-composed orbit through edits. In a still frame, broad clay surfaces
   must read as continuous tones, without stippled shadows.

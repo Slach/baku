@@ -1,0 +1,114 @@
+namespace baku
+
+fn decimal_field(j: std.json.Value, key: str, fallback: f32) -> f32 {
+    (std.num.parse_f64(get(j,key)) ?? fallback.to_f64()).to_f32()
+}
+
+fn camera_record(name: str, data: std.json.Value, m: Vec<f32>, aspect: f32) -> Option<engine.SceneCamera> {
+    if name == "" || m.len() != 16 || aspect <= 0.0 { return .None }
+    let ortho = decimal_field(data,"ortho_scale",0.0)
+    let lens = decimal_field(data,"lens_mm",decimal_field(data,"lens",0.0))
+    if lens <= 0.0 && ortho <= 0.0 { return .None }
+    let fit = get(data,"sensor_fit")
+    let vertical = fit == "VERTICAL" || (fit != "HORIZONTAL" && aspect < 1.0)
+    let sensor = if fit == "VERTICAL" { decimal_field(data,"sensor_height",24.0) } else { decimal_field(data,"sensor_width",36.0) }
+    let ratio = if vertical { 1.0f32 } else { aspect }
+    let fov = if ortho > 0.0 { 0.76f32 } else { 2.0*std.f32.atan(sensor/(2.0*lens*ratio)) }
+    let near = std.f32.max(0.0001,decimal_field(data,"clip_start",0.01))
+    let far = std.f32.max(near+0.01,decimal_field(data,"clip_end",1000.0))
+    let pose: Vec<f32> = [m[12],m[13],m[14],m[12]-m[8],m[13]-m[9],m[14]-m[10],m[4],m[5],m[6],fov,near,far]
+    .Some(engine.SceneCamera { name:name.clone(), lens, aspect, pose, ortho:ortho/ratio,
+        shift_x:2.0*decimal_field(data,"shift_x",0.0)*ratio/aspect,
+        shift_y:2.0*decimal_field(data,"shift_y",0.0)*ratio })
+}
+
+fn active_only(mut p: engine.Packet) {
+    p.cameras.clear()
+    if p.pose.len() == 12 {
+        p.cameras.push(engine.SceneCamera { name:p.camera.clone(),lens:p.lens,aspect:p.aspect,pose:p.pose.clone() })
+    }
+}
+
+// object_inspect returns rows, while watch uses packed column-major matrices.
+// Read evaluated axes directly so constraints, parenting and roll survive.
+fn evaluated_matrix(raw: std.json.Value) -> Vec<f32> {
+    let rows = std.json.decode<Vec<Vec<f32>>>(std.json.encode(raw)) ?? []
+    if rows.len() != 4 { return [] }
+    for row in rows { if row.len() != 4 { return [] } }
+    let m: Vec<f32> = []
+    for i in 0..4u64 {
+        m.push(rows[0][i]); m.push(rows[2][i]); m.push(-rows[1][i]); m.push(rows[3][i])
+    }
+    m
+}
+
+fn camera_choice(p: engine.Packet, name: str) -> u64 {
+    for i in 0..p.cameras.len() { if p.cameras[i].name == name { return i+1 } }
+    0
+}
+
+fn rebind_camera(mut vp: SceneView, name: str) {
+    vp.rig.choice = camera_choice(vp.packet,name)
+    if vp.rig.gate && vp.rig.choice == 0 && (name != "" || vp.packet.pose.len() != 12) { vp.rig.gate = false }
+    if vp.packet.cameras.len() < 2 { vp.menu = false }
+}
+
+fn camera_catalog(mut p: engine.Packet, inventory: std.json.Value, transforms: std.json.Value) {
+    let frames = field(transforms,"frames")
+    let frame = frames.at(0) ?? return
+    if get(frame,"frame") != get(inventory,"frame_current") { return }
+    let metadata = values(field(inventory,"objects"))
+    let by_name = std.Map.new<str,u64>()
+    for i in 0..metadata.len() { by_name.insert(get(metadata[i],"name"),i) }
+    let resolution = field(inventory,"resolution")
+    let aspect = if p.camera == "" && nth(resolution,1) > 0 {
+        nth(resolution,0).to_f32()/nth(resolution,1).to_f32()
+    } else { p.aspect }
+    let cameras: Vec<engine.SceneCamera> = []
+    for ob in values(field(frame,"objects")) {
+        let name = get(ob,"name")
+        let i = by_name.get(name) ?? continue
+        let m = evaluated_matrix(field(ob,"matrix_world"))
+        if camera_record(name,field(metadata[i],"data"),m,aspect) is .Some(cam) { cameras.push(move cam) }
+    }
+    if cameras.len() > 0 { p.cameras = move cameras }
+}
+
+// Version one only publishes the active camera. On direct connections
+// supplement it with a pair of read-only requests at snapshot, after edits,
+// or on opening the picker. The farm observation port accepts neither.
+fn poll_cameras(mut s: Studio, mut link: SceneLink) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    if link.state.revision == 0 || link.state.streamed_cameras || machine_of(s.vp.session) != "local" { return false }
+    if s.vp.inspect {
+        s.vp.inspect = false
+        link.cameras_at = 1
+    }
+    if link.cameras.raw < 0 {
+        if link.cameras_at == 0 || std.sys.Clock.now() < link.cameras_at { return false }
+        link.cameras_at = 0
+        link.inventory = .Null
+        if !link.cameras.open(link.root,s.vp.session,"scene.inspect") { return false }
+    }
+    let status = link.cameras.poll()
+    if status == 0 { return false }
+    link.cameras.close()
+    if status < 0 { return false }
+    let doc = field(link.cameras.header,"result")
+    if link.inventory is .Null {
+        let names: Vec<str> = []
+        for ob in values(field(doc,"objects")) { names.push(get(ob,"name")) }
+        if names.len() > 0 {
+            link.inventory = doc
+            let _ = link.cameras.request(link.root,s.vp.session,"scene.object_inspect",names)
+            return false
+        }
+        if !(field(doc,"objects") is .List { .. }) { return false }
+        active_only(mut link.state.packet)
+    } else { camera_catalog(mut link.state.packet,link.inventory,doc) }
+    let name = if s.vp.rig.gate { s.vp.rig.current(s.vp.packet).name.clone() } else { "" }
+    s.vp.packet.cameras = link.state.packet.cameras.clone()
+    rebind_camera(mut s.vp,name)
+    s.vp.dirty = true
+    true
+}

@@ -58,6 +58,7 @@ pub fn context(s: Studio, ts: i64) -> str {
     let objects: Vec<str> = []
     if s.object != "" { objects.push(s.object.clone()) }
     let scene = live_view(s)
+    let cam = if s.vp.cycles { engine.Rig {}.current(s.vp.packet) } else { s.vp.rig.current(s.vp.packet) }
     std.json.encode(Context {
         shading_mode: if scene { shading(s.vp) } else { "" }
         camera_pose: if scene { scene_pose(s.vp) } else { [] }
@@ -68,7 +69,7 @@ pub fn context(s: Studio, ts: i64) -> str {
         revision: s.project.revision, frame: s.frame, total_frames: s.project.total, fps: s.project.fps
         timecode: tc(s.frame, s.project.fps), shot_id: c.shot.clone(), take_id: c.take.clone()
         blend_path: if scene { s.vp.packet.blend.clone() } else { c.blend.clone() }
-        camera: if scene { Camera { name: s.vp.packet.camera.clone(), lens_mm: parse("${s.vp.packet.lens}") } }
+        camera: if scene { Camera { name: cam.name.clone(), lens_mm: parse("${cam.lens}") } }
             else { Camera { name: c.camera.clone(), lens_mm: parse(c.lens) } }
         viewport_mode: mode(s), selected_objects: objects, active_stems: active, retake_flags: s.flags.clone()
         farm: s.live.farm.clone(), clip_id: c.id.clone(), source_frame: if scene { s.vp.packet.frame } else { source_frame(c, s.frame) }

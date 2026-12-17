@@ -5,8 +5,15 @@ namespace engine
 @derive(std.Json, Clone)
 pub struct Part { name: str, color: Vec<f32>, bounds: Vec<f32>, count: u64, slot: u64 = 0, world: Vec<f32> = [] }
 @derive(std.Json, Clone)
+pub struct SceneCamera {
+    name: str, lens: f32, aspect: f32, pose: Vec<f32>
+    ortho: f32 = 0.0, shift_x: f32 = 0.0, shift_y: f32 = 0.0
+}
+
+@derive(std.Json, Clone)
 pub struct Packet {
     parts: Vec<Part> = [], bounds: Vec<f32> = [], objects: Vec<str> = []
+    cameras: Vec<SceneCamera> = []
     camera: str = "", lens: f32 = 0.0, aspect: f32 = 1.5, pose: Vec<f32> = []
     frame: i64 = 1, zones: Vec<f32> = [], blend: str = ""
 }
@@ -15,11 +22,20 @@ pub struct Packet {
 pub struct Rig {
     x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0
     yaw: f32 = 0.46, pitch: f32 = 0.32, distance: f32 = 8.0, radius: f32 = 1.0
-    gate: bool = false, fov: f32 = 0.76, canvas: f32 = 0.0
+    choice: u64 = 0, gate: bool = false, fov: f32 = 0.76, canvas: f32 = 0.0
+}
+
+// Choice zero follows the authored camera; explicit choices are rebound
+// by name when a catalog arrives in a different order.
+pub fn Rig.current(c: Rig, p: Packet) -> SceneCamera {
+    if c.gate && c.choice > 0 && c.choice <= p.cameras.len() { return p.cameras[c.choice-1].clone() }
+    for cam in p.cameras { if cam.name == p.camera { return cam.clone() } }
+    SceneCamera { name:p.camera.clone(), lens:p.lens, aspect:p.aspect, pose:p.pose.clone() }
 }
 
 pub fn Rig.aspect(c: Rig, p: Packet) -> f32 {
-    if c.gate || c.canvas <= 0.0 { p.aspect } else { c.canvas }
+    if c.gate { return c.current(p).aspect }
+    if c.canvas <= 0.0 { p.aspect } else { c.canvas }
 }
 
 pub fn Rig.fit(mut c: Rig, bounds: Vec<f32>, aspect: f32) {

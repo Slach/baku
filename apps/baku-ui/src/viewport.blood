@@ -8,6 +8,7 @@ pub struct SceneView {
     surface: ViewportSurface = ViewportSurface {}, preview: ViewportSurface = ViewportSurface {}
     session: str = ""
     cycles: bool = false, requested: bool = false, refresh: bool = false
+    menu: bool = false, inspect: bool = false
     expanded: bool = false
     held: bool = false, pan: bool = false, moved: bool = false, x: f32 = 0.0, y: f32 = 0.0
 }
@@ -48,8 +49,29 @@ fn choose_object(mut s: Studio, name: str) {
     s.event = "select_object"
 }
 
+fn leave_render(mut vp: SceneView) {
+    vp.cycles = false
+    vp.preview = ViewportSurface {}
+    vp.requested = false
+}
+
+fn look_through(mut s: Studio, name: str) {
+    leave_render(mut s.vp)
+    s.vp.menu = false
+    s.vp.rig.choice = camera_choice(s.vp.packet,name)
+    s.vp.rig.gate = s.vp.rig.choice != 0
+    s.vp.dirty = true
+    s.event = "viewport.gate"
+}
+
 fn scene_action(mut s: Studio, action: str) {
     if action == "findings" { s.vp.expanded = !s.vp.expanded; return }
+    if action == "dismiss" { s.vp.menu = false; return }
+    if action == "picker" {
+        s.vp.inspect = true
+        if s.vp.packet.cameras.len() > 1 { s.vp.menu = !s.vp.menu; return }
+    }
+    s.vp.menu = false
     let cycles = action == "cycles" && !s.vp.cycles
     if cycles && s.vp.packet.camera == "" { s.status = "No active camera"; return }
     s.vp.cycles = cycles
@@ -58,8 +80,10 @@ fn scene_action(mut s: Studio, action: str) {
     s.vp.dirty = true
     s.event = "viewport.$action"
     match action {
-        "gate" => {
-            if s.vp.packet.pose.len() == 12 { s.vp.rig.gate = !s.vp.rig.gate }
+        "picker" | "gate" => {
+            if s.vp.rig.gate { s.vp.rig.gate = false; s.vp.rig.choice = 0 }
+            else if s.vp.packet.cameras.len() == 1 { s.vp.rig.gate = true; s.vp.rig.choice = 1 }
+            else if s.vp.packet.pose.len() == 12 { s.vp.rig.gate = true; s.vp.rig.choice = 0 }
             else { s.status = "No perspective camera" }
         }
         "orbit" => s.vp.rig.drag(0.08,0.0,false)
@@ -91,7 +115,7 @@ fn canvas_rect(w: f32, h: f32, aspect: f32, fit: bool) -> ui.Rect {
 }
 
 fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, input: ui.slab.Input, mods: u32, width: f32, height: f32) -> bool {
-    if !live_view(s) || s.desk.panel == WORKSPACES || s.vp.cycles || s.vp.version == 0 { return false }
+    if !live_view(s) || s.desk.panel == WORKSPACES || s.vp.version == 0 { return false }
     let area = canvas_rect(width-SIDE-s.kit.hair,height-HEADER-s.kit.hair,s.vp.surface.aspect,s.vp.rig.gate)
     let iw = area.w
     let ih = area.h
@@ -99,6 +123,7 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, 
     let top = HEADER+s.kit.hair+area.y
     match input {
         .Down { x,y } => {
+            if s.vp.menu && !over_hud(window,x,y) { s.vp.menu = false; return true }
             s.vp.held = !over_hud(window,x,y) && x >= left && x < left+iw && y >= top && y < top+ih
             s.vp.pan = (mods & 2u32) != 0
             s.vp.moved = false
@@ -110,6 +135,7 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, 
             let dx = x-s.vp.x
             let dy = y-s.vp.y
             if !s.vp.moved && dx*dx + dy*dy < 4.0 { return false }
+            leave_render(mut s.vp)
             s.vp.fitted = false
             s.vp.moved = true
             s.vp.rig.drag(dx/ih,dy/ih,s.vp.pan)
@@ -118,7 +144,7 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, 
         .Up { x,y } => {
             if !s.vp.held { return false }
             s.vp.held = false
-            if !s.vp.moved && !s.vp.pan {
+            if !s.vp.moved && !s.vp.pan && !s.vp.cycles {
                 let hit = gpu.pick(s.vp.packet,s.vp.rig,(x-left)/iw,(y-top)/ih)
                 choose_object(mut s,hit)
                 s.tab = 0
@@ -127,8 +153,9 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, 
         }
         .Cancel => { s.vp.held = false; return false }
         .Wheel { x,y,dy } | .Pan { x,y,dy } => {
-            if over_hud(window,x,y) || x < left || x >= left+iw || y < top || y >= top+ih { return false }
+            if s.vp.menu || over_hud(window,x,y) || x < left || x >= left+iw || y < top || y >= top+ih { return false }
             if dy == 0.0 { return false }
+            leave_render(mut s.vp)
             s.vp.fitted = false
             s.vp.rig.dolly(dy / 40.0)
         }
@@ -139,6 +166,45 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, 
 }
 
 fn switch_shade(i: u64) -> Msg { Msg.Shade { i } }
+
+fn lens_label(cam: engine.SceneCamera) -> str {
+    if cam.ortho > 0.0 { return "Ortho" }
+    "${std.text.fmt_f64_fixed(cam.lens.to_f64(),0)} mm"
+}
+
+fn camera_menu(s: Studio, mut v: ui.slab.View<Msg>) {
+    let n = s.vp.packet.cameras.len()
+    let height = 10.0 + std.num.min(14u64,n+1).to_f32()*30.0
+    v.spacer("drop",.Fill,.Fixed(6.0))
+    let row = v.row("picker",.Fill,.Fixed(height),0.0)
+    v.spacer("push",.Fill,.Fill)
+    let panel = v.col("panel",.Fixed(244.0),.Fill,0.0)
+    v.style(ui.slab.Style { fill_color:.Some(rgb(BASE)),radius:R_MD,border_color:.Some(rgb(mix(BASE,WHITE,0.18))),
+        border_w:s.kit.hair,pad:ui.slab.Insets.all(5.0) })
+    let scroll = v.scroll("cameras",.Fill,.Fill,0.0)
+    let current = s.vp.rig.current(s.vp.packet)
+    for i in 0..n+1 {
+        let name = if i == 0 { "" } else { s.vp.packet.cameras[i-1].name.clone() }
+        let selected = if i == 0 { !s.vp.rig.gate } else { s.vp.rig.gate && current.name == name }
+        let lens = if i == 0 { "" } else { lens_label(s.vp.packet.cameras[i-1]) }
+        let title = if i == 0 { "Free Orbit" } else { "$name · $lens" }
+        let box = v.stack("camera$i",.Fill,.Fixed(30.0))
+        hit(mut v,s.kit,"viewport.camera.$i",title,"selected=$selected",selected,BASE,R_SM,.CameraView { name:name.clone() })
+        let line = v.aligned("line",.Fill,.Fill,6.0,.Center)
+        v.decorative()
+        v.pad(ui.slab.Insets.xy(8.0,0.0))
+        label_at(mut v,"check",if selected { "✓" } else { "" },14.0,18.0,12.0,MEDIUM,TEXT,.Center)
+        word(mut v,"name",if i == 0 { "Free Orbit" } else { header_name(name,18) },12.0,MEDIUM,TEXT)
+        v.spacer("gap",.Fill,.Fill)
+        if lens != "" { word(mut v,"lens",lens,11.5,MONO,MUTED) }
+        v.end(move line)
+        v.end(move box)
+    }
+    v.end(move scroll)
+    v.end(move panel)
+    v.spacer("render",.Fixed(111.0),.Fill)
+    v.end(move row)
+}
 
 fn scene_canvas(s: Studio, mut v: ui.slab.View<Msg>, width: f32, height: f32) {
     let k = s.kit
@@ -164,12 +230,23 @@ fn scene_canvas(s: Studio, mut v: ui.slab.View<Msg>, width: f32, height: f32) {
     v.style(ui.slab.Style { overlay:true,pad:ui.slab.Insets.all(14.0) })
     let row = v.aligned("tools",.Fill,.Fixed(30.0),7.0,.Center)
     let values: Vec<str> = []
-    for i in 0..4u64 { values.push("selected=${s.vp.shading == i}") }
-    segments(mut v,k,"viewport.shading",["clay","shaded_wire","wireframe","lint"],values,["Clay","Shaded","Wire","Lint"],s.vp.shading,if width < 620.0 { 244.0 } else { 292.0 },BASE,switch_shade)
+    for i in 0..4u64 { values.push("selected=${!s.vp.cycles && s.vp.shading == i}") }
+    segments(mut v,k,"viewport.shading",["clay","shaded_wire","wireframe","lint"],values,["Clay","Shaded","Wire","Lint"],if s.vp.cycles { NONE } else { s.vp.shading },if width < 620.0 { 244.0 } else { 292.0 },BASE,switch_shade)
     v.spacer("space",.Fill,.Fill)
-    button(mut v,k,Btn { key:"viewport.gate", label:"Camera", symbol:"video", selected:s.vp.rig.gate, value:"C · gate=${s.vp.rig.gate}", round:true,glass:true },.View { action:"gate" })
-    button(mut v,k,Btn { key:"viewport.cycles", label:if s.vp.cycles { "Back to 3D" } else { "Preview" }, value:"Lighting and material check", symbol:"sparkles",round:true,glass:true },.View { action:"cycles" })
+    let multiple = s.vp.packet.cameras.len() > 1
+    let current = s.vp.rig.current(s.vp.packet)
+    let full = if s.vp.cycles { s.vp.packet.camera.clone() }
+        else if multiple && !s.vp.rig.gate { "Camera" }
+        else if s.vp.packet.cameras.len() == 1 { s.vp.packet.cameras[0].name.clone() }
+        else { first(current.name,"Camera") }
+    let name = header_name(full,if width < 620.0 { 9u64 } else { 20u64 })
+    button(mut v,k,Btn { key:"viewport.gate", label:full.clone(), shown:if multiple { "$name  ▾" } else { name.clone() },
+        symbol:"video", selected:s.vp.rig.gate || s.vp.menu, value:"gate=${s.vp.rig.gate} expanded=${s.vp.menu} cameras=${s.vp.packet.cameras.len()}",
+        round:true,glass:true },.View { action:"picker" })
+    button(mut v,k,Btn { key:"viewport.cycles",label:"Render",value:"selected=${s.vp.cycles} camera=${s.vp.packet.camera}",
+        selected:s.vp.cycles,symbol:"sparkles",round:true,glass:true,width:104.0 },.View { action:"cycles" })
     v.end(move row)
+    if s.vp.menu { camera_menu(s,mut v) }
     v.spacer("clear",.Fill,.Fill)
     if (s.vp.cycles && !preview) || s.status != "" {
         let note = v.aligned("notice",.Hug,.Fixed(26.0),0.0,.Center)
@@ -184,9 +261,10 @@ fn scene_canvas(s: Studio, mut v: ui.slab.View<Msg>, width: f32, height: f32) {
 // Invalidate old lint on a new mesh bank. Evidence arrives separately, keyed by geometry.
 fn adopt_scene(mut s: Studio, move p: engine.Packet, lint: std.json.Value) {
     let first = s.vp.packet.parts.len() == 0
+    let choice = if s.vp.rig.gate && s.vp.rig.choice > 0 { s.vp.rig.current(s.vp.packet).name.clone() } else { "" }
     s.vp.packet = move p
+    rebind_camera(mut s.vp,choice)
     if first { frame_scene(mut s,false) }
-    if s.vp.packet.pose.len() != 12 { s.vp.rig.gate = false }
     s.vp.offline = false
     s.vp.version += 1
     s.vp.dirty = true
@@ -220,6 +298,7 @@ fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock, engine.gpu.Dawn, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost } {
     if !live_view(s) { return false }
     let changed = watch_scene(mut s,mut link,mut gpu)
+    if poll_cameras(mut s,mut link) { changed = true }
     if poll_preview(mut s,mut link,mut sh) { changed = true }
     if poll_lint(mut s,mut link,gpu) { changed = true }
     if s.vp.dirty && s.vp.version > 0 {
