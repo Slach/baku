@@ -180,7 +180,7 @@ impl ui.slab.App<Msg> for Studio {
             .Out => zoom(mut s, false)
             .Fit => { s.span = s.project.total; s.left = 0; s.phase = 0.0; s.event = "zoom" }
             .Ruler => { s.event = "scrub" }
-            .Mode { scene } => { s.playing = false; s.scene = scene; s.tab = 0; s.event = "mode" }
+            .Mode { scene } => { s.scene = scene; s.tab = 0; s.event = "mode" }
             .Tab { i } => { s.tab = i; s.event = "inspector" }
             .ClipAt { i } => { seek(mut s, s.project.clips[i].start); s.event = "select_clip"; s.tab = 0 }
             .StemAt { i } => { s.stem = i; s.tab = 1; s.event = "select_stem" }

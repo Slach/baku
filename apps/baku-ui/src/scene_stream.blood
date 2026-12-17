@@ -36,6 +36,9 @@ fn connect(mut s: Studio, mut link: SceneLink) needs { std.sys.Net } {
     }
     s.vp = SceneView {}
     if !s.scene || !engine.HAS_SCENE || s.live.session == "" { return }
+    // Only attaching to a live session replaces the film transport.
+    // Switching between plate views preserves its playback state.
+    s.playing = false
     s.status = ""
     s.vp.session = s.live.session.clone()
 }
