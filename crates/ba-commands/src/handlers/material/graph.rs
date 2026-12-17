@@ -11,6 +11,8 @@ enum Signal {
 use Signal::{Link, Rgb, Scalar};
 
 struct Graph {
+    verify: bool,
+    connections: usize,
     nodes: R,
     links: R,
     added: Vec<(R, String)>,
@@ -33,7 +35,6 @@ fn output(node: R, name: &str) -> Rna<Signal> {
 
 impl Graph {
     fn node(&mut self, kind: &str, label: &str, col: usize) -> Rna<R> {
-        let node = self.nodes.make("new", &[Arg::Str(kind)])?;
         // Blender would otherwise suffix the new Math/Mix nodes differently
         // on every rebuild, since the previous graph is still present.
         let name = if label.is_empty() {
@@ -45,6 +46,15 @@ impl Graph {
         } else {
             label.to_owned()
         };
+        if self.verify {
+            let node = self.nodes.named(&name)?.ok_or("missing node")?;
+            if node.string("bl_idname")? != kind || node.boolean("mute")? {
+                return Err("modified node".into());
+            }
+            self.added.push((node, name));
+            return Ok(node);
+        }
+        let node = self.nodes.make("new", &[Arg::Str(kind)])?;
         self.added.push((node, name));
         let y = self.rows.entry(col).or_default();
         node.write("location", Arg::Array(&[col as f32 * 300. - 2200., *y]))?;
@@ -59,15 +69,48 @@ impl Graph {
         Ok(node)
     }
 
-    fn feed(&self, dst: R, value: Signal) -> Rna<()> {
-        match value {
-            Link(src) => self.links.exec("new", &[Arg::Ptr(dst), Arg::Ptr(src)]),
-            Scalar(v) => dst.write("default_value", Arg::Num(v.into())),
-            Rgb([r, g, b]) => dst.write("default_value", Arg::Array(&[r, g, b, 1.])),
+    // Replay the same recipe read-only on repeated builds. Node IDs are
+    // serialized by Blender, so recreating an equivalent graph changes its
+    // digest, invalidates cached tiles and can discard editor layout.
+    fn property(&self, dst: R, key: &str, value: Arg<'_>) -> Rna<()> {
+        if !self.verify {
+            return dst.write(key, value);
+        }
+        let matches = match value {
+            Arg::Str(text) => dst.string(key)? == text,
+            Arg::Bool(b) => dst.boolean(key)? == b,
+            Arg::Num(n) => dst.num(key)? == n as f32,
+            Arg::Array(a) => dst.array(key)? == a,
+            Arg::Ptr(p) => dst.ptr(key)?.0 == p.0,
+            _ => false,
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(format!("modified {key}"))
         }
     }
 
-    fn input(&self, node: R, name: &str, value: Signal) -> Rna<()> {
+    fn feed(&mut self, dst: R, value: Signal) -> Rna<()> {
+        match value {
+            Link(src) if self.verify => {
+                let links = dst.links()?;
+                if links.len() != 1
+                    || links[0].ptr("from_socket")?.0 != src.0
+                    || links[0].boolean("is_muted")?
+                {
+                    return Err("modified link".into());
+                }
+                self.connections += 1;
+                Ok(())
+            }
+            Link(src) => self.links.exec("new", &[Arg::Ptr(dst), Arg::Ptr(src)]),
+            Scalar(v) => self.property(dst, "default_value", Arg::Num(v.into())),
+            Rgb([r, g, b]) => self.property(dst, "default_value", Arg::Array(&[r, g, b, 1.])),
+        }
+    }
+
+    fn input(&mut self, node: R, name: &str, value: Signal) -> Rna<()> {
         self.feed(socket(node, "inputs", name)?, value)
     }
 
@@ -85,8 +128,8 @@ impl Graph {
 
     fn math(&mut self, col: usize, op: &str, operands: &[Signal], clamp: bool) -> Rna<Signal> {
         let n = self.node("ShaderNodeMath", "", col)?;
-        n.set_str("operation", op)?;
-        n.set_bool("use_clamp", clamp)?;
+        self.property(n, "operation", Arg::Str(op))?;
+        self.property(n, "use_clamp", Arg::Bool(clamp))?;
         let inputs = n.ptr("inputs")?;
         for (i, &value) in operands.iter().enumerate() {
             self.feed(inputs.at(i)?, value)?;
@@ -99,11 +142,11 @@ impl Graph {
         // Mix exposes multiple sockets with the same name. Use the active
         // FLOAT or RGBA bank, including its matching output.
         let (start, out) = if mode == "FLOAT" {
-            node.set_str("data_type", "FLOAT")?;
+            self.property(node, "data_type", Arg::Str("FLOAT"))?;
             (2, 0)
         } else {
-            node.set_str("data_type", "RGBA")?;
-            node.set_str("blend_type", mode)?;
+            self.property(node, "data_type", Arg::Str("RGBA"))?;
+            self.property(node, "blend_type", Arg::Str(mode))?;
             (6, 2)
         };
         let ins = node.ptr("inputs")?;
@@ -150,7 +193,7 @@ impl Graph {
         let coords = self.node("ShaderNodeTexCoord", "", 1)?;
         let uv = output(coords, "UV")?;
         let scaled = self.node("ShaderNodeVectorMath", "BA World Scale", 2)?;
-        scaled.set_str("operation", "SCALE")?;
+        self.property(scaled, "operation", Arg::Str("SCALE"))?;
         self.input(scaled, "Vector", output(geo, "Position")?)?;
         self.input(scaled, "Scale", frequency)?;
         let world = output(scaled, "Vector")?;
@@ -169,11 +212,11 @@ impl Graph {
                 continue;
             };
             let n = self.node("ShaderNodeTexImage", label, 3)?;
-            n.set_ptr("image", Some(image))?;
+            self.property(n, "image", Arg::Ptr(image))?;
             // Geometry masks are atlas data. Never apply tile scale to them.
             if triplanar && !matches!(key, "curvature" | "ao") {
-                n.set_str("projection", "BOX")?;
-                n.write("projection_blend", Arg::Num(0.25))?;
+                self.property(n, "projection", Arg::Str("BOX"))?;
+                self.property(n, "projection_blend", Arg::Num(0.25))?;
                 self.input(n, "Vector", world)?;
             } else {
                 self.input(n, "Vector", uv)?;
@@ -289,7 +332,7 @@ impl Graph {
         // interpret a blended box-projected RGB vector as a tangent normal.
         let normal = if !triplanar && let Some(&rgb) = maps.get("normal") {
             let node = self.node("ShaderNodeNormalMap", "BA OpenGL Normal", 5)?;
-            node.set_str("space", "TANGENT")?;
+            self.property(node, "space", Arg::Str("TANGENT"))?;
             self.input(node, "Color", rgb)?;
             Some(output(node, "Normal")?)
         } else if let Some(&height) = maps.get("height") {
@@ -312,15 +355,28 @@ impl Graph {
     }
 }
 
-pub(super) fn build(tree: R, spec: &Spec, images: &BTreeMap<String, R>) -> Rna<()> {
+pub(super) fn build(tree: R, spec: &Spec, images: &BTreeMap<String, R>, repeat: bool) -> Rna<()> {
     let nodes = tree.ptr("nodes")?;
     let old = nodes.items()?;
     let mut graph = Graph {
+        verify: repeat,
+        connections: 0,
         nodes,
         links: tree.ptr("links")?,
         added: Vec::new(),
         rows: BTreeMap::new(),
     };
+    if repeat {
+        if let Ok(output) = graph.shader(spec, images)
+            && output.boolean("is_active_output")?
+            && graph.added.len() == old.len()
+            && graph.connections == graph.links.len()?
+        {
+            return Ok(());
+        }
+        graph.verify = false;
+        graph.added.clear();
+    }
     let output = match graph.shader(spec, images) {
         Ok(out) => out,
         Err(err) => {

@@ -228,8 +228,13 @@ pub fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
         material.set_bool("use_nodes", true)?;
         let tree = material.ptr("node_tree")?;
         let old = images::owned(tree)?;
-        graph::build(tree, &spec, &packed)?;
-        material.custom("ba_material_spec", Arg::Str(&params.to_string()))?;
+        let recipe = params.to_string();
+        let repeat = blender_sys::rna::idprop_get(material.0, "ba_material_spec")
+            .is_ok_and(|v| v.tag == blender_sys::rna::STRING && v.text() == recipe);
+        graph::build(tree, &spec, &packed, repeat)?;
+        if !repeat {
+            material.custom("ba_material_spec", Arg::Str(&recipe))?;
+        }
         if let Some(ob) = object {
             if ob.ptr("material_slots")?.len()? == 0 {
                 ob.ptr("data")?

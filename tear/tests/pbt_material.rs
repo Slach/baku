@@ -55,8 +55,16 @@ fn image_roles_survive_repeated_assignments() {
                 first[2],
                 json!(["Non-Color", "Non-Color", "Non-Color", "sRGB"])
             );
+            let digest = s.ok("session.info", json!({"digest":true}))["digest"].take();
+            assert!(digest["scene"].is_string());
             s.ok("material.build", spec.clone());
+            assert_eq!(digest,s.ok("session.info",json!({"digest":true}))["digest"]);
             assert_eq!(first, s.js(probe));
+            // The stored recipe is not sufficient: manually changed controls
+            // must be restored even though no parameter has changed.
+            s.js(r#"D.materials["Finish"].node_tree.nodes["BA Roughness"].outputs[0].default_value=0.1;"#);
+            s.ok("material.build",spec.clone());
+            assert_eq!(s.js(r#"return D.materials["Finish"].node_tree.nodes["BA Roughness"].outputs[0].default_value;"#).as_f64(),Some(-1.));
             let mut bad = spec;
             bad["images"]["normal"] = json!(dir.path().join("absent.png"));
             assert!(s.call("material.build", bad).is_err());
