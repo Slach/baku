@@ -278,7 +278,8 @@ fn physical_liquid_and_secondary_playback() {
     let proof = script(
         r#"
 const bake=ba.fluid.solve({
-    preset:"arterial_blood",optics:{specular:0.43}, resolution:[40,48,40], fps:60,
+    // This preset keeps spray, but disables foam unless requested.
+    preset:"arterial_blood",foam:true,optics:{specular:0.43}, resolution:[40,48,40], fps:60,
     domain_min:[-0.5,-0.6,0],domain_max:[0.5,0.6,1],
     emitters:[{shape:{Sphere:{center:[0,0.25,0.54],radius:0.16}},initial_velocity:[0,-6,0],continuous:false}],
     colliders:[{id:"wall",shape:{Box:{center:[0,-0.12,0.5],half_extents:[0.5,0.05,0.5]}},sticky:true}],
@@ -296,7 +297,18 @@ function check(base) {
                 if(n.bl_idname==="ShaderNodeVolumeAbsorption") volume=n.outputs[0].is_linked;
                 if(n.bl_idname==="ShaderNodeBsdfPrincipled") glass=n.inputs.get("Transmission Weight").default_value>=0.95 && Math.abs(n.inputs.get("IOR").default_value-1.37)<0.001;
             }
-            if(glass && volume && m.node_tree.nodes.get("Material Output").inputs.get("Volume").is_linked) shaded++;
+            const output=m.node_tree.nodes.get("Material Output");
+            if(ob.name.includes(".spray.")) {
+                // V7 drops use a thin lens, with the instance kind driving both
+                // IOR and transmission rather than absorption through a volume.
+                const bsdf=m.node_tree.nodes.get("Principled BSDF");
+                const kind=Array.from(m.node_tree.nodes).find(n=>n.bl_idname==="ShaderNodeAttribute" &&
+                    n.attribute_name==="kind" && n.attribute_type==="INSTANCER");
+                if(!glass || !kind || !kind.outputs[2].is_linked || !bsdf.inputs.get("IOR").is_linked ||
+                    !bsdf.inputs.get("Transmission Weight").is_linked || !output.inputs.get("Surface").is_linked ||
+                    output.inputs.get("Volume").is_linked) throw Error("incorrect spray optics");
+                shaded++;
+            } else if(glass && volume && output.inputs.get("Volume").is_linked) shaded++;
         }
         if(ob.name.includes(".wetting.") && ob.data.attributes.get("wet_mask")) wet++;
         if(ob.name.includes(".spray.")) {
