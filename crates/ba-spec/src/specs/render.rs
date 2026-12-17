@@ -628,15 +628,15 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             examples: vec![
                 CommandExample {
+                    params: json!({"views":[{"label":"Hero","location":[0,-5,2],"target":[0,0,0],"lens":50},{"label":"Top","location":[0,0,6],"target":[0,0,0]}],"preset":"workbench"}),
+                    note: "Two temporary views.".into()
+                },
+                CommandExample {
                     params: json!({"variants":[
                         {"label":"Original","material":"Paint","overrides":{}},
                         {"label":"Gloss","material":"Paint","overrides":{"preset":"glossy","tint":[0.7,0.9,1.0]}}
                     ],"cols":2}),
                     note: "Compare material finishes without keyframes or permanent edits.".into()
-                },
-                CommandExample {
-                    params: json!({"views":[{"label":"Hero","location":[0,-5,2],"target":[0,0,0],"lens":50},{"label":"Top","location":[0,0,6],"target":[0,0,0]}],"preset":"workbench"}),
-                    note: "Custom 3D angles without adding scene cameras.".into()
                 },
                 CommandExample {
                     params: json!({"path": "/tmp/sheet.png", "frames": [1, 24]}),

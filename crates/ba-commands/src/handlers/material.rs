@@ -228,13 +228,7 @@ pub fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
         material.set_bool("use_nodes", true)?;
         let tree = material.ptr("node_tree")?;
         let old = images::owned(tree)?;
-        let recipe = params.to_string();
-        let repeat = blender_sys::rna::idprop_get(material.0, "ba_material_spec")
-            .is_ok_and(|v| v.tag == blender_sys::rna::STRING && v.text() == recipe);
-        graph::build(tree, &spec, &packed, repeat)?;
-        if !repeat {
-            material.custom("ba_material_spec", Arg::Str(&recipe))?;
-        }
+        graph::build(tree, &spec, &packed, previous.is_some())?;
         if let Some(ob) = object {
             if ob.ptr("material_slots")?.len()? == 0 {
                 ob.ptr("data")?
@@ -259,5 +253,6 @@ pub fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
         }
         images::discard_unused(created);
     }
+    crate::eval::mark(ctx.state, crate::eval::Pending::Tagged);
     result.map_err(failed)
 }

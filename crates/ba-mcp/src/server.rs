@@ -28,6 +28,14 @@ pub const SERVER_VERSION: &str = env!("BA_BUILD_VERSION");
 const UNSUPPORTED_VERSION: i64 = -32022;
 const STATELESS_VERSION: &str = "2026-07-28";
 
+static EXEC_COMMANDS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+    ba_spec::specs::all_specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .filter(|name| SpecRegistry::via_exec(name))
+        .collect()
+});
+
 fn unlisted_spec(command: &str) -> Option<CommandSpec> {
     SpecRegistry::via_exec(command)
         .then(|| SpecRegistry::find_command(command))
@@ -700,9 +708,10 @@ impl McpServer {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let spec = unlisted_spec(command).ok_or_else(|| {
-                ProtocolError::invalid_params(
-                    "Expected mesh.sculpt_strokes, texture.project, texture.extract, texture.delight, image.stats, image.diff, export.glb, scene.lint, spatial.clearance or spatial.section",
-                )
+                ProtocolError::invalid_params(format!(
+                    "Expected one of: {}",
+                    EXEC_COMMANDS.join(", ")
+                ))
             })?;
             let mut params = envelope
                 .get("params")
@@ -1170,8 +1179,9 @@ impl McpServer {
             .tools
             .entries()
             .iter()
-            .filter(|entry| !prefix.is_empty() && entry.spec.name.starts_with(prefix))
             .map(|entry| entry.spec.name.as_str())
+            .chain(EXEC_COMMANDS.iter().map(String::as_str))
+            .filter(|name| !prefix.is_empty() && name.starts_with(prefix))
             .collect();
         ClientError::new(
             ErrorCode::UnknownCommand.as_str(),

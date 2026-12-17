@@ -2156,6 +2156,35 @@ fn ba_describe_answers_the_short_form_by_default() {
     assert_eq!(responses[0]["result"]["structuredContent"], short);
 }
 
+#[test]
+fn material_build_and_sheet_variants_are_discoverable() {
+    let mut mcp = raw_registry(FakeClient::ok(json!({})));
+    initialize_legacy(&mut mcp);
+    let responses = roundtrip(
+        &mut mcp,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ba_exec","arguments":{"command":"material","params":{}}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":DESCRIBE_TOOL,"arguments":{"command":"material"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":DESCRIBE_TOOL,"arguments":{"command":"render.contact_sheet"}}}),
+        ],
+    );
+    assert_eq!(responses[0]["error"]["code"], -32602);
+    assert!(
+        responses[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("material.build")
+    );
+    assert!(
+        text_payload(&responses[1])["details"]["suggestions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("material.build"))
+    );
+    let sheet = text_payload(&responses[2]);
+    assert!(sheet["signature"].as_str().unwrap().contains("variants"));
+}
+
 /// ba_describe {"errors": true} lists the error codes, typed by the tool's outputSchema.
 #[test]
 fn ba_describe_lists_error_codes() {

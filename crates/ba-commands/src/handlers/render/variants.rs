@@ -7,6 +7,7 @@ use crate::handlers::asset::{
     shader,
 };
 use ba_protocol::{CommandError, ErrorCode};
+use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
 #[cfg(test)]
@@ -68,18 +69,29 @@ impl Sheet {
         }))
     }
 
-    pub(super) fn apply(&self, index: usize) -> Result<Guard<'_>, CommandError> {
-        let mut guard = Guard { edits: &[] };
-        let edits = &self.tiles[index];
-        for (i, edit) in edits.iter().enumerate() {
-            // Include this socket even if RNA signals an error after writing.
-            guard.edits = &edits[..=i];
-            edit.after.write(edit.socket).map_err(failed)?;
+    pub(super) fn render(
+        &self,
+        eng: &BlenderEngine,
+        mut render_tile: impl FnMut(usize) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
+        let mut changed = false;
+        let result = self
+            .tiles
+            .iter()
+            .enumerate()
+            .try_for_each(|(index, edits)| {
+                changed |= !edits.is_empty();
+                let mut guard = Guard::apply(edits)?;
+                render_tile(index)?;
+                guard.restore()
+            });
+        // Each render evaluates its own inputs, but RNA sync alone leaves the
+        // viewport graph on the last variant. All guards (even on partial
+        // apply or render failure) have restored the originals at this point.
+        if changed {
+            eng.depsgraph_update().map_err(super::map_err)?;
         }
-        if !edits.is_empty() {
-            blender_sys::rna::sync(false);
-        }
-        Ok(guard)
+        result
     }
 }
 
@@ -226,14 +238,27 @@ struct Edit {
     after: Setting,
 }
 
-pub(super) struct Guard<'a> {
+struct Guard<'a> {
     edits: &'a [Edit],
 }
 
-impl Guard<'_> {
+impl<'a> Guard<'a> {
+    fn apply(edits: &'a [Edit]) -> Result<Self, CommandError> {
+        let mut guard = Guard { edits: &[] };
+        for (i, edit) in edits.iter().enumerate() {
+            // Include this socket even if RNA signals an error after writing.
+            guard.edits = &edits[..=i];
+            edit.after.write(edit.socket).map_err(failed)?;
+        }
+        if !edits.is_empty() {
+            blender_sys::rna::sync(false);
+        }
+        Ok(guard)
+    }
+
     // A successful render must not proceed to the next tile or publish the
     // sheet if restoration failed. Attempt every write even after an error.
-    pub(super) fn restore(&mut self) -> Result<(), CommandError> {
+    fn restore(&mut self) -> Result<(), CommandError> {
         if self.edits.is_empty() {
             return Ok(());
         }

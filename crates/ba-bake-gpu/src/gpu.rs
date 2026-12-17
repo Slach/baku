@@ -296,10 +296,7 @@ impl Gpu {
             .enumerate()
             .filter(|(i, v)| **v == *i as u32 + 1)
             .count() as u32;
-        ensure!(
-            metrics.covered > 0,
-            "projection missed every texel; check UVs, transforms and cage distances"
-        );
+        ensure!(metrics.covered > 0, crate::NoCoverage);
         let mut lookup = vec![0; n.div_ceil(8).pow(2) as usize];
         for (i, t) in scene.tiles.iter().enumerate() {
             lookup[*t as usize] = i as u32;

@@ -5,6 +5,58 @@ use ba_protocol::{BaConfig, GpuMode};
 use ba_spec::SpecRegistry;
 
 #[test]
+fn evaluated_shader_is_restored_after_success_and_interrupted_render() {
+    blender_sys::shared_engine(|eng| -> Result<(), String> {
+        eng.file_reset(32, 32, 1, 24).unwrap();
+        eng.op_call_json("MESH_OT_primitive_cube_add", "{}", None)
+            .unwrap();
+        let _handles = Handles::acquire()?;
+        let data = R::data()?;
+        let mat = data.ptr("materials")?.make("new", &[Arg::Str("Finish")])?;
+        mat.set_bool("use_nodes", true)?;
+        let cube = data.ptr("meshes")?.named("Cube")?.unwrap();
+        cube.ptr("materials")?.exec("append", &[Arg::Ptr(mat)])?;
+        blender_sys::rna::sync(false);
+
+        // Fetch the graph only once. evaluated_depsgraph_get after rendering
+        // would flush pending changes itself and mask a stale evaluated ID.
+        let graph = R::context()?.call("evaluated_depsgraph_get", &[])?;
+        let roughness = || -> Result<f32, String> {
+            let evaluated = mat.call("evaluated_get", &[graph])?;
+            assert!(evaluated.boolean("is_evaluated")?);
+            let nodes = evaluated.ptr("node_tree")?.ptr("nodes")?;
+            let bsdf = nodes.named("Principled BSDF")?.unwrap();
+            shader::input(bsdf, "Roughness")
+                .unwrap()
+                .num("default_value")
+        };
+        let original = roughness()?;
+        let sheet = Sheet::prepare(&json!({"variants":[
+            {"label":"Gloss","material":"Finish","overrides":{"roughness":0.125}},
+            {"label":"Matte","material":"Finish","overrides":{"roughness":0.875}}
+        ]}))
+        .unwrap()
+        .unwrap();
+        for interrupt in [false, true] {
+            let result = sheet.render(eng, |i| {
+                // Model the renderer evaluating the shader before it succeeds
+                // or fails, without relying on a particular backend's caches.
+                eng.depsgraph_update().unwrap();
+                assert_eq!(roughness().unwrap(), [0.125, 0.875][i]);
+                if interrupt && i == 1 {
+                    return Err(failed("interrupted".into()));
+                }
+                Ok(())
+            });
+            assert_eq!(result.is_err(), interrupt);
+            assert_eq!(roughness()?, original);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn labelled_tiles_restore_the_original_even_when_the_renderer_fails() {
     blender_sys::shared_engine(|eng| {
         let dir = tempfile::tempdir().unwrap();

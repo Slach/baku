@@ -130,7 +130,7 @@ fn material(px: vec2u) -> Surface {
             let brick = mask8(edge - 160 + grit + sand / 2);
             let clay = vec3i(162, 76, 48) + vec3i(kiln / 3, kiln / 5, kiln / 7);
             s.color = tint(vec3i(176, 169, 150), clay, brick) + vec3i(patina + fine);
-            s.height = 52 + brick / 2 + fine + grit / 8 + kiln / 10;
+            s.height = 52 + brick / 2 + fine + grit / 8 + (kiln * brick) / 2560;
             s.rough = 221 - brick / 8 + fine + mid / 8;
         }
         case 2u, 11u: { // Bitumen with gravel. Water fills hollows first.

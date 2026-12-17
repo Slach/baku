@@ -115,13 +115,14 @@ pub fn signature(spec: &CommandSpec, budget: usize) -> String {
         .enumerate()
         .filter(|(_, name)| !JOB_OPTION_KEYS.contains(&name.as_str()))
         .collect();
-    // A views example cannot also use images or frames. Keep alternate
+    // A views example cannot also use images, frames or variants. Keep alternate
     // sources and the destination visible even in the guide's narrow form.
     let sheet_keys = [
         "path",
         "views",
         "images",
         "frames",
+        "variants",
         "tile_width",
         "tile_height",
         "cols",

@@ -67,7 +67,9 @@ const PATH_TOKENS: &[&str] = &[
 
 fn looks_like_path(name: &str, schema: &Value) -> bool {
     let tokens: BTreeSet<&str> = name.split('_').collect();
-    if name == "images" || PATH_TOKENS.iter().any(|token| tokens.contains(token)) {
+    if (name == "images" && schema["type"] != "object")
+        || PATH_TOKENS.iter().any(|token| tokens.contains(token))
+    {
         return true;
     }
     // A string whose description names a path is one too, whatever its name.
@@ -133,7 +135,7 @@ fn param_schema<'a>(specs: &'a SpecRegistry, cmd: &str, dotted: &str) -> Option<
 #[test]
 fn every_spec_path_parameter_is_in_the_single_expansion_list() {
     let specs = SpecRegistry::load_all();
-    assert_eq!(specs.all().len(), 55, "the 55-command registry");
+    assert_eq!(specs.all().len(), 56, "the 56-command registry");
     let found = path_params(&specs);
 
     for (cmd, param) in &found {
@@ -350,6 +352,17 @@ fn dispatch_expands_home_for_every_path_parameter() {
             json!({"engine":"CYCLES", "samples":1, "reference":probe.tilde("frames/frame.png")})
         );
         assert_eq!(compared["reference"]["width"], 8);
+
+        let path = probe.tilde("frames/frame.png");
+        let built = ok!(
+            "material.build",
+            json!({
+                "name":"PathProbe","images":{
+                    "albedo":path,"normal":path,"roughness":path,"metallic":path,"height":path
+                }
+            })
+        );
+        assert_eq!(built["images"].as_object().unwrap().len(), 5);
 
         // render.contact_sheet: `path` plus every `images` shape, no render at all.
         for n in [1, 2] {

@@ -141,6 +141,7 @@ impl Graph {
         let node = self.node("ShaderNodeMix", "", col)?;
         // Mix exposes multiple sockets with the same name. Use the active
         // FLOAT or RGBA bank, including its matching output.
+        self.property(node, "clamp_factor", Arg::Bool(true))?;
         let (start, out) = if mode == "FLOAT" {
             self.property(node, "data_type", Arg::Str("FLOAT"))?;
             (2, 0)
@@ -183,10 +184,8 @@ impl Graph {
     }
 
     fn shader(&mut self, spec: &Spec, images: &BTreeMap<String, R>) -> Rna<R> {
-        let units = R::context()?
-            .ptr("scene")?
-            .ptr("unit_settings")?
-            .num("scale_length")?;
+        let units =
+            (crate::handlers::asset::unit_scale_cm(R::context()?.ptr("scene")?) / 100.) as f32;
         let scale = self.control("BA Scale", Scalar(spec.scale.unwrap_or(1.)))?;
         let frequency = self.math(1, "DIVIDE", &[Scalar(units), scale], false)?;
         let geo = self.node("ShaderNodeNewGeometry", "", 1)?;
@@ -213,12 +212,15 @@ impl Graph {
             };
             let n = self.node("ShaderNodeTexImage", label, 3)?;
             self.property(n, "image", Arg::Ptr(image))?;
+            self.property(n, "extension", Arg::Str("REPEAT"))?;
+            self.property(n, "interpolation", Arg::Str("Linear"))?;
             // Geometry masks are atlas data. Never apply tile scale to them.
             if triplanar && !matches!(key, "curvature" | "ao") {
                 self.property(n, "projection", Arg::Str("BOX"))?;
                 self.property(n, "projection_blend", Arg::Num(0.25))?;
                 self.input(n, "Vector", world)?;
             } else {
+                self.property(n, "projection", Arg::Str("FLAT"))?;
                 self.input(n, "Vector", uv)?;
             }
             maps.insert(key, output(n, "Color")?);
@@ -325,6 +327,10 @@ impl Graph {
             ("Roughness", rough),
             ("Metallic", metal),
             ("Coat Weight", coat),
+            ("Alpha", Scalar(1.)),
+            ("Emission Strength", Scalar(0.)),
+            ("Transmission Weight", Scalar(0.)),
+            ("IOR", Scalar(1.5)),
         ] {
             self.input(bsdf, name, value)?;
         }
@@ -333,11 +339,14 @@ impl Graph {
         let normal = if !triplanar && let Some(&rgb) = maps.get("normal") {
             let node = self.node("ShaderNodeNormalMap", "BA OpenGL Normal", 5)?;
             self.property(node, "space", Arg::Str("TANGENT"))?;
+            self.property(node, "uv_map", Arg::Str(""))?;
+            self.input(node, "Strength", Scalar(1.))?;
             self.input(node, "Color", rgb)?;
             Some(output(node, "Normal")?)
         } else if let Some(&height) = maps.get("height") {
             let distance = self.math(4, "MULTIPLY", &[scale, Scalar(0.006 / units)], false)?;
             let node = self.node("ShaderNodeBump", "BA Height Bump", 5)?;
+            self.property(node, "invert", Arg::Bool(false))?;
             self.input(node, "Height", height)?;
             self.input(node, "Distance", distance)?;
             self.input(node, "Strength", Scalar(0.55))?;

@@ -150,6 +150,18 @@ pub struct Bake {
     data: Vec<u32>,
 }
 
+/// No projected samples. A material with optional weathering may fall back
+/// to procedural variation on this error, never on a device or I/O failure.
+#[derive(Debug)]
+pub struct NoCoverage;
+
+impl std::fmt::Display for NoCoverage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("projection missed every texel; check UVs, transforms and cage distances")
+    }
+}
+impl std::error::Error for NoCoverage {}
+
 /// No high mesh means self-baking: skip projection but keep visibility rays.
 pub fn bake(
     low: &[Triangle],

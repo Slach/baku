@@ -3206,24 +3206,21 @@ pub fn handle_contact_sheet(
                 .get(index)
                 .map(|name| CameraOverride::through(eng, name))
                 .transpose()?;
-            let variant = variants
-                .as_ref()
-                .map(|sheet| sheet.apply(index))
-                .transpose()?;
             if warmup && index == 0 {
                 let t0 = Instant::now();
                 tiles(&batch[..1])?;
                 warmup_render_ms = Some(ms_since(t0));
             }
             let (images, intervals) = tiles(batch)?;
-            if let Some(mut guard) = variant {
-                guard.restore()?;
-            }
             rendered.extend(images);
             per_frame_times.extend(intervals);
             Ok(())
         };
-        if cameras.is_empty() && views.is_none() && variants.is_none() {
+        if let Some(sheet) = &variants {
+            sheet.render(eng, |index| {
+                render(index, std::slice::from_ref(&render_frames[index]))
+            })?;
+        } else if cameras.is_empty() && views.is_none() {
             render(0, &render_frames)?;
         } else {
             for (index, frame) in render_frames.iter().enumerate() {

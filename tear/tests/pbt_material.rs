@@ -48,7 +48,9 @@ fn image_roles_survive_repeated_assignments() {
                         D.materials.length, D.images.length];
             "#;
             s.ok("material.build", spec.clone());
+            assert!(s.state.eval_pending.is_some());
             let first = s.js(probe);
+            assert!(s.state.eval_pending.is_none());
             assert_eq!(first[0], 1);
             assert_eq!(first[1], "Finish");
             assert_eq!(
@@ -57,14 +59,24 @@ fn image_roles_survive_repeated_assignments() {
             );
             let digest = s.ok("session.info", json!({"digest":true}))["digest"].take();
             assert!(digest["scene"].is_string());
-            s.ok("material.build", spec.clone());
+            let mut equivalent = spec.clone();
+            equivalent["resolution"] = json!(1024);
+            s.ok("material.build", equivalent);
             assert_eq!(digest,s.ok("session.info",json!({"digest":true}))["digest"]);
             assert_eq!(first, s.js(probe));
-            // The stored recipe is not sufficient: manually changed controls
+            // Manually changed controls and image settings
             // must be restored even though no parameter has changed.
             s.js(r#"D.materials["Finish"].node_tree.nodes["BA Roughness"].outputs[0].default_value=0.1;"#);
             s.ok("material.build",spec.clone());
             assert_eq!(s.js(r#"return D.materials["Finish"].node_tree.nodes["BA Roughness"].outputs[0].default_value;"#).as_f64(),Some(-1.));
+            s.js(r#"const n=D.materials["Finish"].node_tree.nodes;
+                n["BA Albedo Map"].projection="BOX";
+                n["BA OpenGL Normal"].inputs["Strength"].default_value=0;
+                n["Principled BSDF"].inputs["Alpha"].default_value=0;"#);
+            s.ok("material.build",spec.clone());
+            assert_eq!(s.js(r#"const n=D.materials["Finish"].node_tree.nodes;
+                return [n["BA Albedo Map"].projection,n["BA OpenGL Normal"].inputs["Strength"].default_value,
+                    n["Principled BSDF"].inputs["Alpha"].default_value];"#),json!(["FLAT",1,1]));
             let mut bad = spec;
             bad["images"]["normal"] = json!(dir.path().join("absent.png"));
             assert!(s.call("material.build", bad).is_err());
@@ -148,4 +160,28 @@ fn periodic_packed_channels() {
         .seed(0xa820)
         .runs(36)
         .check();
+}
+
+#[test]
+fn projection_uses_scene_metres_and_ignores_disabled_units() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            C.scene.unit_settings.scale_length=0.01;
+            C.scene.unit_settings.system="NONE";
+        "#);
+        let spec = json!({"name":"Scale","scale":2.});
+        let probe = r#"
+            const nodes=D.materials["Scale"].node_tree.nodes;
+            const frequency=nodes["BA World Scale"].inputs["Scale"].links[0].from_node;
+            return [frequency.inputs[0].default_value,frequency.inputs[1].links[0].from_node.outputs[0].default_value];
+        "#;
+        s.ok("material.build", spec.clone());
+        assert_eq!(s.js(probe), json!([1, 2]));
+        s.js(r#"C.scene.unit_settings.system="METRIC"; C.scene.unit_settings.scale_length=0.01;"#);
+        s.ok("material.build", spec);
+        let inputs = s.js(probe);
+        assert!((inputs[0].as_f64().unwrap() - 0.01).abs() < 1e-6);
+        assert_eq!(inputs[1], 2);
+    });
 }

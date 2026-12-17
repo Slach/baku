@@ -5,7 +5,7 @@ use serde_json::json;
 pub fn build() -> CommandSpec {
     let unit = json!({"type":"number","minimum":0,"maximum":1});
     let rgb = json!({"type":"array","minItems":3,"maxItems":3,"items":unit});
-    let path = json!({"type":"string","minLength":1});
+    let path = json!({"type":"string","minLength":1,"description":"Image file path; under root in scripts."});
     let layer = json!({
         "type":"object","required":["mask","strength"],"additionalProperties":false,
         "properties":{

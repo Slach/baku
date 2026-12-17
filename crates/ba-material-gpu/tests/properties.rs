@@ -114,3 +114,28 @@ fn water_darkens_and_smooths_the_same_aggregate() {
     assert!(wet[3].iter().any(|&r| r < 30));
     assert!(wet[3].iter().any(|&r| r > 100));
 }
+
+#[test]
+#[ignore = "needs GPU"]
+fn brick_tone_does_not_step_across_a_mortar_joint() {
+    // At 4K the two texels straddling a horizontal mortar centerline
+    // differ by fine aggregate, not by the kiln tone of either brick.
+    let n = 4096;
+    let h = pixels(
+        &generate("brick", n, 123).unwrap().height,
+        n,
+        ColorType::Grayscale,
+        false,
+    );
+    let row = n as usize;
+    for i in 0..16 {
+        let y = i * 256;
+        let prev = if y == 0 { row - 2 } else { y - 1 };
+        for x in (0..row).step_by(128) {
+            let delta: i32 = (x..x + 128)
+                .map(|j| i32::from(h[y * row + j]) - i32::from(h[prev * row + j]))
+                .sum();
+            assert!(delta.abs() < 128 * 4, "joint ({x},{y}): {delta}/128");
+        }
+    }
+}
