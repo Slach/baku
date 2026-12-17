@@ -239,6 +239,11 @@ pub(crate) fn upload(
             return Err(format!("'{name}' must be a mesh in Object mode"));
         }
         let data = ob.ptr("data")?;
+        if data.boolean("is_editmode")? {
+            return Err(format!(
+                "'{name}' has a live edit mesh in another view layer"
+            ));
+        }
         if data.opt("library")?.is_some() || data.opt("override_library")?.is_some() {
             return Err(format!("'{name}' requires a local mesh"));
         }
@@ -378,6 +383,8 @@ pub(super) fn last(
     surfaces: BTreeMap<Layer, Surface>,
     materials: &BTreeMap<Layer, String>,
 ) -> Result<Vec<String>, CommandError> {
+    let mut mode =
+        crate::handlers::asset::ObjectModeGuard::enter(engine, Some(base)).map_err(error)?;
     let _handles = Handles::acquire().map_err(error)?;
     let mut materials = Materials::resolve(seq, materials).map_err(error)?;
     let mut names = vec![];
@@ -402,6 +409,7 @@ pub(super) fn last(
         materials.bind(ob, layer, Some(ob)).map_err(error)?;
         names.push(name);
     }
+    mode.restore().map_err(error)?;
     Ok(names)
 }
 
@@ -474,6 +482,7 @@ pub(super) fn keyed(
     base: &str,
     materials: &BTreeMap<Layer, String>,
 ) -> Result<Vec<String>, CommandError> {
+    let mut mode = crate::handlers::asset::ObjectModeGuard::enter(engine, None).map_err(error)?;
     if seq.frame_end > 1_048_574 || base.len() > 228 {
         return Err(validation(
             "Sequence exceeds Blender frame or name limits",
@@ -580,6 +589,7 @@ pub(super) fn keyed(
             scene.num("frame_subframe").map_err(error)?,
         )
         .map_err(error)?;
+    mode.restore().map_err(error)?;
     Ok(staged.into_iter().map(|(_, name)| name).collect())
 }
 
@@ -644,6 +654,8 @@ pub(super) fn load(
         [lo, hi]
     });
     let decoded = started.elapsed();
+    let mut mode =
+        crate::handlers::asset::ObjectModeGuard::enter(engine, Some(&object)).map_err(error)?;
     let _handles = Handles::acquire().map_err(error)?;
     let mut materials = Materials::resolve(&seq, &materials).map_err(error)?;
     let mixed = layer == Layer::Liquid && seq.mixed;
@@ -659,6 +671,7 @@ pub(super) fn load(
     )
     .map_err(error)?;
     materials.bind(ob, layer, Some(ob)).map_err(error)?;
+    mode.restore().map_err(error)?;
     let elapsed = started.elapsed();
     Ok(json!({
         "object":object, "frame":frame, "layer":layer, "vertices":vertices, "triangles":triangles,

@@ -64,6 +64,13 @@ pub(crate) enum ActorMsg {
         /// queued since, so no job is ever wiped by it.
         scene_replace: bool,
     },
+    /// Authenticated supervisor probe. Only the actor knows whether the
+    /// document is clean, and only while admission is closed is that stable.
+    ParkClean {
+        epoch: u64,
+        target: String,
+        reply: Sender<bool>,
+    },
     /// A job was queued (or a worker woke up); re-check the queue.
     Wake,
 }
@@ -86,6 +93,9 @@ pub(crate) struct Shared {
     /// so a request admitted before the close keeps the park waiting instead of running
     /// beside it.
     park_closed: Mutex<bool>,
+    /// Shutdown may win before commitment, but cannot acknowledge
+    /// deletion after a clean handoff has already won.
+    pub upgrade_committed: Mutex<bool>,
     /// Monotone count of admitted work (see [`Shared::work_sequence`]).
     work_seq: AtomicU64,
     pub streams: Mutex<BTreeMap<u64, Arc<Stream>>>,
@@ -142,6 +152,7 @@ impl Shared {
             in_flight: AtomicUsize::new(0),
             actor_wake: std::sync::OnceLock::new(),
             park_closed: Mutex::new(false),
+            upgrade_committed: Mutex::new(false),
             work_seq: AtomicU64::new(0),
             streams: Mutex::new(BTreeMap::new()),
             next_conn: AtomicU64::new(0),
@@ -672,6 +683,46 @@ fn connection_loop(
             }
             break;
         }
+        // Internal lifecycle request; never dispatchable through script.run.
+        // No shutdown, signal, or queued job cancellation on this path.
+        if req.cmd == "session.park_clean" {
+            let epoch = shared.work_sequence();
+            let (reply, recv) = mpsc::channel();
+            let target = req.params["target"].as_str().unwrap_or_default();
+            let parked = opts.token.is_some()
+                && !target.is_empty()
+                && target != "unknown"
+                && req.params["build"] == build()
+                && req.params["pid"] == std::process::id()
+                && req.params["session"] == shared.session_id
+                && !shared.stopping()
+                && !shared.parking()
+                && shared.in_flight.load(Ordering::SeqCst) == 0
+                && shared.queue.can_park()
+                && tx
+                    .send(ActorMsg::ParkClean {
+                        epoch,
+                        target: target.to_owned(),
+                        reply,
+                    })
+                    .is_ok()
+                && loop {
+                    match recv.recv_timeout(KEEPALIVE_INTERVAL) {
+                        Ok(parked) => break parked,
+                        Err(RecvTimeoutError::Disconnected) => break false,
+                        Err(RecvTimeoutError::Timeout) => {
+                            if write_frame(&mut writer, &keepalive()).is_err() {
+                                break false;
+                            }
+                        }
+                    }
+                };
+            let resp = respond(request_id, Ok(json!({"parked":parked})), started);
+            if write_frame(&mut writer, &resp).is_err() {
+                break;
+            }
+            continue;
+        }
 
         if handlers::watch::scene_write(&req.cmd) == Some(ba_spec::schema::SceneWrite::Never) {
             let mut reply = crate::observe::Reply::new(&writer);
@@ -1083,13 +1134,22 @@ fn control_plane(
             "parking": shared.parking(),
             "running": shared.running_view(),
             "protocol": PROTOCOL_VERSION,
+            "clean_park": {"format":1,"version":env!("BA_BUILD_VERSION"),"commit_time":env!("BA_COMMIT_TIME")},
             "unclaimed": unclaimed,
             "lease_expires_in_s": lease_expires_in_s,
         })),
         ("session.shutdown", _) => {
             // Queued jobs are cancelled when the actor exits; the running one is
             // asked to stop so the daemon does not wait for a long render.
+            let committed = shared
+                .upgrade_committed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *committed {
+                return Some(respond(req.id.clone(), Err(parking_error(shared)), started));
+            }
             shared.stop_requested.store(true, Ordering::SeqCst);
+            drop(committed);
             shared.queue.cancel_running();
             cmd_jobs::stop_all();
             let _ = tx.send(ActorMsg::Wake);
@@ -1791,6 +1851,59 @@ mod tests {
         assert!(!shared.begin_park(), "a queued job still has work to run");
         let _ = shared.queue.cancel(&job.id);
         assert!(shared.begin_park(), "a cancelled job leaves nothing to run");
+    }
+
+    #[test]
+    fn shutdown_cannot_acknowledge_a_closed_upgrade() {
+        let shared = shared();
+        assert!(shared.begin_park());
+        *shared.upgrade_committed.lock().unwrap() = true;
+        let (mut client, _, handle) = connect(&shared);
+        let response = reply(&mut client, Request::new("session.shutdown", json!({})));
+        assert!(!response.ok);
+        assert!(!shared.stopping());
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn clean_upgrade_never_queues_behind_a_job() {
+        let shared = shared();
+        shared.queue.submit(NewJob {
+            cmd: "daemon.selftest".into(),
+            name: None,
+            params: json!({}),
+            kind: JobKind::SelfTest {
+                steps: 1,
+                step_ms: 1,
+            },
+            session_id: "test".into(),
+            total_frames: 1,
+            extensions: None,
+        });
+        let (mut client, server) = ba_protocol::transport::pair().unwrap();
+        let mut opts = options();
+        Arc::make_mut(&mut opts).token = Some("test".into());
+        let (tx, rx) = mpsc::channel();
+        let worker = Arc::clone(&shared);
+        let handle = thread::spawn(move || connection_loop(server, worker, tx, opts));
+        for running in [false, true] {
+            if running {
+                shared.queue.take_next().unwrap();
+            }
+            let mut request = Request::new(
+                "session.park_clean",
+                json!({
+                    "session":"test","build":build(),"target":"next","pid":std::process::id(),
+                }),
+            );
+            request.token = Some("test".into());
+            assert_eq!(reply(&mut client, request).result.unwrap()["parked"], false);
+            assert!(rx.try_recv().is_err());
+            assert!(!shared.stopping() && !shared.parking());
+        }
+        drop(client);
+        handle.join().unwrap();
     }
 
     #[test]

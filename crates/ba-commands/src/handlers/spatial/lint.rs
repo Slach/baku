@@ -765,6 +765,7 @@ fn pair(
 }
 
 pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    crate::eval::flush(ctx.engine, ctx.state)?;
     let mut scan = Scan {
         include_static: params["include_static"] == true,
         save: params["save_baseline"]

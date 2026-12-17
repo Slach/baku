@@ -430,7 +430,9 @@ pub fn serve_with_setup(
         );
     }
     if let Some((_, meta)) = &restore {
-        if meta["build"]["commit"] != env!("BA_BUILD_COMMIT") {
+        if meta["build"]["commit"] != env!("BA_BUILD_COMMIT")
+            && !(meta["dirty"] == false && meta["upgrade_to"] == env!("BA_BUILD_COMMIT"))
+        {
             return Err(
                 "SESSION_RESTORE_FAILED: checkpoint needs the original daemon build".into(),
             );
@@ -475,7 +477,7 @@ pub fn serve_with_setup(
             .ok_or_else(|| retained("missing job records".into()))?
         {
             ba_supervisor::parking::resolve_previews(row, dir, Some(&state.scratch_dir))
-                .map_err(&retained)?;
+                .map_err(retained)?;
         }
         ba_commands::checkpoint::restore(dir, meta, &engine, &mut state)
             .and_then(|()| queue.restore(&meta["job_history"]))
