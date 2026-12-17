@@ -14,6 +14,7 @@ mod extension_cmd;
 mod fluid_cmd;
 mod gpu_cmd;
 mod image;
+mod observe;
 mod output;
 mod registry_cmds;
 mod session;
@@ -96,6 +97,7 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Search(list) => registry_cmds::search(&globals, &list),
         Invocation::Daemon(list) => run_daemon(&globals, &list),
         Invocation::SessionList(list) => run_session_list(&globals, &list),
+        Invocation::Observe(args) => observe::run(&globals, &args),
         Invocation::Extension(list) => extension_cmd::run(&globals, &list),
         Invocation::Fluid(list) => fluid_cmd::run(&globals, &list),
         #[cfg(feature = "farm")]
@@ -428,7 +430,6 @@ fn run_session_list(globals: &Globals, args: &[String]) -> i32 {
     for arg in args {
         match arg.as_str() {
             "--json" => {}
-            // `--json` takes the word after it as its value, so a following --pretty lands here.
             "--pretty" | "-p" => pretty = true,
             other => {
                 let error = CliError::parse(format!("unknown argument '{other}' for session.list"))

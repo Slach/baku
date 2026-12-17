@@ -459,7 +459,7 @@ impl RenderExecutor for Local {
     fn execute(&mut self, task: Task) -> Result<Outcome, CommandError> {
         let mut watch = matches!(
             task.op,
-            Operation::Frame | Operation::Sequence | Operation::Sheet
+            Operation::Frame | Operation::Preview | Operation::Sequence | Operation::Sheet
         )
         .then(|| {
             Watch::new(
@@ -636,7 +636,7 @@ impl Replica {
     /// Freestyle style scripts must never inherit the previous one's permission.
     fn render(&mut self, task: Task) -> Result<Message, CommandError> {
         let op = task.op;
-        let trusted = task.freestyle_scripts_trusted;
+        let trusted = task.freestyle_scripts_trusted && !matches!(op, Operation::Preview);
         let render_op = !matches!(op, Operation::Bake | Operation::BakeImage);
         let result = if !render_op {
             // A bake renders no Freestyle strokes and runs no style module.
@@ -720,9 +720,10 @@ impl Replica {
         }
         self.config = task.config;
         let cmd = match task.op {
-            Operation::Frame => "render.frame",
-            Operation::Sequence => "render.sequence",
-            Operation::Sheet => "render.contact_sheet",
+            Operation::Preview => None,
+            Operation::Frame => Some("render.frame"),
+            Operation::Sequence => Some("render.sequence"),
+            Operation::Sheet => Some("render.contact_sheet"),
             Operation::Bake | Operation::BakeImage => {
                 self.revision = None;
                 let op = if matches!(task.op, Operation::Bake) {
@@ -746,14 +747,27 @@ impl Replica {
         // Only this closed operation set can reach the engine. The worker
         // itself takes the fair render slot and measures its actual VRAM.
         let guard = ba_commands::mirror::RenderState::capture(&self.engine);
-        let result = self.commands.dispatch(
-            cmd,
-            &task.params,
-            &self.engine,
-            &mut self.state,
-            &mut self.config,
-            &self.specs,
-        );
+        let result = if let Some(cmd) = cmd {
+            self.commands.dispatch(
+                cmd,
+                &task.params,
+                &self.engine,
+                &mut self.state,
+                &mut self.config,
+                &self.specs,
+            )
+        } else {
+            // Keep previews inside the same revision fence, even on error.
+            let samples = task.params["samples"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .unwrap_or_default();
+            render::watch_preview(&self.engine, &self.config, samples).map(|png| {
+                json!({
+                    "png":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,png)
+                })
+            })
+        };
         if guard != ba_commands::mirror::RenderState::capture(&self.engine) {
             // A handler failed to put back a render override. The pixels
             // already produced cannot be retried; fence the next revision.
