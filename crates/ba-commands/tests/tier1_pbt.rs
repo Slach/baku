@@ -46,7 +46,7 @@ fn lossless_staged_rgb_and_rgba() {
             let d = tempfile::tempdir().unwrap();
             let path = d.path().join("frame.png");
             std::fs::write(&path, &png).unwrap();
-            ba_frames::compress_staged(&path, [w, h]).unwrap();
+            ba_frames::compress_staged(&path, [w, h], ba_protocol::platform::replace_file).unwrap();
             let got = image::open(path).unwrap().into_rgba8();
             for (a, b) in got.as_raw().chunks_exact(4).zip(bytes.chunks_exact(4)) {
                 assert_eq!(&a[..3], &b[..3]);
@@ -77,7 +77,11 @@ fn cancelled_run_cannot_publish_or_reorder() {
                         &path,
                         encode_png_rgba8(16, 8, &rgba, PngChannels::Rgba).unwrap(),
                     )?;
-                    ba_frames::compress_staged(&path, [16, 8])?;
+                    ba_frames::compress_staged(
+                        &path,
+                        [16, 8],
+                        ba_protocol::platform::replace_file,
+                    )?;
                 }
                 Ok(())
             };

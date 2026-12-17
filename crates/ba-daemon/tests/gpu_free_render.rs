@@ -271,7 +271,7 @@ fn client_scenario(socket: &Path, root: &Path) {
     ok(
         &mut stream,
         "script.run",
-        json!({"code":"C.scene.render.compositor_device='GPU'; C.scene.cycles.use_denoising=true;"}),
+        json!({"code":"C.scene.render.compositor_device='GPU'; C.scene.keyframe_insert('render.compositor_device',{frame:1}); C.scene.cycles.use_denoising=true;"}),
     );
     let bloom = ok(
         &mut stream,

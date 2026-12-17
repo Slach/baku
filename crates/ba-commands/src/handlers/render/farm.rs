@@ -148,13 +148,21 @@ pub fn render_farm_unit(
             "Check free space and permissions in the session scratch directory.",
         )
     })?;
-    let rendered = match recipe.product {
+    let _compositor = super::CpuCompositor::apply(eng, Some("CYCLES"))?;
+    let before = super::denoise::fallbacks();
+    let rendered = super::denoise::render(eng, Some("CYCLES"), || match recipe.product {
         Product::Sequence => render_sequence_unit(eng, recipe, unit.frame, dir),
         Product::Tile => render_tile_unit(eng, recipe, dims, unit.frame),
-    };
+    });
     // One slot per unit: give it back before the next unit queues, never across transfer.
     gpu::release_slot();
     let png = rendered?;
+    if before != super::denoise::fallbacks() {
+        return Err(CommandError::new(
+            ErrorCode::BlenderError,
+            "GPU denoising failed; a CPU retry cannot satisfy this exact farm recipe",
+        ));
+    }
     let Some(used) = effective_device(eng) else {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
@@ -211,6 +219,7 @@ fn render_sequence_unit(
         ],
         dir,
         on_farm_frame,
+        false,
     )?;
     let path = frame_png_path(dir, frame);
     let path = if path.is_file() {

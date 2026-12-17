@@ -23,11 +23,19 @@ fn idat(bytes: &[u8]) -> Result<Range<usize>> {
     anyhow::bail!("missing PNG raster")
 }
 
-pub fn compress_staged(path: &Path, size: [u32; 2]) -> Result<()> {
+pub fn compress_staged(
+    path: &Path,
+    size: [u32; 2],
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
     let data = read_png(path)?;
-    let Some(image) = check_png(&data, size, true, |_| {})? else {
-        // Unusual but valid layouts stay exactly as Blender wrote them.
-        return Ok(());
+    let image = match check_png(&data, size, true, |_| {})? {
+        Some(img) => img,
+        // The general decoder handles ancillary chunks after IDAT.
+        None if data[24] == 8 && matches!(data[25], 2 | 6) && data[28] == 0 => {
+            image::load_from_memory_with_format(&data, image::ImageFormat::Png)?
+        }
+        None => return Ok(()),
     };
     let png = match image {
         image::DynamicImage::ImageRgb8(img) => ba_imaging::encode_png_rgb8(&img),
@@ -51,7 +59,10 @@ pub fn compress_staged(path: &Path, size: [u32; 2]) -> Result<()> {
     file.write_all(compressed)?;
     file.write_all(&data[original.end..])?;
     file.flush()?;
-    file.persist(path)?;
+    file.as_file()
+        .set_permissions(std::fs::metadata(path)?.permissions())?;
+    let source = file.into_temp_path();
+    replace(&source, path)?;
     Ok(())
 }
 
@@ -72,9 +83,16 @@ mod tests {
             let pixel = [12, 54, 82, 150];
             let values = pixel[..color.samples()].repeat(640 * 360);
             enc.write_header()?.write_image_data(&values)?;
+            let end = original.len() - 12;
+            // A valid text chunk after IDAT must stay attached to the frame.
+            let mut chunk = b"tEXtTime\0stamp".to_vec();
+            chunk.extend_from_slice(&crc32fast::hash(&chunk).to_be_bytes());
+            original.splice(end..end, 10u32.to_be_bytes().into_iter().chain(chunk));
             std::fs::write(&path, &original)?;
-            compress_staged(&path, [640, 360])?;
+            let perms = std::fs::metadata(&path)?.permissions();
+            compress_staged(&path, [640, 360], |a, b| std::fs::rename(a, b))?;
             let encoded = std::fs::read(&path)?;
+            assert_eq!(std::fs::metadata(&path)?.permissions(), perms);
             assert!(encoded.len() < original.len());
             let a = idat(&original)?;
             let b = idat(&encoded)?;
@@ -83,7 +101,7 @@ mod tests {
             assert_eq!(image::load_from_memory(&encoded)?.as_bytes(), values);
             original[a.start + 8] ^= 1;
             std::fs::write(&path, &original)?;
-            assert!(compress_staged(&path, [640, 360]).is_err());
+            assert!(compress_staged(&path, [640, 360], |a, b| std::fs::rename(a, b)).is_err());
             assert_eq!(std::fs::read(&path)?, original);
         }
         Ok(())

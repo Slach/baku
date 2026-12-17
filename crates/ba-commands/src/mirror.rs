@@ -760,6 +760,8 @@ impl RenderState {
             "scene.render.use_file_extension",
             "scene.render.use_simplify",
             "scene.render.simplify_subdivision_render",
+            "scene.render.compositor_device",
+            "scene.cycles.denoising_use_gpu",
             "scene.render.use_persistent_data",
             "scene.render.image_settings.file_format",
             "scene.render.image_settings.color_mode",

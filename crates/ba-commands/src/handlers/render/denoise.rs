@@ -70,6 +70,26 @@ impl Drop for Override {
     }
 }
 
+thread_local! {
+    static FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static REPLAY_PREFIX: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn fallbacks() -> u64 {
+    FALLBACKS.get()
+}
+
+pub(super) fn replayed(done: i32) -> bool {
+    done <= REPLAY_PREFIX.get()
+}
+
+struct Replay(i32);
+impl Drop for Replay {
+    fn drop(&mut self) {
+        REPLAY_PREFIX.set(self.0);
+    }
+}
+
 pub(super) fn render<T>(
     eng: &BlenderEngine,
     engine: Option<&str>,
@@ -86,8 +106,33 @@ pub(super) fn render<T>(
     guard.restore()?;
     if retry(&result, &log, jobs::is_cancelled()) {
         drop(result);
-        eprintln!("[baku] GPU denoising ran out of memory; retrying with CPU OpenImageDenoise");
-        return draw();
+        FALLBACKS.set(fallbacks().wrapping_add(1));
+        // Session::last_error suppresses identical errors on a persistent
+        // engine. Never retry against the device that failed allocation.
+        if let Err(e) = eng.gpu_release() {
+            render_console::copy_to_console(&log);
+            return Err(super::map_err(e));
+        }
+        if jobs::is_cancelled() {
+            return Err(super::cancelled_render());
+        }
+        let done = super::FRAME_MARKS.with_borrow(|m| m.len() as i32);
+        let _replay = Replay(REPLAY_PREFIX.replace(done));
+        eprintln!("[baku] GPU denoising unavailable; retrying on CPU");
+        let (second, retry_log) = render_console::attempt(&mut draw);
+        if second.is_err() || render_console::is_out_of_memory(&String::from_utf8_lossy(&retry_log))
+        {
+            render_console::copy_to_console(&log);
+            render_console::copy_to_console(&retry_log);
+            return second.and_then(|_| {
+                Err(CommandError::new(
+                    ErrorCode::BlenderError,
+                    "Out of memory after CPU denoising retry",
+                ))
+            });
+        }
+        render_console::copy_to_console(&retry_log);
+        return second;
     }
     render_console::copy_to_console(&log);
     result
@@ -146,6 +191,8 @@ mod tests {
         };
         assert_eq!(state(), (false, false));
 
+        let previous = fallbacks();
+        super::super::FRAME_MARKS.with_borrow_mut(|m| *m = vec![std::time::Instant::now(); 2]);
         let mut attempts = Vec::new();
         let result = render(&eng, None, || {
             attempts.push(state());
@@ -155,9 +202,12 @@ mod tests {
                     "OIDN error: out of memory",
                 ));
             }
+            assert!(replayed(1) && replayed(2) && !replayed(3));
             Ok(42)
         });
         assert_eq!(result.unwrap(), 42);
+        assert_eq!(fallbacks(), previous + 1);
+        assert!(!replayed(1));
         assert_eq!(attempts, [(true, true), (false, false)]);
         assert_eq!(state(), (false, false));
 
