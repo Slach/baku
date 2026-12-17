@@ -81,7 +81,7 @@ const FAILED_OUT_OF_MEMORY_HINT: &str = "The GPU ran out of memory (details.free
 
 /// A failed render's message names a memory failure (Cycles also says "Error: out of memory"
 /// or "System is out of GPU memory").
-fn is_out_of_memory(text: &str) -> bool {
+pub(super) fn is_out_of_memory(text: &str) -> bool {
     OUT_OF_MEMORY_MARKERS.iter().any(|m| text.contains(m))
         || text.to_ascii_lowercase().contains("out of memory")
 }
@@ -386,14 +386,13 @@ impl Capture {
         Some(capture)
     }
 
-    /// Restore the console, copy the captured text to it (the daemon log) and return it.
-    fn finish(mut self) -> Vec<u8> {
+    /// Restore the console and return the captured text.
+    fn take(mut self) -> Vec<u8> {
         restore(&mut self.saved);
         let mut bytes = Vec::new();
         if self.file.seek(SeekFrom::Start(0)).is_ok() {
             let _ = self.file.read_to_end(&mut bytes);
         }
-        copy_to_console(&bytes);
         bytes
     }
 }
@@ -429,8 +428,8 @@ impl Capture {
         Some(capture)
     }
 
-    /// Restore the console, copy the captured text to it (the daemon log) and return it.
-    fn finish(mut self) -> Vec<u8> {
+    /// Restore the console and return the captured text.
+    fn take(mut self) -> Vec<u8> {
         restore(&mut self.saved);
         let mut bytes = Vec::new();
         if unsafe { libc::lseek64(self.fd, 0, libc::SEEK_SET) } >= 0 {
@@ -449,12 +448,25 @@ impl Capture {
                 bytes.extend_from_slice(&chunk[..read as usize]);
             }
         }
-        copy_to_console(&bytes);
         bytes
     }
 }
 
+/// Keep the initial draw's diagnostics separate until the caller knows whether it
+/// needs a CPU denoise retry. Otherwise an OOM in a discarded draw poisons a valid frame.
+pub(super) fn attempt<T>(draw: impl FnOnce() -> T) -> (T, Vec<u8>) {
+    let capture = Capture::start();
+    let result = draw();
+    (result, capture.map(Capture::take).unwrap_or_default())
+}
+
 impl Capture {
+    fn finish(self) -> Vec<u8> {
+        let bytes = self.take();
+        copy_to_console(&bytes);
+        bytes
+    }
+
     fn position(&self) -> Option<usize> {
         flush_all();
         #[cfg(unix)]
@@ -480,7 +492,7 @@ fn restore(saved: &mut [libc::c_int; 2]) {
 }
 
 /// The captured text goes to the console (the daemon's stderr) unchanged, as Blender wrote it.
-fn copy_to_console(bytes: &[u8]) {
+pub(super) fn copy_to_console(bytes: &[u8]) {
     let mut stderr = std::io::stderr();
     let _ = stderr.write_all(bytes);
     let _ = stderr.flush();

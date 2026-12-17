@@ -24,6 +24,7 @@
 // device) plus pure-Rust imaging; no Python is involved.
 
 mod bloom;
+mod denoise;
 mod isolate;
 pub(super) mod views;
 pub mod window;
@@ -1331,7 +1332,7 @@ fn render_frame_raw(
         png_compression,
         write_still: 1,
     };
-    retry_cold_metal(local_metal(eng, engine), || {
+    denoise::render(eng, engine, || {
         let mut res = BaRenderResult::default();
         let rc = unsafe { blender_sys::ba_render_frame(&opts, &mut res) };
         if rc != blender_sys::BA_OK {
@@ -1998,7 +1999,7 @@ fn render_frame_rgba(
     let temp = TempFile(unique_path(temp_dir, "ba-render"));
     let metal = local_metal(eng, engine);
     let pixels = (percentage == 100).then(|| {
-        retry_cold_metal(metal, || {
+        denoise::render(eng, engine, || {
             eng.render_result_pixels(engine, Some(frame), width, height, samples, simplify_subdiv)
                 .map_err(render_err)
         })
@@ -2011,7 +2012,10 @@ fn render_frame_rgba(
     }
     // A failed Metal render has already had its one eligible retry. A file
     // fallback here would give the same failing kernel another two attempts.
-    if metal && let Some(Err(error)) = pixels {
+    if let Some(Err(error)) = pixels.as_ref()
+        && (metal || render_console::is_out_of_memory(&error.message))
+    {
+        let error = error.clone();
         return Err(error);
     }
     if let Some(Ok((rgba, res))) = pixels
@@ -2078,7 +2082,7 @@ fn render_tiles(
     samples: i32,
     simplify_subdiv: i32,
 ) -> Result<(Vec<RgbaImage>, Vec<f64>), CommandError> {
-    retry_cold_metal(local_metal(eng, engine), || {
+    denoise::render(eng, engine, || {
         render_tiles_cb(
             eng,
             engine,
@@ -5128,7 +5132,7 @@ fn render_sequence(
         let t0 = Instant::now();
         let (res, intervals) = console
             .chunk(run, step, || {
-                retry_cold_metal(local_metal(eng, None), || {
+                denoise::render(eng, None, || {
                     render_sequence_run(
                         eng,
                         run,
