@@ -210,7 +210,7 @@ fn replay(dir: str, actions: Vec<Action>, fault: u64, verbose: bool) -> str need
                 if s.live.job != "" || s.live.workers.len() != 0 { return "stale farm" }
                 w.invalidate()
                 let _ = w.step(s, mut sh, text)
-                if check_frame(w, s, false) != "" || !verify_ax(w, "baku.action.cancel", "Cancel Job", "no job") { return "offline" }
+                if check_frame(w, s, false) != "" || !ax_id(w,"baku.action.cancel").is_none() { return "offline" }
                 s.live.job = "job-42"
             }
             23 => {

@@ -1,4 +1,4 @@
-## Rune app composition (Anomaly Rune / anomaly-rune-ui)
+## Rune app composition
 
 ### Exact tokens
 
@@ -70,7 +70,7 @@ Section labels are NOT uppercase: plain title-case text at `13/530/16`, tracking
 
 ### How to reproduce
 
-- Compose window as `SettingsShell`: left sidebar slot + content panel; `Chrome{full_size_content:true, traffic_lights:Some((25,25))}`; titlebar 48pt with title/actions on text rail (`content_max + 2*card_edge`, pl `gutter`, pr `card_edge`, gap `8`) and scroll-driven hairline (shell.rs:339-381).
+- Compose window as a settings shell: left sidebar slot + content panel; `Chrome{full_size_content:true, traffic_lights:Some((25,25))}`; titlebar 48pt with title/actions on text rail (`content_max + 2*card_edge`, pl `gutter`, pr `card_edge`, gap `8`) and scroll-driven hairline (shell.rs:339-381).
 - Support three shells with identical behaviour: FloatingPanel (recessed ground `bg_deep`, floating panel inset 8, radius 10), FlushHairline (full-bleed, sidebar fill, 0.5pt seam), FloatingSidebar (island inset 8, pad 8, radius 12, two-layer drop shadow) (shell_style.rs:90-103,214-242).
 - Sidebar: default width per density profile, inset per shell, head (app mark `24.0` + name strong + tagline meta, pb 10, gap 10, chrome.rs:58-71), search field, nav list, spacer, foot (rule + label + Appearance/Density switches + version) (chrome.rs:185-215).
 - Use density profiles as the single spacing source: rows `min_h row_h|row_h_described`, `px row_px`, `py row_py` (or `+2` stacked), gaps `8.0`/`row_gap`, leading icon column `icon_lead` with glyph `icon`; cards edge `gutter - row_px` (theme.rs:147-151; settings.rs:264-288).

@@ -18,11 +18,9 @@ under one lead that wrote this page and the code.
   fatigue, dark-UI legibility, audio lanes and meters, and Linear/Raycast/
   Apple craft. Each returned six to nine pitfalls with a source, a verdict for
   an agent-first console (keep, adapt, discard) and a testable rule.
-- **Workers 16–25** read `anomalyco/anomaly-rune-ui` (`5aba313`) and the
-  upstream Blood `pkg/ui` + `pkg/ui_kit` and reported exact tokens
-  with `file:line`. The lead re-read the Rune sources and the OpenCode theme
-  (`rune@aa57d4b`, `themes/opencode/assets/theme.json`) itself; every token
-  below was checked against the file, not taken from a worker.
+- **Workers 16–25** checked the design system, the OpenCode theme and
+  the upstream Blood `pkg/ui` + `pkg/ui_kit`. The lead verified the reported
+  tokens against the original files.
 
 **How far to trust the web findings.** The workers cited 140 distinct URLs.
 All 140 resolve: 119 returned 200, 16 returned 202 (the Blackmagic forum's
@@ -178,7 +176,7 @@ windows are not opened on the machine it was built on.
 ## Rune, token for token
 
 Rune's neutrals, borders and type are OpenCode v2's; its status roles,
-accent, button materials, radii and rims are `anomaly-rune-ui`'s. Rune blends
+accent, button materials, radii and rims come from the shared kit. Rune blends
 authored alphas in sRGB, so each tint is resolved over its ground into one
 opaque colour (`mix`) and renders identically on Metal and wgpu.
 

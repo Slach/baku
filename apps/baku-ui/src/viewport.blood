@@ -2,12 +2,12 @@ namespace baku
 
 pub struct SceneView {
     packet: engine.Packet = engine.Packet {}, rig: engine.Rig = engine.Rig {}
-    offline: bool = false
+    offline: bool = false, fitted: bool = true
     max_width: u64 = 1280, presented: u64 = 0
     shading: u64 = 0, version: u64 = 0, dirty: bool = false
     surface: ViewportSurface = ViewportSurface {}, preview: ViewportSurface = ViewportSurface {}
-    key: str = "", mailbox: str = "", session: str = "", worker: str = "scripts/scene-stream.py"
-    cycles: bool = false, requested: bool = false, token: u64 = 0, refresh: bool = false
+    session: str = ""
+    cycles: bool = false, requested: bool = false, refresh: bool = false
     expanded: bool = false
     held: bool = false, pan: bool = false, moved: bool = false, x: f32 = 0.0, y: f32 = 0.0
 }
@@ -32,6 +32,7 @@ fn scene_pose(vp: SceneView) -> Vec<f32> {
 }
 
 fn frame_scene(mut s: Studio, selected: bool) {
+    s.vp.fitted = !selected || s.object == ""
     s.vp.rig.frame(s.vp.packet,if selected { s.object.clone() } else { "" })
 }
 
@@ -90,7 +91,7 @@ fn canvas_rect(w: f32, h: f32, aspect: f32, fit: bool) -> ui.Rect {
 }
 
 fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, input: ui.slab.Input, mods: u32, width: f32, height: f32) -> bool {
-    if !live_view(s) || s.vp.cycles || s.vp.version == 0 { return false }
+    if !live_view(s) || s.desk.panel == WORKSPACES || s.vp.cycles || s.vp.version == 0 { return false }
     let area = canvas_rect(width-SIDE-s.kit.hair,height-HEADER-s.kit.hair,s.vp.surface.aspect,s.vp.rig.gate)
     let iw = area.w
     let ih = area.h
@@ -109,6 +110,7 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, 
             let dx = x-s.vp.x
             let dy = y-s.vp.y
             if !s.vp.moved && dx*dx + dy*dy < 4.0 { return false }
+            s.vp.fitted = false
             s.vp.moved = true
             s.vp.rig.drag(dx/ih,dy/ih,s.vp.pan)
             s.vp.x = x; s.vp.y = y
@@ -126,6 +128,8 @@ fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, 
         .Cancel => { s.vp.held = false; return false }
         .Wheel { x,y,dy } | .Pan { x,y,dy } => {
             if over_hud(window,x,y) || x < left || x >= left+iw || y < top || y >= top+ih { return false }
+            if dy == 0.0 { return false }
+            s.vp.fitted = false
             s.vp.rig.dolly(dy / 40.0)
         }
         _ => return false
@@ -161,54 +165,20 @@ fn scene_canvas(s: Studio, mut v: ui.slab.View<Msg>, width: f32, height: f32) {
     let row = v.aligned("tools",.Fill,.Fixed(30.0),7.0,.Center)
     let values: Vec<str> = []
     for i in 0..4u64 { values.push("selected=${s.vp.shading == i}") }
-    segments(mut v,k,"viewport.shading",["clay","shaded_wire","wireframe","lint"],values,["Clay","Shaded","Wire","Lint"],s.vp.shading,292.0,BASE,switch_shade)
+    segments(mut v,k,"viewport.shading",["clay","shaded_wire","wireframe","lint"],values,["Clay","Shaded","Wire","Lint"],s.vp.shading,if width < 620.0 { 244.0 } else { 292.0 },BASE,switch_shade)
     v.spacer("space",.Fill,.Fill)
     button(mut v,k,Btn { key:"viewport.gate", label:"Camera", symbol:"video", selected:s.vp.rig.gate, value:"C · gate=${s.vp.rig.gate}", round:true,glass:true },.View { action:"gate" })
-    button(mut v,k,Btn { key:"viewport.cycles", label:if s.vp.cycles { "Back to 3D" } else { "Cycles" }, value:"Lighting and material check", symbol:"sparkles",round:true,glass:true },.View { action:"cycles" })
+    button(mut v,k,Btn { key:"viewport.cycles", label:if s.vp.cycles { "Back to 3D" } else { "Preview" }, value:"Lighting and material check", symbol:"sparkles",round:true,glass:true },.View { action:"cycles" })
     v.end(move row)
     v.spacer("clear",.Fill,.Fill)
     if (s.vp.cycles && !preview) || s.status != "" {
         let note = v.aligned("notice",.Hug,.Fixed(26.0),0.0,.Center)
         v.style(ui.slab.Style { fill_color:.Some(ui.Color.srgb(18,18,20,0.94)),corners:.Capsule,pad:ui.slab.Insets.xy(12.0,0.0) })
-        word(mut v,"message",if s.vp.cycles && !preview { "Rendering Cycles…" } else { short(s.status,42) },11.5,MEDIUM,TEXT)
+        word(mut v,"message",if s.vp.cycles && !preview { "Rendering preview…" } else { short(s.status,42) },11.5,MEDIUM,TEXT)
         v.end(move note)
     }
     v.end(move hud)
     v.end(move stack)
-}
-
-fn stop_stream(vp: SceneView) needs { std.sys.Fs } {
-    if vp.mailbox != "" { let _ = try std.sys.Fs.write_atomic("${vp.mailbox}/stop","") }
-}
-
-fn connect(mut s: Studio, home: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    stop_stream(s.vp)
-    if s.vp.session != "" && !s.desk.detached {
-        s.object = ""
-        s.finding = NONE
-        s.linted = false
-        s.findings.clear()
-        s.details.clear()
-    }
-    let worker = s.vp.worker.clone()
-    s.vp = SceneView { worker }
-    if !s.scene || !engine.HAS_SCENE || s.live.session == "" { return }
-    s.status = ""
-    if !(std.sys.Fs.exists(s.vp.worker) ?? false) {
-        s.vp.session = s.live.session.clone()
-        s.status = "Missing --stream worker"
-        return
-    }
-    let pid = std.sys.Process.pid()
-    let box = "$home/viewport-$pid-${std.sys.Clock.now()}"
-    s.vp.session = s.live.session.clone()
-    if (try std.sys.Fs.make_dir_all(box)).is_err() { s.status = "Cannot create scene mailbox"; return }
-    s.vp.mailbox = box.clone()
-    let cmd = std.sys.command("/bin/sh")
-    for a in ["-c","umask 077; python3 \"$$1\" \"$$2\" \"$$3\" \"$$4\" </dev/null >\"$$3/log\" 2>&1 &",
-              "scene",s.vp.worker.clone(),s.live.session.clone(),box,"$pid"] { std.sys.arg(mut cmd,a) }
-    let started: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    if started.is_none() { s.status = "Scene worker unavailable" }
 }
 
 // Invalidate old lint on a new mesh bank. Evidence arrives separately, keyed by geometry.
@@ -246,63 +216,12 @@ fn present_scene(s: Studio, mut gpu: engine.Monitor, mut sh: ui.WindowShell, w: 
     sh.upload_external(SCENE_SLOT,gpu.pixels.view_of(),w,h,.Rgba8)
 }
 
-fn update_scene(mut s: Studio, mut gpu: engine.Monitor, mut sh: ui.WindowShell) -> bool needs { engine.gpu.Dawn, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost } {
-    let box = s.vp.mailbox.clone()
-    if !live_view(s) || box == "" { return false }
-    let changed = false
-    if s.vp.refresh {
-        let _ = try std.sys.Fs.write_atomic("$box/refresh","")
-        s.vp.refresh = false
-    }
-    if s.vp.requested && s.vp.version > 0 {
-        s.vp.token += 1
-        let _ = try std.sys.Fs.write_atomic("$box/cycles","${s.vp.token}")
-        s.vp.requested = false
-    }
-    if std.sys.Fs.exists("$box/error") ?? false {
-        let _ = try std.sys.Fs.remove("$box/error")
-        s.vp.cycles = false
-        s.vp.offline = true
-        s.event = "scene_disconnect"
-        s.status = "Session unavailable · retrying"
-        changed = true
-    }
-    if std.sys.Fs.exists("$box/ready") ?? false {
-        let doc = read("$box/ready")
-        let base = get(doc,"base")
-        if (base == "" || base == s.vp.key) && (try std.json.decode<engine.Packet>(std.json.encode(field(doc,"packet")))) is .Ok(p) &&
-            (try std.sys.Fs.read("$box/vertices")) is .Ok(data) && gpu.upload(p,data.view_of()) {
-            s.vp.key = get(doc,"key")
-            adopt_scene(mut s,move p,.Null)
-        } else { s.status = "Invalid scene update"; s.vp.refresh = true }
-        let _ = try std.sys.Fs.remove("$box/ready")
-        changed = true
-    }
-    if std.sys.Fs.exists("$box/evidence") ?? false {
-        let evidence = read("$box/evidence")
-        if get(evidence,"key") == s.vp.key {
-            s.vp.packet.zones = std.json.decode<Vec<f32>>(std.json.encode(field(evidence,"zones"))) ?? []
-            lint_report(mut s,field(evidence,"lint"))
-            let name = s.object.clone()
-            choose_object(mut s,name)
-            if s.event != "scene_delta" { s.event = "scene_lint" }
-            if s.status == "Session unavailable · retrying" { s.status = "" }
-            changed = true
-        }
-        let _ = try std.sys.Fs.remove("$box/evidence")
-    }
-    if std.sys.Fs.exists("$box/preview") ?? false {
-        let doc = read("$box/preview")
-        let path = get(doc,"path")
-        if s.vp.cycles && num(doc,"token") == s.vp.token {
-            s.vp.preview = plate_at(path,mut sh,3)
-            if s.vp.preview.image.is_none() { s.vp.cycles = false; s.status = "Cycles preview unavailable" }
-            s.event = "cycles_complete"
-            changed = true
-        }
-        if path == "$box/${num(doc,"token")}.png" { let _ = try std.sys.Fs.remove(path) }
-        let _ = try std.sys.Fs.remove("$box/preview")
-    }
+fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.WindowShell) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock, engine.gpu.Dawn, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost } {
+    if !live_view(s) { return false }
+    let changed = watch_scene(mut s,mut link,mut gpu)
+    if poll_preview(mut s,mut link,mut sh) { changed = true }
+    if poll_lint(mut s,mut link,gpu) { changed = true }
     if s.vp.dirty && s.vp.version > 0 {
         let aspect = s.vp.rig.aspect(s.vp.packet)
         let w = std.num.clamp((960.0*aspect).to_u64(),1u64,s.vp.max_width)

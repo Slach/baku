@@ -1,0 +1,186 @@
+namespace baku
+
+// The only additional libc binding: std's socket service takes an IPv4
+// sockaddr. AF_UNIX uses a counted address on Darwin and sa_family_t on Linux.
+@repr(C)
+struct UnixAddress { bytes: [u8;110] }
+
+extern service SceneSocket {
+    fn dial(fd: i32, address: UnixAddress, length: u32) -> i32 = "connect"
+}
+
+const HEADER_LIMIT: u64 = 4194304
+const MESH_LIMIT: u64 = 67108864
+const SNAPSHOT_LIMIT: u64 = 134217728
+
+struct Rpc {
+    raw: i32 = -1
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    header: std.json.Value = std.json.Value.Null
+    offset: u64 = 0, size: u64 = 0, error: str = "", last: u64 = 0
+}
+
+fn Rpc.close(mut r: Rpc) needs { std.sys.Net } {
+    if r.raw >= 0 {
+        let socket = std.os.from_raw(r.raw)
+        r.raw = -1
+        std.sys.Net.close(move socket) ?? ()
+    }
+}
+
+fn broker_path(root: str) -> str {
+    let plain = "$root/farm/watch.sock"
+    if plain.len <= (if std.os.macos() { 103u64 } else { 107u64 }) { return plain }
+    let hash = 14695981039346656037u64
+    for i in 0..root.len { hash = std.u64.wrapping_mul(hash ^ root.byte(i).to_u64(),1099511628211) }
+    hash = std.u64.wrapping_mul(hash,1099511628211)
+    for i in 0..5u64 { hash = std.u64.wrapping_mul(hash ^ "watch".byte(i).to_u64(),1099511628211) }
+    let hex = ""
+    for i in 0..16u64 {
+        let digit = (hash >> ((15-i)*4)) & 15
+        hex.push_char(std.text.Char(std.enc.hex_digit_lower(digit).to_u32()))
+    }
+    "$root/s/f$hex.sock"
+}
+
+fn UnixAddress.new(path: str) -> Option<UnixAddress> {
+    let mac = std.os.macos()
+    if path.len == 0 || path.len > (if mac { 103u64 } else { 107u64 }) { return .None }
+    let address = UnixAddress { bytes:[0u8;110] }
+    address.bytes[0] = if mac { (path.len+3).to_u8() } else { 1u8 }
+    address.bytes[1] = if mac { 1u8 } else { 0u8 }
+    for i in 0..path.len {
+        if path.byte(i) == 0 { return .None }
+        address.bytes[2+i] = path.byte(i)
+    }
+    .Some(address)
+}
+
+fn be32(b: [u8]) -> u64 {
+    (b[0].to_u64()<<24) | (b[1].to_u64()<<16) | (b[2].to_u64()<<8) | b[3].to_u64()
+}
+
+fn Rpc.open(mut r: Rpc, root: str, target: str, cmd: str) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    r.close()
+    r.rx.clear()
+    r.offset = 0; r.size = 0; r.header = .Null; r.error = ""
+    let name = session_of(target)
+    if name.contains("/") || name.contains("\\") || name == "." || name == ".." { return false }
+    let peer = machine_of(target)
+    let broker = peer != "local" || target == ""
+    let registration = if broker { std.json.Value.Null } else { read("$root/sessions/$name.json") }
+    let path = if broker { broker_path(root) } else { get(registration,"socket_path") }
+    let .Some(address) = UnixAddress.new(path) else { return false }
+    let params = std.json.object()
+    if broker && peer != "local" { params.add("peer",.Str { value:peer.clone() }) }
+    if cmd != "session.list" && broker { params.add("session",.Str { value:name.clone() }) }
+    if cmd == "session.watch" { params.add("interval_ms",parse("40")) }
+    if cmd == "scene.preview" { params.add("samples",parse("4")) }
+    if cmd == "scene.lint" {
+        if broker { return false }
+        params.add("include_static",parse("true"))
+        params.add("top",parse("20"))
+    }
+    let query = std.json.object()
+    query.add("protocol",parse("6"))
+    query.add("cmd",.Str { value:cmd.clone() })
+    query.add("params",params.finish())
+    let request = std.bytes.Bytes.new()
+    if broker {
+        let cap = std.sys.Fs.read("$path.cap") ?? return false
+        if cap.len() != 32 { return false }
+        request.push_bytes(cap.view_of())
+    } else {
+        let token = get(registration,"token")
+        if token == "" { return false }
+        query.add("token",.Str { value:token })
+    }
+    let json = std.json.encode(query.finish())
+    if json.len == 0 || json.len > 4096 { return false }
+    for shift in [24u64,16,8,0] { request.push_byte(((json.len >> shift) & 255).to_u8()) }
+    request.push_str(json)
+    let raw = std.os.Libc.socket(1,1,0) ?? return false
+    let fd = std.os.from_raw(raw)
+    if (try std.sys.Net.set_nonblocking(fd,true)).is_err() ||
+        SceneSocket.dial(raw,address,(path.len+3).to_u32()) != 0 ||
+        (try std.sys.Net.send(fd,request.view_of())).is_err() {
+        std.sys.Net.close(move fd) ?? ()
+        return false
+    }
+    r.raw = std.os.into_raw(move fd)
+    r.last = std.sys.Clock.now()
+    true
+}
+
+// No consumption until all described buffers are present. Preserve a
+// coalesced successor even when its header starts in the last binary read.
+fn Rpc.inspect(mut r: Rpc) -> i32 {
+    if r.offset == 0 {
+        if r.rx.len() < 4 { return 0 }
+        let n = be32(r.rx.view_of())
+        if n == 0 || n > HEADER_LIMIT { return -1 }
+        if r.rx.len() < n+4 { return 0 }
+        let text = std.text.from_utf8_slice(r.rx.view_of()[4..4+n]) ?? return -1
+        r.header = parse(text)
+        if !(r.header is .Object { .. }) { return -1 }
+        if !(field(r.header,"error") is .Null) {
+            r.error = short(first(get(r.header,"error"),get(field(r.header,"error"),"message")),100)
+            return -1
+        }
+        r.offset = n+4
+        let keys = keys_of(r.header)
+        if keys.contains("meshes") && !(field(r.header,"meshes") is .List { .. }) { return -1 }
+        r.size = num(r.header,"png_bytes")
+        if keys.contains("png_bytes") && (r.size == 0 || keys.contains("meshes")) { return -1 }
+        if r.size > HEADER_LIMIT { return -1 }
+        for mesh in values(field(r.header,"meshes")) {
+            let count = num(mesh,"bytes")
+            if count < 8 || count > MESH_LIMIT || r.size+count > SNAPSHOT_LIMIT { return -1 }
+            r.size += count
+        }
+    }
+    if r.rx.len() >= r.offset+r.size { 1 } else { 0 }
+}
+
+fn Rpc.advance(mut r: Rpc) {
+    r.rx.consume(r.offset+r.size)
+    r.header = .Null; r.offset = 0; r.size = 0
+}
+
+fn Rpc.poll(mut r: Rpc) -> i32 needs { std.sys.Net, std.sys.Clock } {
+    if r.raw < 0 { return -1 }
+    let start = std.sys.Clock.now()
+    let deadline = start+4000000
+    for i in 0..2048u64 {
+        let status = r.inspect()
+        if status == 1 && (std.json.encode(field(r.header,"idle")) == "true" ||
+                           std.json.encode(field(r.header,"keepalive")) == "true") {
+            r.advance()
+            continue
+        }
+        if status != 0 { return status }
+        let fd = std.os.from_raw(r.raw)
+        let received = try std.sys.Net.recv_upto(fd,mut r.rx,262144)
+        r.raw = std.os.into_raw(move fd)
+        match received {
+            .Ok(n) => {
+                if n == 0 { return -1 }
+                r.last = std.sys.Clock.now()
+                if r.last >= deadline { return 0 }
+            }
+            .Err(err) => {
+                if err.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR) {
+                    let now = std.sys.Clock.now()
+                    if now-r.last > 90000000000 { return -1 }
+                    // Darwin's small local stream buffers frequently run dry
+                    // between writes. Only retry within a productive slice.
+                    if r.last >= start && r.rx.len() > 0 && now < deadline { continue }
+                    return 0
+                }
+                return -1
+            }
+        }
+    }
+    0
+}

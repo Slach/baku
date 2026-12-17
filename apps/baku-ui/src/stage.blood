@@ -53,10 +53,10 @@ pub fn monitor_head(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
     let head = v.aligned("hud", .Fill, .Fixed(MONITOR_HEAD), 10.0, .Center)
     paint(mut v, BASE, 0.0)
     v.pad(ui.slab.Insets.xy(16.0, 0.0))
-    word(mut v, "source", if s.scene { "SCENE" } else { "PROGRAM" }, 11.0, MEDIUM, FAINT)
+    if width >= 690.0 { word(mut v, "source", "PROGRAM", 11.0, MEDIUM, FAINT) }
     word(mut v, "shot", short(std.text.upper(c.shot), 10), 14.0, MEDIUM, TEXT)
     pill(mut v, k, "take", short(shown, 12), if s.ab { Role.Warn } else { Role.Neutral }, false, BASE)
-    if s.ab { word(mut v, "preview", "comparing, not picked", 11.0, ui.FACE_REGULAR, Role.Warn.ink()) }
+    if s.ab && width >= 920.0 { word(mut v, "preview", "comparing, not picked", 11.0, ui.FACE_REGULAR, Role.Warn.ink()) }
     if c.camera != "" && width >= 760.0 {
         icon(mut v, k, "cam", "video", 16.0, 11.0, FAINT)
         word(mut v, "camera", if c.lens == "" { short(c.camera, 16) } else { "${short(c.camera, 12)}  ·  ${c.lens} mm" }, 11.5, MONO, MUTED)
@@ -64,7 +64,7 @@ pub fn monitor_head(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
     if width >= 980.0 { word(mut v, "path", short(first(c.blend, "No linked scene"), 34), 11.0, MONO, FAINT) }
     v.spacer("push", .Fill, .Fill)
     if other != "" {
-        word(mut v, "ab", "COMPARE", 10.0, MEDIUM, FAINT)
+        if width >= 750.0 { word(mut v, "ab", "COMPARE", 10.0, MEDIUM, FAINT) }
         segments(mut v, k, "compare", ["A", "B"], ["take=${c.take} picked=true", "take=$other picked=false"],
             ["A  ${short(c.take, 8)}", "B  ${short(other, 8)}"], if s.ab { 1u64 } else { 0u64 }, 0.0, BASE, pick_side)
     }
@@ -120,7 +120,9 @@ pub fn transport(s: Studio, mut v: ui.slab.View<Msg>) {
     v.spacer("tail", .Fill, .Fill)
     // One quiet line for what the last action did: no toast, no banner, gone with the next one.
     let failed = s.status.contains("failed") || s.status.contains("Could not") || s.status.contains("unavailable")
-    label_at(mut v, "result", short(s.status, 34), 250.0, 20.0, 12.0, ui.FACE_REGULAR, if failed { Role.Danger.ink() } else { MUTED }, .Right)
+    if v.width() >= 1130.0 {
+        label_at(mut v, "result", short(s.status, 34), 250.0, 20.0, 12.0, ui.FACE_REGULAR, if failed { Role.Danger.ink() } else { MUTED }, .Right)
+    }
     v.end(move row)
 }
 
@@ -136,6 +138,10 @@ pub fn plate(path: str, mut sh: ui.WindowShell) -> ViewportSurface needs { ui.Wi
 
 fn plate_at(path: str, mut sh: ui.WindowShell, raw: u32) -> ViewportSurface needs { ui.WindowHost, std.sys.Fs } {
     let .Some(frame) = decode_plate(path) else { return ViewportSurface {} }
+    upload_plate(frame,mut sh,raw)
+}
+
+fn upload_plate(frame: image.Image, mut sh: ui.WindowShell, raw: u32) -> ViewportSurface needs { ui.WindowHost } {
     let slot = ui.ExternalSlot { raw }
     if sh.upload_external(slot, frame.pixels.view_of(), frame.w.to_u64(), frame.h.to_u64(), .Rgba8) {
         return ViewportSurface { image: ui.ImageId.external(slot), aspect: frame.w.to_f32() / frame.h.to_f32() }

@@ -205,6 +205,23 @@ fn listed_shot(dir: str, clip: std.json.Value, catalog: std.json.Value, picks: s
     }
 }
 
+// A project label names the work, not its storage layout. Keep the deepest
+// meaningful component and never expose an absolute path as the fallback.
+pub fn project_name(dir: str, explicit: str) -> str {
+    if explicit.trim() != "" { return explicit.trim().clone() }
+    let name = ""
+    let leaf = ""
+    for part in dir.replace("\\","/").split("/") {
+        if part == "" || part == "." || part == ".." || part == "project.json" { continue }
+        leaf = part.clone()
+        match std.text.lower(part) {
+            "film" | "edit" | "project" | "media" | "qa" => ()
+            _ => { name = part.clone() }
+        }
+    }
+    first(name,first(leaf,"Untitled"))
+}
+
 pub fn load(dir: str) -> Project needs { std.sys.Fs } {
     let project = read("$dir/project.json")
     let catalog = field(project, "catalog")
@@ -217,8 +234,7 @@ pub fn load(dir: str) -> Project needs { std.sys.Fs } {
     let fps = nth(rate, 0).to_f64() / std.num.max(1u64, nth(rate, 1)).to_f64()
     let master = field(edit, "mastering")
     let shot_title = get(read("$dir/edit/shotlist.json"), "title")
-    let title = first(get(project, "title"), shot_title)
-    for part in dir.split("/") { if part != "" && shot_title == "" && get(project, "title") == "" { title = part.clone() } }
+    let title = project_name(dir,first(get(project,"title").trim(),shot_title))
     let p = Project {
         dir: dir.clone(), title, revision: num(project, "revision"), editable: timeline != ""
         fps: if fps > 0.0 { fps } else { 24.0 }
@@ -283,7 +299,7 @@ pub fn live(home: str, farm_path: str, session: str) -> Live needs { std.sys.Fs 
         if id != result.session { continue }
         for job in values(field(data, "jobs")) {
             let key = get(job, "job_id")
-            if get(job, "state") == "running" || get(job, "state") == "queued" { result.job = key.clone() }
+            if get(job, "state") == "running" { result.job = key.clone() }
             result.jobs.push("$key  ${get(job, "state")}  ${get(job, "progress")}")
         }
     }
@@ -292,7 +308,9 @@ pub fn live(home: str, farm_path: str, session: str) -> Live needs { std.sys.Fs 
         let stage = first(get(job, "stage"), get(job, "state"))
         let progress = if num(job, "total") > 0 { "${num(job, "verified")}/${num(job, "total")} frames" } else { get(job, "progress") }
         result.jobs.push("$id  $stage  $progress")
-        if stage == "render" && get(job, "session") == result.session && result.session != "" {
+        let active = get(job,"state") == "" || get(job,"state") == "running"
+        let unfinished = num(job,"total") == 0 || num(job,"verified") < num(job,"total")
+        if stage == "render" && active && unfinished && get(job, "session") == result.session && result.session != "" {
             result.job = id.clone()
             result.done = num(job, "verified")
             result.total = num(job, "total")

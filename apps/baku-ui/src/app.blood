@@ -6,9 +6,10 @@ pub fn option(args: Vec<str>, name: str, fallback: str) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup, tls.NativeAes } {
+    provide { SceneSocket, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup, tls.NativeAes } {
         let args = std.os.args()
         std.sys.Process.ignore_sigpipe()
+        if args.len() == 2 && args[0] == "--open-worker" { return open_worker(args[1]) }
         if args.len() == 2 && args[0] == "--director-worker" { return director_worker(args[1]) }
         run(args)
     }
@@ -32,12 +33,13 @@ fn press(mut w: ui.slab.Window<Msg>, mut s: Studio, id: str) -> bool {
     false
 }
 
-fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Time, std.sys.Clock } {
+fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Time, std.sys.Clock } {
     let launch = args.len() == 0 || args[0].starts_with("--")
     let home = option(args, "--home", "${std.os.env("HOME") ?? "."}/.baku")
     let hex = option(args, "--hex-out", "")
     if hex != "" { return export_hex(args, home, hex) }
-    let farm = option(args, "--farm", "$home/farm/status.json")
+    let runtime = std.os.env("BAKU_RUNTIME_DIR") ?? "${std.os.env("HOME") ?? "."}/.baku"
+    let farm = option(args, "--farm", "$runtime/farm/status.json")
     let standalone = launch
     let session = option(args,"--session",std.os.env("BAKU_SESSION") ?? "")
     let host = option(args,"--host","")
@@ -51,8 +53,8 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsaf
     }
     if project.total == 0 { std.sys.Stdio.eprintln("No picture timeline in ${args[0]}"); return 2 }
     let output = option(args, "--screenshot", "")
-    let s = Studio { project, live: live(home, farm, session), scene: standalone || args.contains("--scene") }
-    s.vp.worker = option(args,"--stream","scripts/scene-stream.py")
+    let s = Studio { project, live: live(runtime,farm,session), scene: standalone || args.contains("--scene") }
+    let link = SceneLink { root:runtime.clone(), trace:args.contains("--scene-stats") }
     let endpoint = option(args,"--opencode-server",std.os.env("OPENCODE_SERVER") ?? "")
     if !set_connection(mut s.chat,endpoint,option(args,"--opencode-session","")) {
         std.sys.Stdio.eprintln(s.chat.invalid)
@@ -69,7 +71,7 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsaf
     s.desk.home = home.clone()
     s.desk.assets = option(args,"--assets",std.os.env("BAKU_ASSETS") ?? ".")
     s.desk.hosts = option(args,"--hosts",std.os.env("BAKU_HOSTS") ?? "")
-    s.desk.helper = option(args,"--studio","scripts/studio.py")
+    s.desk.runtime = runtime.clone()
     if machine_of(session) != "local" { s.desk.hosts.push(",${machine_of(session)}") }
     if standalone && session == "" { panel_toggle(mut s,WORKSPACES) }
     let gpu = engine.Monitor { shared: engine.HAS_SCENE && !args.contains("--rgba") }
@@ -106,7 +108,7 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsaf
     review_state(mut s)
     s.wall_ms = (std.sys.Time.now().ns / 1000000).to_u64()
     let retina = option(args, "--scale", "1") == "2"
-    let mode: ui.SurfaceMode = if output == "" { .Standard { min_w_pt: 1180.0, min_h_pt: 800.0 } }
+    let mode: ui.SurfaceMode = if output == "" { .Standard { min_w_pt: 900.0, min_h_pt: 800.0 } }
         else if retina { .Headless { scale: .Retina2x } } else { .Headless { scale: .Scale1x } }
     let sh = ui.WindowShell.open(1440, 900, "Baku  /  Director Studio", .Dark, mode)
     if !sh.is_open() { return 3 }
@@ -120,7 +122,7 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsaf
     let text = ui.slab.OutlineText {}
     s.surface = plate(shown_path(s), mut sh)
     if output != "" { while warm(mut s, 8) {} }
-    if output == "" && s.scene { connect(mut s,home) }
+    if output == "" && s.scene { connect(mut s,mut link) }
     let kind = w.step_host(s, mut sh)
     // A capture can press controls first, by the identity Haunt uses, to show a state. The
     // press runs the real message; nothing is published and `ba` is never launched.
@@ -143,6 +145,7 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsaf
         return if ok { 0u8 } else { 4u8 }
     }
     let _ = sh.flush(w.slab.v.decl.bytes.view_of(), kind, true)
+    if std.os.macos() { OpenPanel.prepare() }
     let ev = std.buf.filled<ui.HostEvent>(64, ui.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let next_poll = 0u64
     let next_frame = 0u64
@@ -162,7 +165,12 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsaf
         }
         let n = {
             let batch = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 64)
-            sh.poll_window(if benchmark && s.vp.version > 0 { 0u64 } else if s.vp.held { 1u64 } else if s.playing || rolling { 4u64 } else { 30u64 }, mut batch, mut w, text)
+            // Drain an active burst without a window sleep per socket buffer.
+            // A paused peer returns to the normal idle cadence after one tick.
+            let burst = link.watch.rx.len() > 0 && std.sys.Clock.now()-link.watch.last < 4000000
+            let wait = if burst || (benchmark && s.vp.version > 0) { 0u64 } else if s.vp.held { 1u64 }
+                else if s.playing || rolling { 4u64 } else { 30u64 }
+            sh.poll_window(wait, mut batch, mut w, text)
         }
         let old = s.frame
         let side = s.ab
@@ -177,6 +185,11 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsaf
                 if consumed { continue }
                 let width = w.slab.v.vw
                 let floor = w.slab.v.vh
+                if s.desk.panel == WORKSPACES && input is .Down { x,y } && x >= SIDE && y >= HEADER {
+                    panel_toggle(mut s,0)
+                    w.invalidate()
+                    continue
+                }
                 if scene_input(mut s,gpu,w,input,e.mods,width,floor) { w.invalidate() }
                 let rail = !s.scene && w.eph.pointer_x >= GUTTER && w.eph.pointer_x < width - RIGHT
                 match input {
@@ -211,6 +224,7 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsaf
             if s.event == "session" { session = s.live.session.clone(); next_poll = 0 }
             if s.event != "" { emit(mut s, home, sh); w.invalidate() }
         }
+        if file_panel_tick(mut s.desk) { w.invalidate() }
         let switched = workspace_tick(mut s,home)
         if switched {
             if s.event == "session" || s.event == "film" { session = s.live.session.clone(); next_poll = 0 }
@@ -246,9 +260,8 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsaf
         s.desk.reload = false
         if collect(mut s) { w.invalidate(); next_poll = 0 }
         if now >= next_poll {
-            s.live = live(home, farm, session)
+            s.live = live(runtime,farm,session)
             if s.desk.detached { s.live.session = ""; s.live.jobs.clear(); s.live.job = "" }
-            if !live_view(s) && machine_of(s.live.session) == "local" { jobs(mut s.live) }
             let _ = expire(mut s, now)
             s.wall_ms = (std.sys.Time.now().ns / 1000000).to_u64()
             reload = refresh(mut s) || reload || s.surface.image.is_none()
@@ -270,12 +283,16 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsaf
         }
         if engine.HAS_SCENE && s.vp.session != (if s.scene { s.live.session.clone() } else { "" }) {
             sh.clear_external(SCENE_SLOT)
-            connect(mut s,home)
+            connect(mut s,mut link)
             w.invalidate()
         }
         if live_view(s) {
             let aspect = std.num.max(1.0f32,w.slab.v.vw-SIDE-s.kit.hair) / std.num.max(1.0f32,w.slab.v.vh-HEADER-s.kit.hair)
-            if aspect != s.vp.rig.canvas { s.vp.rig.canvas = aspect; s.vp.dirty = true }
+            if aspect != s.vp.rig.canvas {
+                s.vp.rig.canvas = aspect
+                if s.vp.fitted && !s.vp.rig.gate && s.vp.version > 0 { frame_scene(mut s,false) }
+                s.vp.dirty = true
+            }
         }
         let before_frame = s.vp.presented
         let orbiting = benchmark && s.vp.version > 0
@@ -287,7 +304,7 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsaf
             s.vp.dirty = true
             measured += 1
         }
-        if update_scene(mut s,mut gpu,mut sh) { w.invalidate() }
+        if update_scene(mut s,mut link,mut gpu,mut sh) { w.invalidate() }
         if s.event != "" { emit(mut s, home, sh) }
         // Envelopes arrive a few cues a turn, so a zoom out never stalls a frame on a hundred WAVs.
         if warm(mut s, 3) { w.invalidate() }
@@ -327,7 +344,7 @@ fn run(args: Vec<str>) -> u8 needs { engine.gpu.Dawn, ui.WindowHost, ui.MacUnsaf
         if stop_after > 0 && iterations >= stop_after { open = false }
         continue(client)
     }
-    stop_stream(s.vp)
+    link.close()
     sh.clear_external(SCENE_SLOT)
     gpu.close()
     sh.close()

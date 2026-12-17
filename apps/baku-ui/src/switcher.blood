@@ -8,7 +8,8 @@ struct Destination { kind: str, title: str, path: str }
 
 struct Workspace {
     panel: u64 = 0, standalone: bool = false, detached: bool = false
-    home: str = "", hosts: str = "", assets: str = "", helper: str = "scripts/studio.py"
+    home: str = "", hosts: str = "", assets: str = "", runtime: str = ""
+    browse: bool = false, picking: bool = false, picked: str = ""
     rows: Vec<Destination> = [], request: str = "", path: str = ""
     job: str = "", error: str = "", reload: bool = false
 }
@@ -25,6 +26,7 @@ fn session_of(address: str) -> str {
 
 fn panel_toggle(mut s: Studio, panel: u64) {
     s.armed = 0
+    s.vp.held = false
     s.desk.panel = if s.desk.panel == panel { 0u64 } else { panel }
     if s.desk.panel == WORKSPACES && s.desk.job == "" { s.desk.request = "catalog" }
     s.chat.focus = s.desk.panel == DIRECTOR
@@ -50,6 +52,7 @@ fn select_session(mut s: Studio, address: str) {
 
 fn choose_workspace(mut s: Studio, kind: str, path: str) {
     if s.desk.job != "" && s.desk.request == "asset" { return }
+    if kind == "browse" { s.desk.browse = !s.desk.picking; return }
     if kind == "session" { select_session(mut s,path); return }
     if s.desk.job != "" { return }
     s.desk.request = kind.clone()
@@ -78,16 +81,17 @@ fn switch_film(mut s: Studio, dir: str, home: str) needs { std.sys.Fs } {
 }
 
 @derive(std.Json)
-struct WorkspaceRequest { kind: str, path: str, roots: Vec<str>, hosts: str }
+struct WorkspaceRequest { kind: str, path: str, roots: Vec<str>, hosts: str, home: str, runtime: str }
 
-// The launcher returns immediately; the worker handles SSH and Blender.
+// Discovery runs in a one-shot native worker so directory I/O never stalls a frame.
 // Each request owns a mailbox, never a shared response.
-fn studio_job(home: str, worker: str, json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn studio_job(home: str, json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let box = "$home/studio-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
-    if !(std.sys.Fs.exists(worker) ?? false) || (try std.sys.Fs.make_dir_all(box)).is_err() { return "" }
+    let worker = std.sys.Process.self_path() ?? return ""
+    if (try std.sys.Fs.make_dir_all(box)).is_err() { return "" }
     if (try std.sys.Fs.write_atomic("$box/request",json)).is_err() { return "" }
     let cmd = std.sys.command("/bin/sh")
-    for arg in ["-c","umask 077; python3 \"$$1\" \"$$2\" </dev/null >\"$$2/log\" 2>&1 &","studio",worker.clone(),box.clone()] {
+    for arg in ["-c","umask 077; \"$1\" --open-worker \"$2\" </dev/null >\"$$2/log\" 2>&1 &","studio",worker.clone(),box.clone()] {
         std.sys.arg(mut cmd,arg)
     }
     let launched: Option<std.sys.Output> = try std.sys.Process.run(cmd)
@@ -97,11 +101,16 @@ fn studio_job(home: str, worker: str, json: str) -> str needs { std.sys.Fs, std.
 
 fn workspace_tick(mut s: Studio, home: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if s.desk.job == "" {
+        if s.desk.picked != "" {
+            s.desk.path = s.desk.picked.clone()
+            s.desk.picked = ""
+            s.desk.request = "asset"
+        }
         if s.desk.request == "" { return false }
         s.desk.error = ""
         let req = WorkspaceRequest { kind: s.desk.request.clone(), path: s.desk.path.clone(),
-            roots: [s.desk.assets.clone(),s.project.dir.clone()], hosts: s.desk.hosts.clone() }
-        s.desk.job = studio_job(home,s.desk.helper,std.json.encode(req))
+            roots: [s.desk.assets.clone(),s.project.dir.clone()], hosts:s.desk.hosts.clone(),home:home.clone(),runtime:s.desk.runtime.clone() }
+        s.desk.job = studio_job(home,std.json.encode(req))
         if s.desk.job == "" { s.desk.error = "Workspace worker unavailable"; s.desk.request = "" }
         return true
     }
@@ -142,16 +151,17 @@ fn destinations(s: Studio, mut v: ui.slab.View<Msg>, kind: str, title: str) {
         shown += 1
         let session = kind == "session"
         let selected = session && item.path == s.live.session
+        let display = if kind == "film" { project_name(item.path,item.title) } else { item.title.clone() }
         let cell = v.stack("entry$i",.Fill,.Fixed(38.0))
         let id = if session { item.path.clone() } else { "$i" }
-        hit(mut v,s.kit,"workspace.$kind.$id",item.title,"${item.path} selected=$selected",selected,BASE,R_SM,
+        hit(mut v,s.kit,"workspace.$kind.$id",display,"${item.path} selected=$selected",selected,BASE,R_SM,
             .Destination { kind:if session { "session" } else { "asset" }, path:item.path.clone() })
         let row = v.aligned("line",.Fill,.Fill,8.0,.Center)
         v.decorative()
         v.pad(ui.slab.Insets.xy(8.0,0.0))
         icon(mut v,s.kit,"icon",if session { "circle.fill" } else if kind == "film" { "film" } else { "cube" },
             16.0,if session { 7.0 } else { 13.0 },if session { Role.Ok.ink() } else { MUTED })
-        word(mut v,"name",short(item.title,if session { 22u64 } else { 30u64 }),12.5,MEDIUM,TEXT)
+        word(mut v,"name",short(display,if session { 22u64 } else { 30u64 }),12.5,MEDIUM,TEXT)
         v.spacer("gap",.Fill,.Fill)
         if session { chip(mut v,s.kit,"host",short(machine_of(item.path),10),if selected { Role.Accent } else { Role.Muted },BASE) }
         else { word(mut v,"go","›",14.0,MEDIUM,MUTED) }
@@ -164,11 +174,12 @@ fn destinations(s: Studio, mut v: ui.slab.View<Msg>, kind: str, title: str) {
 fn switcher(s: Studio, mut v: ui.slab.View<Msg>) {
     let pane = v.col("switcher",.Fixed(SIDE),.Fill,9.0)
     paint(mut v,BASE,0.0)
+    ax(mut v,"workspace.sheet","Open","Open a file or choose a session")
     v.pad(ui.slab.Insets.xy(16.0,14.0))
-    drawer_title(mut v,s.kit,"Workspace","⌘ O")
+    drawer_title(mut v,s.kit,"Open","⌘ O")
     let row = v.row("actions",.Fill,.Fixed(30.0),8.0)
     if s.kit.symbols {
-        button(mut v,s.kit,Btn { key:"workspace.open",label:"Open file…",symbol:"folder",fill:true,height:30.0 },.Destination { kind:"asset",path:"" })
+        button(mut v,s.kit,Btn { key:"workspace.open",label:"Open file…",symbol:"folder",fill:true,height:30.0 },.Destination { kind:"browse",path:"" })
     }
     button(mut v,s.kit,Btn { key:"workspace.refresh",label:"Refresh",symbol:"arrow.clockwise",fill:true,height:30.0 },.Destination { kind:"catalog",path:"" })
     v.end(move row)

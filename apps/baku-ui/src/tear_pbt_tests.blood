@@ -67,7 +67,9 @@ fn check_frame(w: ui.slab.Window<Msg>, s: Studio, verbose: bool) -> str {
         let rect = if ui.slab.is_no_clip(clip) { r } else { ui.slab.clip_to(clip, r) }
         if rect.w > 0.0 && rect.h > 0.0 { items.push(ui.AuditItem { ref_id: name.clone(), rect, selected: true, layer:if w.slab.shown.style[i].overlay { 1u8 } else { 0u8 } }) }
     }
-    if s.project.total > 0 && (!ids.contains(monitor) || !ids.contains("baku.action.cancel")) { return "missing controls" }
+    if s.project.total > 0 && !ids.contains(monitor) { return "missing monitor" }
+    let cancellable = s.project.total > 0 && s.live.job != "" && s.live.session != ""
+    if ids.contains("baku.action.cancel") != cancellable { return "cancel availability" }
     let fb = ui.FrameBuffers.new()
     ui.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
     let advances: Vec<f32> = []
@@ -872,4 +874,155 @@ test "P-UI-7 full-bleed Scene HUD targets stay separate from orbit and picking" 
         }
         assert check_frame(w,s,true) == ""
     }
+}
+
+test "P-UI-8 project identity survives generic nested directories" {
+    assert project_name("/work/studio-matrix/edit/film","") == "studio-matrix"
+    assert project_name("/work/Deck/QA/Media/Project/edit/film/project.json","  ") == "Deck"
+    assert project_name("C:\\work\\Studio\\edit\\film","") == "Studio"
+    assert project_name("/work/studio-matrix/edit/film","  Act Two  ") == "Act Two"
+    assert project_name("/work/reel/editing","") == "editing"
+    provide { std.sys.SystemFs } { assert load("testdata/film").title == "Rain test" }
+}
+
+test "P-UI-8 left sheet opens under its trigger, Director stays right" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.scene = true
+        s.live.session = "review"
+        s.vp = SceneView { session:"review",version:1 }
+        s.kit.symbols = true
+        let fake = ui.slab.FakeShell {}
+        for width in [900.0f32,1024.0,1180.0,1440.0,1920.0,2560.0] {
+            let w = ui.slab.Window.open<Msg>(node_budget(s.project),width,900.0)
+            w.prefer(.Instant)
+            let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+            let trigger = centre(w,"baku.workspace")
+            assert trigger.x >= 80.0 && trigger.x < width/2.0
+            assert press(mut w,mut s,"baku.workspace")
+            let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+            let panel = centre(w,"baku.workspace.sheet")
+            assert panel.w > 0.0 && panel.x+panel.w/2.0 <= width/2.0
+            assert trigger.x >= panel.x-panel.w/2.0 && trigger.x < panel.x+panel.w/2.0
+            assert std.f32.abs(panel.y-panel.h/2.0-HEADER) <= 1.0
+            assert check_frame(w,s,true) == ""
+            assert press(mut w,mut s,"baku.director")
+            let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+            assert centre(w,"baku.director.connection").x > width/2.0
+            assert ax_id(w,"baku.workspace.sheet").is_none()
+            assert press(mut w,mut s,"baku.drawer.close")
+        }
+    }
+}
+
+test "P-UI-8 header controls stay inside both insets at every desktop width" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.scene = true
+        s.project.title = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWW Film Workspace"
+        s.live.session = "review:WWWWWWWWWWWWWWWWWW"
+        s.kit.symbols = true
+        let fake = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project),900.0,900.0)
+        w.prefer(.Instant)
+        for n in 900..2561u64 {
+            let width = n.to_f32()
+            w.input(mut s,.Resize { width,height:900.0 })
+            s.live.job = if n%3 == 0 { "" } else { "WWWWWWWWWWWWWWWWWWWWW" }
+            s.armed = 0
+            if n%3 == 2 { let _ = ui.slab.App.on(mut s,Msg.Cancel) }
+            w.invalidate()
+            let _ = w.step(s,mut fake,ui.slab.OutlineText {})
+            assert ax_id(w,"baku.action.cancel").is_none() == (s.live.job == "")
+            for node in w.a11y.curr.nodes {
+                if !(node.role is .Button) { continue }
+                let .Some(ix) = w.slab.v.decl.find(node.id) else { assert false; continue }
+                // AX rects are parent-relative. Use the final window-space box.
+                let r = w.slab.shown.presented[ix.to_u64()]
+                if r.y >= HEADER { continue }
+                if r.x < 79.5 || r.right() > width-15.5 || r.w < 20.0 || r.bottom() > HEADER {
+                    dbg("width=$n ${fields(w,node)[0]} x=${r.x} w=${r.w}")
+                    assert false
+                }
+            }
+            if n%13 == 0 || n < 906 || n >= 2558 {
+                let issue = check_frame(w,s,true)
+                if issue != "" { dbg("P-UI-8 width=$n $issue"); assert false }
+            }
+        }
+    }
+}
+
+test "P-UI-8 giant planes cannot set hero scale, focus and dolly stay usable" {
+    for scale in [0.1f32,1.0,100.0] {
+        let p = engine.Packet { aspect:1.5 }
+        let size = scale*500.0
+        for i in 0..4u64 {
+            p.parts.push(engine.Part { name:"Ground",color:[],bounds:[-size,-0.1,-size,size,0.0,size],count:6 })
+        }
+        p.parts.push(engine.Part { name:"Wall",color:[],bounds:[-size,0.0,-size,size,size,-size],count:6 })
+        p.parts.push(engine.Part { name:"Actor",color:[],bounds:[-scale,0.0,-scale,scale,scale,scale],count:3 })
+        p.parts.push(engine.Part { name:"Table",color:[],bounds:[0.0,0.0,0.0,scale,scale,scale],count:3 })
+        let chosen = engine.framing_parts(p,"")
+        assert chosen.len() == 2 && chosen[0] == 5 && chosen[1] == 6
+        assert engine.framing_parts(p,"Ground").len() == 4
+        let c = engine.Rig {}
+        c.fit(p.parts[5].bounds,p.aspect)
+        let distance = c.distance
+        c.dolly(0.5)
+        assert c.distance/distance > 0.94 && c.distance/distance < 0.96
+        for i in 0..100u64 { c.dolly(1000.0) }
+        assert c.near() < c.distance && c.distance < c.far()
+        assert c.ao_radius() >= 0.04 && c.ao_radius() <= 1.2
+    }
+}
+
+test "P-UI-9 split frames, coalesced heartbeats and invalid lengths" {
+    let rpc = Rpc {}
+    for byte in [0u8,0,0,15] {
+        rpc.rx.push_byte(byte)
+        assert rpc.inspect() == 0
+    }
+    rpc.rx.push_str("{\"png_bytes\":3}")
+    rpc.rx.push_byte(1); rpc.rx.push_byte(2)
+    assert rpc.inspect() == 0
+    rpc.rx.push_byte(3)
+    for byte in [0u8,0,0,13] { rpc.rx.push_byte(byte) }
+    rpc.rx.push_str("{\"idle\":true}")
+    assert rpc.inspect() == 1 && rpc.rx.view_of()[rpc.offset+2] == 3
+    rpc.advance()
+    assert rpc.inspect() == 1 && rpc.size == 0 && std.json.encode(field(rpc.header,"idle")) == "true"
+    rpc.advance()
+    for byte in [0u8,64,0,1] { rpc.rx.push_byte(byte) }
+    assert rpc.inspect() == -1
+}
+
+test "P-UI-9 vertex bounds, truncated payload and index outside the mesh" {
+    let b = Vec.filled(93,0u8)
+    b[0] = 3; b[4] = 1; b[84] = 1; b[88] = 2; b[92] = 7
+    assert mesh_info(b.view_of(),0).is_some()
+    assert mesh_info(b.view_of()[0..92],0).is_none()
+    b[88] = 3
+    assert mesh_info(b.view_of(),0).is_none()
+}
+
+test "P-UI-9 transforms retain slots and color; removal retains hashes until reconnect" {
+    let state = DeltaState {}
+    state.meshes.push(MeshInfo { bounds:[0.0,0.0,0.0,1.0,2.0,3.0],count:3,slot:7 })
+    state.hashes.insert("geometry",0)
+    let doc = "{\"schema\":\"baku.scene-delta/1\",\"revision\":"
+    let item = "{\"name\":\"Chair\",\"mesh_hash\":\"geometry\",\"visible\":true,\"matrix_world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],\"material_rgba\":[1,0,0,1]}"
+    assert instance_delta(mut state,parse("${doc}1,\"objects\":[$item],\"frame\":6,\"camera\":{\"name\":\"Main\"}}"))
+    assert state.packet.parts[0].bounds[2] == -2.0
+    assert instance_delta(mut state,parse("${doc}2,\"objects\":[{\"name\":\"Chair\",\"matrix_world\":[1,0,0,0,0,1,0,0,0,0,1,0,7,8,9,1]}]}"))
+    assert state.packet.frame == 6 && state.packet.camera == "Main"
+    assert state.packet.parts[0].slot == 7 && state.packet.parts[0].color[0] == 1.0
+    assert state.packet.bounds[0] == 7.0 && state.packet.bounds[1] == 9.0 && state.packet.bounds[2] == -10.0
+    assert instance_delta(mut state,parse("${doc}3,\"removed\":[\"Chair\"],\"camera\":null}"))
+    assert state.packet.parts.len() == 0 && state.packet.camera == ""
+    assert instance_delta(mut state,parse("${doc}4,\"objects\":[$item]}"))
+    assert state.packet.parts[0].slot == 7
+    assert !instance_delta(mut state,parse("${doc}6}"))
+    state = DeltaState {}
+    assert !instance_delta(mut state,parse("${doc}1,\"objects\":[$item]}"))
 }

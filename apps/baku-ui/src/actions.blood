@@ -149,17 +149,3 @@ pub fn collect(mut s: Studio) -> bool needs { std.sys.Fs } {
     s.busy = ""
     true
 }
-
-pub fn jobs(mut l: Live) needs { std.sys.Process } {
-    if l.session == "" { return }
-    let cmd = std.sys.command("ba")
-    for arg in ["--no-start", "--session", l.session.clone(), "job.list", "--json", "{\"state\":[\"running\",\"queued\"]}"] { std.sys.arg(mut cmd, arg) }
-    std.sys.timeout(mut cmd, 300000000)
-    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    let .Some(output) = result else { return }
-    for job in values(field(parse(output.stdout), "jobs")) {
-        let id = get(job, "job_id")
-        if l.job == "" { l.job = id.clone() }
-        l.jobs.push("$id  ${get(job, "state")}  ${std.json.encode(field(job, "progress"))}")
-    }
-}

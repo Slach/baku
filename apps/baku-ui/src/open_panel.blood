@@ -1,0 +1,28 @@
+namespace baku
+
+extern service OpenPanel {
+    fn prepare() = "baku_panel_prepare"
+    fn show() -> u32 = "baku_panel_show"
+    fn result(mut bytes: [u8]) -> i32 = "baku_panel_result"
+}
+
+fn file_panel_tick(mut d: Workspace) -> bool needs { OpenPanel } {
+    if !std.os.macos() { return false }
+    if d.browse {
+        d.browse = false
+        d.picking = OpenPanel.show() != 0
+        d.error = if d.picking { "" } else { "Couldn’t open the file chooser" }
+        return true
+    }
+    if !d.picking { return false }
+    let buf = Vec.filled(4096,0u8)
+    let n = OpenPanel.result(mut buf)
+    if n == 0 { return false }
+    d.picking = false
+    if n > 0 {
+        d.picked = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+        if d.picked == "" { d.error = "Couldn’t read the selected path" }
+    } else if n != -1 { d.error = "The selected path is too long" }
+    OpenPanel.prepare()
+    true
+}

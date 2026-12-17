@@ -1,0 +1,53 @@
+# Director Studio design
+
+An open workspace should answer three questions at a glance: **What am I
+looking at? Where am I working? What can I do now?** Let the scene or film
+answer the first. Keep the other two in one 48 pt bar.
+
+## Put the result at the point of action
+
+- The workspace name opens a left sheet immediately below the trigger.
+  Director opens on the right. Never send the eye across the canvas to find
+  the result of a click. A shortcut opens the same surface as its button.
+- Keep the canvas size stable between drawers. A drawer appears complete
+  on the next frame. Escape or a press outside dismisses the switcher;
+  that press must not also select an object or move the playhead.
+- Preserve keyboard focus while typing. Give every control a stable AX name
+  and a label describing the action, even when only the symbol is drawn.
+
+## Spend space on the work
+
+- Reserve 80 pt for macOS window controls and 16 pt at the trailing edge.
+  Test actual painted bounds at 900–2560 pt, including an armed confirmation.
+  Collapse secondary labels and worker detail before shortening the work's
+  name. Elide long names in the middle so the distinguishing suffix survives.
+- Prefer the project's explicit title. Otherwise look past storage folders
+  such as `edit/film` for the project name. Label a different session
+  separately. Never make people infer which of two unlabeled names is live.
+- Show only available actions. No idle Cancel Job, build without an editable
+  film, or idle-worker badges. Confirm cancellation in place against the
+  displayed job and session. Keep secondary controls in their owning panel.
+- Float shading and camera controls on the image. No permanent navigation
+  strip or tutorial footer. Attach scene context to a conversation silently.
+
+## Establish a quiet hierarchy
+
+- Use the shared neutral surfaces, ink, spacing and motion tokens. Separate
+  surfaces by a single device-pixel edge. Reserve accent for focus, selection
+  or a meaningful change; pair error color with words.
+- Use 12–13 pt for controls, 16 pt for panel titles and tabular digits
+  for changing values. Text needs 4.5:1 contrast; essential marks need 3:1.
+  Keep capsule insets even, with concentric corners and equal segment widths.
+- Direct manipulation follows the pointer. Do not animate layout on resize.
+  Show errors where the correction belongs; keep input intact for retry.
+
+## Frame the shot, not the file
+
+- Start and fit on the active camera's viewing axis, framing the on-set
+  geometry. Exclude oversized flat backdrops and parked actors from fit,
+  not rendering or explicit selection. C shows the authored camera gate.
+- Scale zoom, depth precision and ambient occlusion to the subject. Preserve
+  a hand-composed orbit through edits. In a still frame, broad clay surfaces
+  must read as continuous tones, without stippled shadows.
+- Before shipping, inspect a real scene at normal and narrow widths. Test
+  hit regions as well as pixels: the HUD owns its buttons, not the canvas.

@@ -1,10 +1,10 @@
 namespace engine
 
-// The worker publishes world-space triangles in metres, +Y up, -Z forward.
-// Bounds are min xyz, max xyz. Each part is one object/material batch.
-@derive(std.Json)
-pub struct Part { name: str, color: Vec<f32>, bounds: Vec<f32>, count: u64, reuse: bool = false }
-@derive(std.Json)
+// Each part instances one immutable object-local mesh. Its matrix and
+// min/max bounds are in renderer space (metres, +Y up, -Z forward).
+@derive(std.Json, Clone)
+pub struct Part { name: str, color: Vec<f32>, bounds: Vec<f32>, count: u64, slot: u64 = 0, world: Vec<f32> = [] }
+@derive(std.Json, Clone)
 pub struct Packet {
     parts: Vec<Part> = [], bounds: Vec<f32> = [], objects: Vec<str> = []
     camera: str = "", lens: f32 = 0.0, aspect: f32 = 1.5, pose: Vec<f32> = []
@@ -37,5 +37,58 @@ pub fn Rig.fit(mut c: Rig, bounds: Vec<f32>, aspect: f32) {
 
 pub fn Rig.dolly(mut c: Rig, steps: f32) {
     c.gate = false
-    c.distance = std.num.clamp(c.distance * std.f32.pow(0.9, std.num.clamp(steps, -12.0f32, 12.0f32)), c.radius * 0.001, c.radius * 500.0)
+    // Exponential steps keep trackpad deltas continuous at any world scale.
+    let factor = std.f32.exp(-0.10536052 * std.num.clamp(steps,-2.0f32,2.0f32))
+    let closest = std.f32.max(0.02,c.radius * 0.025)
+    c.distance = std.num.clamp(c.distance * factor,closest,std.f32.max(closest,c.radius * 80.0))
 }
+
+// Parts for one object are contiguous material batches. Measure the union
+// once per object, so a many-material floor gets just one vote in the median.
+@derive(Copy)
+struct Span { first: u64, end: u64, length: f32, thin: bool }
+
+pub fn framing_parts(p: Packet, name: str) -> Vec<u64> {
+    let groups: Vec<Span> = []
+    let sizes: Vec<u32> = []
+    let ids: Vec<u64> = []
+    let i = 0u64
+    while i < p.parts.len() {
+        let start = i
+        let b = p.parts[i].bounds.clone()
+        i += 1
+        while i < p.parts.len() && p.parts[i].name == p.parts[start].name {
+            for j in 0..3u64 {
+                b[j] = std.f32.min(b[j],p.parts[i].bounds[j])
+                b[j+3] = std.f32.max(b[j+3],p.parts[i].bounds[j+3])
+            }
+            i += 1
+        }
+        if name != "" && p.parts[start].name == name {
+            for j in start..i { ids.push(j) }
+            return ids
+        }
+        let x = b[3]-b[0]
+        let y = b[4]-b[1]
+        let z = b[5]-b[2]
+        let a = std.f32.max(x,std.f32.max(y,z))
+        let c = std.f32.min(x,std.f32.min(y,z))
+        let mid = x+y+z-a-c
+        // Rotate the footprint test with the plane (floor, ceiling or wall).
+        groups.push(Span { first:start,end:i,length:a,thin:c <= a*0.03 && mid >= a*0.20 })
+        // Positive IEEE floats sort by their unsigned representation.
+        if a > 0.0 && std.f32.is_finite(a) { sizes.push(std.f32.to_bits(a)) }
+    }
+    sizes.sort()
+    let limit = if sizes.len() == 0 { 0.0f32 } else { 8.0 * std.f32.from_bits(sizes[(sizes.len()-1)/2]) }
+    for group in groups {
+        if group.thin && group.length > limit { continue }
+        for j in group.first..group.end { ids.push(j) }
+    }
+    if ids.len() == 0 { for j in 0..p.parts.len() { ids.push(j) } }
+    ids
+}
+
+pub fn Rig.near(c: Rig) -> f32 { std.f32.max(0.01,c.distance*0.005) }
+pub fn Rig.far(c: Rig) -> f32 { std.f32.max(c.distance*40.0,c.radius*20.0) }
+pub fn Rig.ao_radius(c: Rig) -> f32 { std.num.clamp(c.distance*0.05,0.04f32,1.2f32) }

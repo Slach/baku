@@ -7,7 +7,9 @@ pub fn NoFrame.release(move frame: NoFrame) {}
 pub fn Monitor.take_frame(m: Monitor) -> Option<NoFrame> { .None }
 pub fn Monitor.fallback(mut m: Monitor, w: u64, h: u64) -> bool { false }
 pub struct Monitor { shared: bool = false, pixels: Vec<u8> = [] }
-pub fn Monitor.upload(mut m: Monitor, p: Packet, bytes: [u8]) -> bool needs { engine.gpu.Dawn } { false }
+pub fn Monitor.reset(mut m: Monitor) {}
+pub fn Monitor.store(mut m: Monitor, bytes: [u8]) -> bool { false }
+pub fn Monitor.mark_triangle(m: Monitor, part: Part, face: u64, mut zones: Vec<f32>) {}
 pub fn Monitor.paint(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flagged: Vec<str>, w: u64, h: u64) -> bool needs { engine.gpu.Dawn } { false }
 pub fn Monitor.pick(m: Monitor, p: Packet, c: Rig, u: f32, v: f32) -> str { "" }
 pub fn Monitor.close(m: Monitor) needs { engine.gpu.Dawn } {}

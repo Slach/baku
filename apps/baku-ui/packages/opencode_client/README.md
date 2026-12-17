@@ -70,13 +70,13 @@ history to reconcile a gap when a server does not replay missed events.
 
 ## Standalone tests
 
-From the workspace root, point the paths below at this package. The Python
+From the workspace root, point the paths below at this package. The Node.js
 standard library and `openssl` supply the disposable loopback servers and test
 CA. No public network or existing service is needed for the mock checks.
 
 ```sh
 blood load .
-python3 opencode_client/mock.py blood test opencode_client/client_tests.blood \
+node opencode_client/mock.mjs blood test opencode_client/client_tests.blood \
   --engine native --timeout 100 --show-output
 ```
 

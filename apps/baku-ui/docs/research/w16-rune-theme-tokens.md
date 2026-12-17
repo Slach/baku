@@ -1,6 +1,6 @@
-## Dark theme colour tokens: Anomaly Rune
+## Dark theme colour tokens: Rune
 
-Source legend: `theme.rs`, `profiles.rs`, `color.rs`, `surface.rs`, `theme_tests.rs` = `crates/anomaly-rune-ui/src/...`; `oc-theme.json` = `rune-theme-opencode@aa57d4b:themes/opencode/assets/theme.json`; `oc-lib.rs` = same revision `themes/opencode/src/lib.rs`. The dependency revision is pinned at `Cargo.toml:18`, and `theme.rs:279` clones its kit.
+Source legend: `theme.rs`, `profiles.rs`, `color.rs`, `surface.rs`, `theme_tests.rs` = the shared kit; `oc-theme.json` = `themes/opencode/assets/theme.json`; `oc-lib.rs` = same revision `themes/opencode/src/lib.rs`. The dependency revision is pinned at `Cargo.toml:18`, and `theme.rs:279` clones its kit.
 
 ### Exact tokens
 

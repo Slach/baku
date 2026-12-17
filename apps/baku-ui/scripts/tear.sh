@@ -3,12 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export BLOOD_BIN="$HOME/.local/blood-0.0.4/blood"
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$PATH:$HOME/.local/bin"
 uname -sm
 scripts/blood --version
 scripts/blood --version | grep -q '^blood 0\.0\.4 '
 ba --version
 mkdir -p target
+scripts/fixture.sh
 tests=(src/studio_tests.blood src/tear_pbt_tests.blood src/tear_mbt_tests.blood)
 if [[ -f deps/engine/src/metal.blood ]]; then tests+=(deps/engine/src/metal.blood); fi
 scripts/blood test "${tests[@]}" \
@@ -21,6 +22,6 @@ scripts/blood build baku.main -o "$out/studio"
     --frame 142 --since 6 --screenshot "$out/frame.png"
 test -s "$out/frame.png"
 echo "Native offscreen capture passed"
-python3 scripts/test-visibility.py
-python3 packages/opencode_client/mock.py scripts/blood test packages/opencode_client/client_tests.blood \
+node scripts/test-visibility.mjs
+node packages/opencode_client/mock.mjs scripts/blood test packages/opencode_client/client_tests.blood \
     --engine native --timeout 100 --show-output

@@ -1,0 +1,140 @@
+namespace baku
+
+// All three readers are nonblocking and independent. A preview or a lint
+// sweep never takes ownership of the persistent subscription socket.
+struct SceneLink {
+    root: str, watch: Rpc = Rpc {}, preview: Rpc = Rpc {}, lint: Rpc = Rpc {}
+    state: DeltaState = DeltaState {}, retry_at: u64 = 0, lint_at: u64 = 0
+    trace: bool = false
+}
+
+fn SceneLink.close(mut link: SceneLink) needs { std.sys.Net } {
+    link.watch.close()
+    link.preview.close()
+    link.lint.close()
+    link.state = DeltaState {}
+    link.watch.rx.clear()
+    link.retry_at = 0
+    link.lint_at = 0
+}
+
+fn connect(mut s: Studio, mut link: SceneLink) needs { std.sys.Net } {
+    link.close()
+    if s.vp.session != "" && !s.desk.detached {
+        s.object = ""
+        s.finding = NONE
+        s.linted = false
+        s.findings.clear()
+        s.details.clear()
+    }
+    s.vp = SceneView {}
+    if !s.scene || !engine.HAS_SCENE || s.live.session == "" { return }
+    s.status = ""
+    s.vp.session = s.live.session.clone()
+}
+
+fn disconnect(mut s: Studio, mut link: SceneLink, now: u64) needs { std.sys.Net } {
+    let why = link.watch.error.clone()
+    link.close()
+    link.retry_at = now + 1000000000
+    s.vp.cycles = false
+    s.vp.requested = false
+    if !s.vp.offline { s.event = "scene_disconnect" }
+    s.vp.offline = true
+    s.status = first(why,"Waiting for a live session")
+}
+
+fn watch_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn } {
+    let now = std.sys.Clock.now()
+    if now < link.retry_at { return false }
+    if link.watch.raw < 0 && !link.watch.open(link.root,s.vp.session,"session.watch") {
+        disconnect(mut s,mut link,now)
+        return true
+    }
+    let prior = link.watch.rx.len()/16777216
+    let status = link.watch.poll()
+    if link.trace && link.watch.rx.len()/16777216 > prior {
+        std.sys.Stdio.eprintln("Receiving ${link.watch.rx.len()} of ${link.watch.size} bytes")
+    }
+    if status == 0 { return false }
+    if status < 0 {
+        if link.trace { std.sys.Stdio.eprintln("Watch closed: ${link.watch.error}") }
+        disconnect(mut s,mut link,now)
+        return true
+    }
+    if !accept_frame(mut link.state,link.watch,mut gpu) {
+        if link.trace { std.sys.Stdio.eprintln("Rejected mesh bank at ${link.state.meshes.len()}") }
+        link.watch.error = "Incomplete scene update. Reconnecting…"
+        disconnect(mut s,mut link,now)
+        return true
+    }
+    if link.trace {
+        std.sys.Stdio.eprintln("Scene revision ${link.state.revision}: ${link.watch.offset} header bytes, ${link.watch.size} mesh bytes, ${link.state.meshes.len()} cached")
+    }
+    link.watch.advance()
+    link.lint.close()
+    link.lint_at = now+1200000000
+    let p = link.state.packet.clone()
+    adopt_scene(mut s,move p,.Null)
+    true
+}
+
+fn poll_preview(mut s: Studio, mut link: SceneLink, mut sh: ui.WindowShell) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    if !s.vp.cycles { link.preview.close(); return false }
+    if s.vp.requested {
+        s.vp.requested = false
+        let _ = link.preview.open(link.root,s.vp.session,"scene.preview")
+    } else if link.preview.raw < 0 { return false }
+    let status = link.preview.poll()
+    if status == 0 { return false }
+    if status > 0 && link.preview.size > 0 {
+        let data = link.preview.rx.view_of()
+        if (try image.decode(data[link.preview.offset..link.preview.offset+link.preview.size],image.Caps {})) is .Ok(frame) {
+            s.vp.preview = upload_plate(frame,mut sh,3)
+        }
+    }
+    if s.vp.preview.image.is_none() {
+        s.vp.cycles = false
+        s.status = first(link.preview.error,"Scene preview unavailable")
+    }
+    link.preview.close()
+    s.event = "preview_complete"
+    true
+}
+
+fn poll_lint(mut s: Studio, mut link: SceneLink, gpu: engine.Monitor) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    // The broker intentionally exposes only observation and preview.
+    if s.vp.offline || machine_of(s.vp.session) != "local" || s.vp.version == 0 { return false }
+    if s.vp.refresh {
+        link.lint_at = 1
+        s.vp.refresh = false
+    }
+    if link.lint_at != 0 && std.sys.Clock.now() >= link.lint_at {
+        link.lint_at = 0
+        let _ = link.lint.open(link.root,s.vp.session,"scene.lint")
+    }
+    if link.lint.raw < 0 { return false }
+    let status = link.lint.poll()
+    if status == 0 { return false }
+    link.lint.close()
+    if status < 0 { s.status = first(link.lint.error,"Lint unavailable"); return true }
+    let direct = field(link.lint.header,"result")
+    let report = if direct is .Null { link.lint.header.clone() } else { direct }
+    lint_report(mut s,report)
+    s.vp.packet.zones.clear()
+    if s.vp.shading == 3 { s.vp.dirty = true }
+    for hit in values(field(report,"findings")) {
+        if get(hit,"triangle") == "" { continue }
+        let name = index(field(hit,"objects"),0)
+        for part in s.vp.packet.parts {
+            if part.name == name { gpu.mark_triangle(part,num(hit,"triangle"),mut s.vp.packet.zones) }
+        }
+    }
+    let name = s.object.clone()
+    choose_object(mut s,name)
+    s.event = "scene_lint"
+    true
+}

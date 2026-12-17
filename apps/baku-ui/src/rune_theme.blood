@@ -1,10 +1,6 @@
 namespace baku
 
-// Anomaly Rune's dark palette, ported token for token: the neutrals, borders and type scale are
-// OpenCode v2's (`rune/themes/opencode/assets/theme.json`), the status roles, accent, button
-// materials, radii and rims are `anomaly-rune-ui`'s (`theme.rs`, `color.rs`, `button.rs`,
-// `surface.rs`). Rune blends authored alphas in sRGB, so every tint here is resolved over its
-// ground with `mix` into one opaque colour: the same pixels on Metal and wgpu.
+// Resolve authored sRGB alphas over their ground with `mix` into one opaque colour: the same pixels on Metal and wgpu.
 
 pub const DEEP: u32 = 0x080808
 pub const PAGE: u32 = 0x121212

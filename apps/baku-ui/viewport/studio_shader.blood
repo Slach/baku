@@ -22,7 +22,7 @@ struct Point {
     let wp = items[id].world * vec4f(xyz,1);
     let bits = floor(uv.y * 0.5);
     let v = uv.y - bits * 2.;
-    return Point(camera.vp * wp, n, wp.xyz, vec3f(uv.x,v,1.-uv.x-v), u32(bits),id);
+    return Point(camera.vp * wp, (items[id].normal * vec4f(n,0)).xyz, wp.xyz, vec3f(uv.x,v,1.-uv.x-v), u32(bits),id);
 }
 fn studio(p: Point, ambient: f32, sun: f32) -> vec4f {
     let obj = items[p.id];
@@ -34,13 +34,15 @@ fn studio(p: Point, ambient: f32, sun: f32) -> vec4f {
     let n = normalize(p.normal);
     let v = normalize(camera.eye.xyz-p.world);
     let l = normalize(camera.key.xyz);
-    let rim = pow(1.-max(0.,dot(n,v)),3.);
+    let rim = pow(1.-clamp(dot(n,v),0.,1.),3.);
     let diffuse = max(0.,dot(l,n)*0.84+0.16);
-    let spec = pow(max(0.,dot(n,normalize(v+l))),35.);
+    let spec = pow(max(0.,dot(n,normalize(v+l))),23.);
     let fill = mix(vec3f(.12,.105,.11),vec3f(.45,.52,.64),n.y*0.5+0.5);
     let tint = mix(obj.color.rgb,vec3f(1.,.46,.08),selected*.55);
-    var c = tint*(fill*ambient*ambient + vec3f(1.,.94,.86)*diffuse*sun*(.55+.34*ambient));
-    c += (rim*.14 + spec*.22)*ambient;
+    let visibility = mix(.72,1.,ambient);
+    let key = mix(.80,1.,sun);
+    var c = tint * (fill + vec3f(1.,.94,.86)*diffuse*key*.83)*visibility;
+    c += (rim*.095 + spec*.12)*visibility;
     c = pow(max(vec3f(0.),c),vec3f(.4545));
     if mode==1. { c = mix(c,vec3f(.05,.068,.085),wire*.84); }
     if mode==2. {
@@ -49,12 +51,25 @@ fn studio(p: Point, ambient: f32, sun: f32) -> vec4f {
     }
     return vec4f(c,1.);
 }
+// Resolve the screen-space masks before lighting. A normalized tent kernel
+// suppresses isolated samples without averaging surface colors or normals.
+fn soft(mask: texture_2d<f32>, at: vec2i) -> f32 {
+    let hi = vec2i(textureDimensions(mask))-vec2i(1);
+    var sum = 0.;
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let weight = f32((2-abs(i))*(2-abs(j)));
+            sum += textureLoad(mask,clamp(at+vec2i(i,j),vec2i(0),hi),0).r*weight;
+        }
+    }
+    return sum/16.;
+}
 @fragment fn fs_main(p: Point) -> @location(0) vec4f { return studio(p,1.,1.); }
 @fragment fn fs_screen(p: Point) -> @location(0) vec4f {
-    return studio(p,textureLoad(ao,vec2i(p.clip.xy),0).r,1.);
+    return studio(p,soft(ao,vec2i(p.clip.xy)),1.);
 }
 @fragment fn fs_combined(p: Point) -> @location(0) vec4f {
     let xy = vec2i(p.clip.xy);
-    return studio(p,textureLoad(ao,xy,0).r,textureLoad(contact,xy,0).r);
+    return studio(p,soft(ao,xy),soft(contact,xy));
 }
 "

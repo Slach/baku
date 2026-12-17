@@ -11,5 +11,12 @@ Package {
         Dep { name: "ui_kit" }
         Dep { name: "image", allow_ffi: true }
     ]
-    ffi: .Some { value: Ffi {} }
+    ffi: .Some { value: Ffi {
+        symbols: ["baku_panel_*", "connect"]
+        macos: Link {
+            c_sources: ["open_panel.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "UniformTypeIdentifiers", "QuartzCore"]
+        }
+    } }
 }

@@ -39,6 +39,7 @@ before shrinking. A smaller explanation must fail for the same reason.
 | P-UI-5 | 16 bursts × 16 frames | AX identity, monitor, atomic snapshot, complete append-only log and replayed Hex fields, including multiple writes per millisecond. Also checks every truncated prefix of project/farm fixtures, invalid input, empty cuts and missing PNGs. |
 | P-UI-6 | 128 revisions + 40 layouts; Metal adds 400 rigs and 201 picks | Reconcile selection, bounds, lint and context across deltas. Cycle every display state and audit frames. Check frustum containment, orbit limits, pan orthogonality, zoom inversion, projected hit/miss rays and nearest-face choice. |
 | P-UI-7 | 64 drawer layouts, 256 switches, a 60-key burst and one daemon fixture | Audit Workspace and Director, validate host and session identity across reconnects, isolate editing and Escape, verify queued context does not follow subsequent selections, and check active-layer visibility against evaluated geometry. |
+| P-UI-8 | 1,661 desktop widths, six sheet sizes, three model scales and a camera fixture | Check window-space controls against traffic-light and trailing insets, show Cancel only for an active job, open the sheet under its trigger, preserve explicit titles, ignore giant planes and off-camera props for fit, and bound dolly, clip planes and AO. |
 | M-UI-1 | 100 trials × 25 transitions | A separate director model checks frame, viewport, playback, workspace, inspector, track masks, comparison, picks, revisions, pins, acknowledgement, deadlines, dispatch and dimensions after each step. Replay uses slab Tape, presented controls, Studio messages, the host's wheel and scrub functions, real `ba` commits, external edits, farm/PNG faults and file export. |
 
 P-UI-1 through P-UI-6 and M-UI-1: **1,876 portable property cases, 601 additional Metal cases and 2,500 model transitions**,
@@ -98,31 +99,27 @@ are checked against the window's node reservation, not claimed allocation-free.
   shrink to that single action and pass with the mutation removed. Faults
   exist only in the test driver.
 
-## Real session regression (macOS)
+## Workspace, visibility and live sessions
 
-Build the [Metal viewer](README.md#live-scene-on-apple-silicon), then run
-`python3 scripts/test-scene.py` on the desktop with screen capture permission,
-Swift, NumPy and Pillow. The test starts its own uniquely named `ba` session
-and an interactive `target/baku-ui` with a disposable UI home. Separate
-`ba script` calls add, move and delete a mesh. Each step checks the published
-world bounds and inventory, captures that PID's WindowServer image, and
-compares changed pixels on each side of the viewport, excluding the UI.
-Latency is measured to the context write following the external-slot upload.
-The test shuts down its own session in a `finally` block.
+`scripts/tear.sh` runs the evaluated-snapshot visibility check on a disposable
+daemon. The posed hero is linked through visible and hidden collections.
+The test checks the binary position and inventory with disabled viewport
+and excluded parents, object viewport/render flags, local hide, WIRE and
+BOUNDS helpers. Collection render-only flags are not exposed by the stream.
 
-## Workspace, visibility and remote checks
+**P-UI-9** splits the length and binary payload, coalesces a heartbeat,
+checks malformed lengths and indices, applies a transform-only patch,
+clears a camera, removes and restores an instance and rejects stale hashes
+after a new subscription.
 
-`scripts/tear.sh` also runs `scripts/test-visibility.py` on a disposable
-daemon. The fixture has a posed mesh linked through visible and hidden
-collection paths, two disabled parents, object viewport/render flags,
-local hide, WIRE and BOUNDS helpers. Both the surviving inventory and the
-evaluated vertex position are checked.
-
-For a real remote pixel and reconnect test, run
-`BAKU_TEST_HOST=render python3 scripts/test-scene.py` on macOS using a
-configured SSH alias. It creates a unique session on that host and checks
-the local Metal window. It also shuts down the test daemon, verifies the
-offline state, restarts the same name with new geometry and verifies recovery.
+For a live regression, build the [Metal viewer](README.md#live-scene-on-apple-silicon)
+and observe a disposable session with `--scene-stats` and a separate UI home.
+Add, move and remove a visible object from a second client. Compare inventory,
+bounds and WindowServer captures after each `scene_delta` event. Moving the
+object should report zero mesh bytes. Stop the test session and restart it
+under the same name. Check the offline state and a fresh snapshot. Repeat
+with a paired peer using `--session studio:layout`. The context timestamp
+follows external-slot upload; it does not measure display scan-out.
 
 The Director connection property checks editor layout, masked credentials,
 endpoint validation and the immutable target of an in-flight turn. The HUD

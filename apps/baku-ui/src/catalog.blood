@@ -1,0 +1,132 @@
+namespace baku
+
+@derive(std.Json)
+struct Catalog {
+    rows: Vec<Destination> = [], error: str = "", session: str = "", film: str = ""
+}
+
+fn list_live(mut out: Catalog, runtime: str, peer: str) needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Sleep } {
+    let rpc = Rpc {}
+    defer rpc.close()
+    let address = if peer == "" { "" } else { "$peer:" }
+    let connected = rpc.open(runtime,address,"session.list")
+    // A direct session also answers session.list, without a running broker.
+    if !connected && peer == "" {
+        let entries = std.sys.Fs.list("$runtime/sessions") ?? []
+        for file in entries {
+            if file.kind != .File || !file.name.ends_with(".json") { continue }
+            let name = file.name[0..file.name.len-5]
+            if rpc.open(runtime,name,"session.list") { connected = true; break }
+        }
+    }
+    if !connected {
+        if peer != "" { out.error = "No broker for $peer" }
+        return
+    }
+    let deadline = std.sys.Clock.now()+6000000000
+    loop {
+        let status = rpc.poll()
+        if status < 0 || std.sys.Clock.now() >= deadline {
+            out.error = first(rpc.error,"Session list unavailable")
+            return
+        }
+        if status > 0 { break }
+        std.sys.Sleep.sleep(4000000)
+        continue
+    }
+    for entry in values(field(rpc.header,"entries")) {
+        if get(entry,"state") != "running" { continue }
+        let name = get(entry,"session")
+        if name == "" { continue }
+        out.rows.push(Destination { kind:"session",title:name.clone(),path:"$address$name" })
+    }
+}
+
+fn add_file(mut out: Catalog, path: str) needs { std.sys.Fs } {
+    if out.rows.len() >= 224 || !(std.sys.Fs.exists(path) ?? false) { return }
+    for item in out.rows { if item.path == path { return } }
+    let parts = path.split("/")
+    let name = parts[parts.len()-1]
+    if name == "project.json" {
+        let title = project_name(path,get(read(path),"title"))
+        out.rows.push(Destination { kind:"film",title,path:path.clone() })
+    } else if std.text.lower(name).ends_with(".blend") {
+        out.rows.push(Destination { kind:"blend",title:name.clone(),path:path.clone() })
+    }
+}
+
+fn scan(mut out: Catalog, root: str, depth: u64, mut budget: u64) needs { std.sys.Fs } {
+    if root == "" || depth > 12 || budget == 0 || out.rows.len() >= 224 { return }
+    budget -= 1
+    let files = std.sys.Fs.list(root) ?? []
+    let dirs: Vec<str> = []
+    let assets: Vec<str> = []
+    for file in files {
+        let n = file.name
+        if n.starts_with(".") || file.hidden { continue }
+        if file.kind == .File && (n == "project.json" || std.text.lower(n).ends_with(".blend")) {
+            assets.push(n.clone())
+        } else if file.kind == .Dir && n != "node_modules" && n != "target" && n != "vendor" && n != "history" && n != "deps" && n != "pkg" {
+            dirs.push(n.clone())
+        }
+    }
+    assets.sort()
+    dirs.sort()
+    for n in assets { add_file(mut out,"$root/$n") }
+    for n in dirs { scan(mut out,"$root/$n",depth+1,mut budget) }
+}
+
+fn remember(home: str, file: str) needs { std.sys.Fs } {
+    let recent: Vec<str> = [file.clone()]
+    for item in values(read("$home/ui-recent.json")) {
+        let path = scalar(item,"")
+        if recent.len() < 16 && path != "" && path != file { recent.push(path) }
+    }
+    let _ = try std.sys.Fs.write_atomic("$home/ui-recent.json",std.json.encode(recent))
+}
+
+fn open_asset(mut out: Catalog, req: WorkspaceRequest) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let path = std.sys.Fs.resolve(req.path) ?? ""
+    if path.ends_with("/project.json") {
+        out.film = path[0..path.len-13].clone()
+    } else if std.text.lower(path).ends_with(".blend") {
+        // The sole launch is an explicit request to start a new document.
+        // Observation never starts or replaces another user's session.
+        let name = "studio-${std.sys.Clock.now()}"
+        let cmd = std.sys.command("ba")
+        for a in ["--session",name.clone(),"session.open","--path",path.clone()] { std.sys.arg(mut cmd,a) }
+        std.sys.timeout(mut cmd,180000000000)
+        let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if result.is_none() { out.error = "Couldn’t open this blend file"; return }
+        out.session = name
+    } else { out.error = "Choose a .blend or project.json"; return }
+    remember(req.home,path)
+}
+
+fn open_worker(box: str) -> u8 needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Sleep, std.sys.Fs } {
+    let req = std.json.decode<WorkspaceRequest>(std.sys.Fs.read_text("$box/request") ?? "") ?? return 1
+    let out = Catalog {}
+    if req.kind == "catalog" {
+        list_live(mut out,req.runtime,"")
+        for item in values(read("${req.home}/ui-recent.json")) { add_file(mut out,scalar(item,"")) }
+        let budget = 4096u64
+        for roots in req.roots {
+            for root in roots.split(":") {
+                if root != "" {
+                    let dir = std.sys.Fs.resolve(root) ?? ""
+                    scan(mut out,dir,0,mut budget)
+                }
+            }
+        }
+        let _ = try std.sys.Fs.write_atomic("$box/progress",std.json.encode(out))
+        let seen: Vec<str> = []
+        for raw in req.hosts.split(",") {
+            let peer = raw.trim()
+            if peer == "" || seen.contains(peer) { continue }
+            seen.push(peer.clone())
+            list_live(mut out,req.runtime,peer)
+        }
+    } else if req.kind == "asset" { open_asset(mut out,req) }
+    if (try std.sys.Fs.write_atomic("$box/done",std.json.encode(out))).is_err() { return 1 }
+    0u8
+}

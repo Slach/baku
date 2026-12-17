@@ -60,14 +60,14 @@ fn takes(s: Studio, mut v: ui.slab.View<Msg>, c: Clip) {
     let other = rival(c)
     section(mut v, "takes", "TAKES", "${c.takes.len()}")
     for i in 0..c.takes.len() {
-        if i % 4 != 0 { continue }
+        if i % 3 != 0 { continue }
         let row = v.row("takes$i", .Fill, .Fixed(26.0), 6.0)
-        for j in i..i + 4 {
+        for j in i..i + 3 {
             if j >= c.takes.len() { v.spacer("pad$j", .Fill, .Fill); continue }
             let take = c.takes[j]
             let picked = c.take == take
             button(mut v, k, Btn {
-                key: "inspector.take.$take", label: short(take, 8), value: "shot=${c.shot} take=$take selected=$picked"
+                key: "inspector.take.$take", label: short(take, 6), value: "shot=${c.shot} take=$take selected=$picked"
                 symbol: if picked { "checkmark" } else { "" }, selected: picked, fill: true, height: 26.0
                 tint: if picked { Role.Ok.signal() } else if take == other && s.ab { Role.Warn.signal() } else { 0u32 }
             }, .Pick { i: j })

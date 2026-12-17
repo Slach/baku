@@ -1,8 +1,7 @@
 namespace baku
 
 // Rune's widgets on `ui.slab`: one button mold in five materials, the two-step confirm, the
-// sliding segmented control, status pills, fact rows, cards and callouts. Geometry and colours
-// are `anomaly-rune-ui`'s; hover and press come from the window's ephemera through `Kit`.
+// sliding segmented control, status pills, fact rows, cards and callouts. Hover and press come from the window's ephemera through `Kit`.
 
 /// What a widget needs beyond the model: one device pixel in points, the control under the
 /// pointer, the one held down, and whether the host draws SF Symbols (macOS).

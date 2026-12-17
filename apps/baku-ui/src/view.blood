@@ -52,50 +52,72 @@ fn lane_role(state: str) -> Role {
     match state { "idle" => Role.Ok, "warming" => Role.Warn, "offline" => Role.Muted, _ => Role.Accent }
 }
 
+// Shorten long project names in the middle so version suffixes survive.
+fn header_name(name: str, limit: u64) -> str {
+    if name.len <= limit { return name.clone() }
+    let end = name.len - limit/3
+    while end < name.len && (name.byte(end) & 192u8) == 128u8 { end += 1 }
+    "${short(name,limit-limit/3)}${name[end..name.len]}"
+}
+
 fn header(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
     let k = s.kit
-    let bar = v.aligned("steer", .Fill, .Fixed(HEADER), 10.0, .Center)
-    paint(mut v, BASE, 0.0)
-    // Reserve macOS transparent-titlebar traffic-light inset (fullSizeContentView).
-    v.pad(ui.slab.Insets { left: if k.symbols { 80.0 } else { 16.0 }, top: 0.0, right: 16.0, bottom: 0.0 })
-    let title = if width < 1140.0 { "BAKU" } else { "BAKU  /  ${short(s.project.title,14)}" }
-    let suffix = if width >= 1420.0 && s.live.session != "" && s.project.title != s.live.session { " · ${short(s.live.session,14)}" } else { "" }
-    button(mut v,k,Btn { key:"workspace",label:"Workspace switcher",shown:"$title$suffix",value:"${s.project.dir} ${s.live.session}",tone:Tone.Ghost,symbol:"chevron.down",selected:s.desk.panel == WORKSPACES },.Drawer { panel:WORKSPACES })
-    // The revision carries what changed since the last one the director acknowledged; pressing
-    // it opens that list, where acknowledging is its own explicit button.
-    let fresh = s.diff.any()
-    let busy = s.live.job != "" || s.busy != ""
-    button(mut v, k, Btn {
-        key: "revision", label: "Revision r${s.project.revision}", value: if fresh { "since=r${s.diff.base} ${s.diff.summary}" } else { "reviewed" }
-        shown: "r${s.project.revision}", note: if fresh && width >= 1340.0 { "since r${s.diff.base}   ${short(s.diff.summary, if width >= 1660.0 && !busy { 32u64 } else { 12u64 })}" } else { "" }
-        symbol: if fresh { "circle.fill" } else { "" }, tint: ACCENT, tone: Tone.Neutral, round: true, height: 24.0
-    }, .Changes)
-    v.spacer("gap", .Fixed(4.0), .Fill)
-    segments(mut v, k, "mode", ["Edit", "Scene"], [if s.scene { "inactive" } else { "active" }, if s.scene { "active" } else { "inactive" }],
-        ["Edit", "Scene"], if s.scene { 1u64 } else { 0u64 }, 124.0, BASE, pick_mode)
-    v.spacer("push", .Fill, .Fill)
-    // The bar has one line: an armed question outranks the lanes, a running job outranks the third.
-    button(mut v,k,Btn { key:"director",label:"Director",value:"OpenCode · Cmd L",symbol:"bubble.left",tone:Tone.Neutral,selected:s.desk.panel == DIRECTOR,icon_only:width < 1260.0 },.Drawer { panel:DIRECTOR })
-    if width >= 1190.0 { status(s,mut v,false) }
-    let room = if s.armed != 0 || width < 1390.0 { 0u64 } else if width >= 1860.0 && !busy { 3u64 } else { 2u64 }
+    let job = s.live.job != "" && s.live.session != ""
+    let armed = job && s.armed != 0
+    let compact = width < 1120.0 || (job && width < 1320.0)
+    let bar = v.aligned("steer",.Fill,.Fixed(HEADER),if compact { 6.0 } else { 9.0 },.Center)
+    paint(mut v,BASE,0.0)
+    // Reserve 80 pt for the macOS traffic lights in full-size content.
+    v.pad(ui.slab.Insets { left:if k.symbols { 80.0 } else { 16.0 },top:0.0,right:16.0,bottom:0.0 })
+    let title = header_name(s.project.title,if compact { 18u64 } else if width < 1500.0 { 24u64 } else { 32u64 })
+    button(mut v,k,Btn { key:"workspace",label:"Open projects and sessions",shown:"BAKU  /  $title",
+        value:"Project ${s.project.title}  Session ${s.live.session}",tone:Tone.Ghost,symbol:"chevron.down",
+        selected:s.desk.panel == WORKSPACES },.Drawer { panel:WORKSPACES })
+    if width >= 1340.0 && !job && s.live.session != "" && s.project.title != s.live.session {
+        word(mut v,"session","Session  ${header_name(s.live.session,16)}",12.0,MEDIUM,MUTED)
+    }
+    if s.project.editable && (!compact || !job) {
+        let fresh = s.diff.any()
+        button(mut v,k,Btn {
+            key:"revision", label:"Revision r${s.project.revision}", shown:"r${s.project.revision}"
+            value:if fresh { "since=r${s.diff.base} ${s.diff.summary}" } else { "reviewed" }
+            symbol:if fresh { "circle.fill" } else { "" }, tint:ACCENT, tone:Tone.Quiet, round:true, height:24.0
+        },.Changes)
+    }
+    if !s.desk.standalone {
+        segments(mut v,k,"mode",["Edit","Scene"],[if s.scene { "inactive" } else { "active" },if s.scene { "active" } else { "inactive" }],
+            ["Edit","Scene"],if s.scene { 1u64 } else { 0u64 },124.0,BASE,pick_mode)
+    }
+    v.spacer("push",.Fill,.Fill)
+    // Activity earns space; idle workers and the empty job state stay in Farm.
+    if !compact && !armed && (job || s.busy != "" || s.vp.offline) { status(s,mut v,false) }
+    let room = if armed || width < 1390.0 { 0u64 } else if width >= 1850.0 { 2u64 } else { 1u64 }
     let count = 0u64
     for i in 0..s.live.workers.len() {
-        let w = s.live.workers[i]
-        if w.state == "offline" || count >= room { continue }
-        button(mut v, k, Btn {
-            key: "lane.${w.id}", label: "${short(w.name, 6)}  ${w.cycles} ${w.state}", value: "worker=${w.id} state=${w.state}"
-            shown: "${short(w.name, 6)} ${w.state}", icon_only:width < 1680.0, symbol: "circle.fill", tint: lane_role(w.state).signal(), tone: Tone.Quiet, height: 24.0
-        }, .WorkerAt { i })
+        let worker = s.live.workers[i]
+        if count >= room || !(worker.state == "warming" || worker.state == "running" || worker.state == "rendering") { continue }
+        button(mut v,k,Btn {
+            key:"lane.${worker.id}",label:"${short(worker.name,6)}  ${worker.cycles} ${worker.state}",
+            value:"worker=${worker.id} state=${worker.state}",shown:"${short(worker.name,6)} ${short(worker.state,8)}",
+            symbol:"circle.fill",tint:lane_role(worker.state).signal(),tone:Tone.Quiet,height:24.0
+        },.WorkerAt { i })
         count += 1
     }
-    vrule_in(mut v, k, "sep", 18.0)
-    // Cancel sits with the job it stops, away from Build, and asks once in place before it acts.
-    let job = s.live.job != "" && s.live.session != ""
-    confirm(mut v, k, Btn { key: "action.cancel", label: "Cancel Job", value: first(s.live.job, "no job"), symbol: "stop.fill", dim: !job },
-        s.armed != 0, "Confirm cancel  ${short(s.live.job, 14)}?", if s.armed == 0 { .Cancel } else { .Confirm { deadline: s.armed } })
-    button(mut v, k, Btn { key: "action.lint", label: "Lint", value: "session=${s.live.session}", symbol: "checkmark.seal", tone: Tone.Ghost, dim: s.live.session == "" }, .Lint)
-    button(mut v, k, Btn { key: "action.flag_retake", label: "Flag Retake", value: monitor_value(s), symbol: "flag.fill" }, .Flag)
-    button(mut v, k, Btn { key: "action.build", label: "Build", value: "revision=${s.project.revision}", symbol: "hammer.fill", tone: Tone.Primary, dim: !s.project.editable }, .Build)
+    let small = if compact { 34.0f32 } else { 0.0f32 }
+    button(mut v,k,Btn { key:"director",label:"Director",value:"OpenCode · Cmd L",symbol:"bubble.left",
+        selected:s.desk.panel == DIRECTOR,icon_only:compact,width:small },.Drawer { panel:DIRECTOR })
+    if s.live.session != "" && machine_of(s.live.session) == "local" {
+        button(mut v,k,Btn { key:"action.lint",label:"Lint",value:"session=${s.live.session}",symbol:"checkmark.seal",tone:Tone.Ghost,icon_only:compact,width:small },.Lint)
+    }
+    button(mut v,k,Btn { key:"action.flag_retake",label:"Flag Retake",value:monitor_value(s),symbol:"flag.fill",icon_only:compact,width:small },.Flag)
+    if s.project.editable {
+        button(mut v,k,Btn { key:"action.build",label:"Build",value:"revision=${s.project.revision}",symbol:"hammer.fill",tone:Tone.Primary,icon_only:compact,width:small },.Build)
+    }
+    if job {
+        vrule_in(mut v,k,"sep",18.0)
+        confirm(mut v,k,Btn { key:"action.cancel",label:"Cancel Job",value:s.live.job.clone(),symbol:"stop.fill" },
+            armed,"Cancel ${header_name(s.live.job,12)}?",if armed { .Confirm { deadline:s.armed } } else { .Cancel })
+    }
     v.end(move bar)
 }
 
@@ -151,6 +173,12 @@ pub fn workspace(s: Studio, mut v: ui.slab.View<Msg>) {
     header(s, mut v, width)
     rule(mut v, k, "edge", BASE)
     let middle = v.row("stage", .Fill, .Fill, 0.0)
+    // The two drawers trade the same reservation. The viewer keeps its
+    // dimensions while the workspace rail sits under its left-hand trigger.
+    if s.desk.panel == WORKSPACES {
+        switcher(s,mut v)
+        vrule(mut v,k,"left-edge",BASE)
+    }
     let main = v.col("viewer", .Fill, .Fill, 0.0)
     if live_view(s) {
         scene_canvas(s,mut v,width-SIDE-k.hair,height-HEADER-k.hair)
@@ -163,10 +191,11 @@ pub fn workspace(s: Studio, mut v: ui.slab.View<Msg>) {
         transport(s, mut v)
     }
     v.end(move main)
-    vrule(mut v, k, "side", BASE)
-    if s.desk.panel == WORKSPACES { switcher(s,mut v) }
-    else if s.desk.panel == DIRECTOR { director_chat(s,mut v) }
-    else { inspector(s, mut v) }
+    if s.desk.panel != WORKSPACES {
+        vrule(mut v,k,"side",BASE)
+        if s.desk.panel == DIRECTOR { director_chat(s,mut v) }
+        else { inspector(s,mut v) }
+    }
     v.end(move middle)
     if !s.scene {
         rule(mut v, k, "foot", BASE)

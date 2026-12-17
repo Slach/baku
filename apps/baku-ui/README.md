@@ -7,9 +7,11 @@ notes to an exact frame, and steer an existing `ba` session. Nothing here
 trims, moves or keyframes; the director looks and decides, `ba` edits. All
 code and dependencies for the console are local to this app.
 
-The look is Anomaly Rune's, ported token for token to `pkg/ui`
+The studio uses shared dark-theme tokens on `pkg/ui`
 (`src/rune_theme.blood`, `src/rune_kit.blood`). Why each control behaves the
 way it does is in [`docs/UI-UX-RESEARCH.md`](docs/UI-UX-RESEARCH.md).
+
+See [DESIGN.md](DESIGN.md) for the layout, framing and interaction rules.
 
 ## Build
 
@@ -26,6 +28,7 @@ The native shell detects headers **at compile time**, including for headless use
 cd apps/baku-ui
 scripts/blood --version
 scripts/sync-blood-ui.sh
+# Tests also require a watch-capable ba + ba-daemon, Node.js and OpenSSL.
 scripts/tear.sh
 scripts/blood build baku.main -o target/baku-ui
 target/baku-ui /absolute/path/to/film --session my-session
@@ -45,7 +48,7 @@ For the dense-layout tests, optionally symlink a real film directory to
 
 ## Live Scene on Apple Silicon
 
-Use Python 3.10+ with NumPy and a local engine checkout with its Dawn and SDL3
+Use a local engine checkout with its Dawn and SDL3
 dependencies already prepared. The sync script never fetches dependencies.
 It stages the engine, the app's `viewport/` adapter and the studio shader in
 ignored `deps/engine/`. Use an engine with `App.headless_iosurface` and
@@ -61,41 +64,42 @@ target/baku-ui --session my-session
 target/baku-ui /absolute/path/to/film --scene --session my-session
 ```
 
-Connecting by name uses `--no-start` and never replaces an existing scene.
-To choose a file or a running session instead, launch `target/baku-ui` without
-arguments. When running outside the app directory, supply absolute paths to
-both `--stream .../scripts/scene-stream.py` and `--studio .../scripts/studio.py`.
+Use a daemon supporting [session observation](../../SESSION-WATCH.md).
+Connecting by name only observes an existing session. To choose a file
+or running session, launch `target/baku-ui` without arguments.
 The default UI-only setup uses `scripts/sync-blood-gpu.sh --portable`
 when no engine has been staged. That build retains the film monitor and
 project inventory on Linux and macOS.
 
 - Drag to orbit, Shift-drag or middle-drag to pan, scroll to dolly. Click
   geometry to select its nearest front face. **F** frames the selection,
-  **A** fits the scene and **0** resets the orbit. **C** switches between
-  the orbit and the active perspective camera with safe area and thirds.
-- **Clay** uses studio illumination, screen-space AO and contact shadows.
+  **A** fits the set and **0** resets the orbit. Initial fit uses the active
+  perspective camera's viewing direction. Large planar backdrops and actors
+  parked outside the shot stay in the scene but do not determine its scale.
+  A manual orbit is preserved through resize. **C** switches between the
+  orbit and the camera gate (36 mm AUTO sensor fit) with safe area and thirds.
+- **Clay** uses studio illumination, full-resolution ambient occlusion and
+  high-quality contact shadows. The viewport smooths the visibility masks
+  before applying them to the light, leaving material edges sharp.
   **Shaded** reads material base colors. Both wire modes mask out
-  triangulation diagonals using original polygon loops. **Lint** marks
-  offending objects, triangle crossings and individual UV triangles when
-  reported. Select a finding or an outliner row to follow it in the view.
-- **Cycles** requests a four-sample PNG from the session camera.
-  **Back to 3D** restores the interactive view. The preview is a still.
-- `scripts/scene-stream.py` checks the daemon PID and command counter every
-  250 ms when idle. Changes trigger an evaluated mesh read, including corner
-  normals, world transforms and material slots. The extractor walks the
-  active view layer, requiring a visible, render-enabled collection path.
-  Hidden, render-disabled, wire and bounds helpers are omitted. Meshes use
-  the evaluated pose and modifiers. The worker stages changed binary triangles
-  before atomically publishing the manifest. Unchanged slots retain their
-  picking geometry and GPU buffers. Lint runs afterward; results belong to the corresponding
-  geometry digest. The worker log lives
-  under `~/.baku/viewport-<pid>-<clock>/log` while connected.
+  triangulation diagonals using the original polygon edge masks. **Lint**
+  highlights local findings. Select an outliner row to follow it in the view.
+- **Preview** requests a PNG from the active camera using the session's
+  render engine. **Back to 3D** restores the interactive view.
+- Blood connects to the registered session socket below `BAKU_RUNTIME_DIR`
+  (default `~/.baku`) or to `farm/watch.sock` for a paired peer. The
+  nonblocking reader consumes length-prefixed JSON and binary mesh data,
+  validates sizes, indices and BLAKE3 digests, and applies revisions in order.
+  Each hash owns one picking mesh and GPU slot for the subscription. Moving
+  an instance updates its matrix without uploading its mesh again. The
+  client only requests local lint after a quiet interval or an explicit
+  action. Use `--scene-stats` to see incoming revision and buffer sizes.
 - On Metal, Dawn renders directly into a new IOSurface for each update.
   `take_iosurface()` waits for the producer queue. `bind_external` retains
   the completed surface in slot 2, and the viewer immediately releases its
   own reference, even on bind failure. Replacing the slot lets in-flight
   Metal work finish with the prior texture. Switching sessions or closing
-  the window clears the slot. Film plates (1) and Cycles (3) are separate.
+  the window clears the slot. Film plates (1) and previews (3) are separate.
 - If native sharing is unavailable, the viewer uses an ordinary headless
   renderer with `read_pixels` and `upload_external`. A failed take or bind
   migrates the resident mesh bank and redraws on this path. `--rgba` forces
@@ -117,7 +121,8 @@ project inventory on Linux and macOS.
 
 ## Workspaces and steering
 
-Click the **BAKU** breadcrumb or press **⌘O / ⌘K**. Choose an existing
+Click the **BAKU** breadcrumb or press **⌘O / ⌘K** for the left workspace
+sheet. Press Escape or click outside it to dismiss. Choose an existing
 session, a `.blend` or a film's `project.json`. **Open file…** invokes the
 macOS chooser. File opens and session discovery run in a worker. The
 switcher checks local and configured remote session registries with
@@ -133,16 +138,10 @@ target/baku-ui --host render --session layout
 ```
 
 `BAKU_ASSETS` is a colon-separated search path. `BAKU_HOSTS` is a
-comma-separated list of SSH aliases. The current project is also searched.
-Remote hosts need noninteractive SSH access, Python 3 and `ba` on PATH
-or in `~/.local/bin`. The viewer uses `BatchMode=yes`, `ControlMaster=auto`
-and `ControlPersist=10m` with a private control directory. The helper
-runs over the SSH channel; it needs neither the renderer nor NumPy remotely.
-It sends compressed object-local arrays by digest, updates only changed
-matrix, material and camera fields, and suppresses identical lint reports.
-The local viewer handles camera gestures without a network round trip.
-On disconnect the last frame is marked offline. Reconnecting rebuilds the
-cache from a fresh snapshot. **Cycles** alone requests a remote PNG.
+comma-separated list of authorized farm aliases or peer IDs. Both brokers
+must support the session-watch protocol and be paired using `ba worker`.
+The viewer handles camera gestures locally. On disconnect, the last frame
+is marked offline. Reconnecting builds a fresh cache from revision one.
 
 **Director (⌘L)** opens the right drawer and focuses the prompt. Return
 sends, Shift+Return splits a line, Up/Down revisit lines, and Escape
@@ -188,19 +187,15 @@ The connection form exposes `baku.director.server`, `baku.director.session`,
 
 ## Review
 
-- **Steering bar**: the revision, then what changed since the last revision
-  you acknowledged (`since r25  +7 takes · 7 picks`). The comparison is
-  between two committed timelines and shot records in `history/`. Pressing it
-  opens the list in the Shot tab, where **Mark reviewed** acknowledges the
-  open revision; the mark is kept per project in `ui-reviewed-<key>.json`.
-  Shots and cues the agent touched carry an accent dot until then. The state
-  pill reads `No session`, `Idle`, `Rendering 212/600` or `Stalled 4 m` (a job
-  whose farm heartbeat is older than ninety seconds); its dot breathes only
-  while something runs.
-- **Cancel Job** sits with the job, away from Build, and asks once in place:
-  the first press arms it for four seconds as `Confirm cancel job-41?`, a
-  second press inside the window runs `ba job.cancel`. Escape, any other
-  action or the deadline relaxes it. No key ever cancels a job.
+- **Steering bar**: the left trigger names the project. An explicit
+  `project.json` title takes priority over a folder name. A separate session
+  label appears when it helps identify the workspace. Open the revision to
+  review differences and mark them reviewed. Workers appear only while active,
+  with the full list in Farm. The compact layout keeps a 16 pt right inset.
+- **Cancel Job** appears only with a running job in the selected session.
+  The first press arms an inline question for four seconds. A second press
+  confirms the same job. Escape, a different action or expiry disarms it.
+  No key ever cancels a job.
 - **Monitor**: the picture on a neutral matte with nothing drawn over it. The
   bar above names the shot, the take on screen, the camera and the lint count.
   **Compare** shows the nearest other take of the shot at the same frame

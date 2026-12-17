@@ -4,7 +4,7 @@
 
 | token/name | exact value | file:line | used for |
 |---|---|---|---|
-| `ARMED_SECS` | `4.0` (f64 seconds on `Tx::clock`) | crates/anomaly-rune-ui/src/confirm_button.rs:34 | timeout to auto-disarm |
+| `ARMED_SECS` | `4.0` (f64 seconds on `Tx::clock`) | confirm_button.rs:34 | timeout to auto-disarm |
 | `MORPH` | `Spring::new(0.24, 0.0)` | confirm_button.rs:36 | width, corners, fill, rim, label roll |
 | `ConfirmState` | `#[default] Idle` \| `Armed { until: f64 }` | confirm_button.rs:39-45 | two-step state |
 | `ButtonSize::Regular` | height `28.0` (kit large), padding_x `12.0`, radius `p.m.radii.md` (`6.0` Utility / `7.0` Vault, Workspace) | button.rs:213-243; button_tests.rs:178; profiles.rs:26,49,72 | resting size |
@@ -17,7 +17,7 @@
 | `danger_at_rest` | ink = `k.c.danger.fg` | confirm_button.rs:136-140,169 | destructive resting label |
 | press scale/motion | `PRESS_SCALE 0.97`; in `Spring::new(0.14, 0.0)`, out `Spring::new(0.22, 0.0)` | motion.rs:52-56,68-73 | `tactile_press` |
 | label font | `p.strong()` — 13/530/20 | theme.rs:411-413; confirm_button.rs:173 | label text |
-| armed label default | `"Confirm {lowered verb}?"`, trims trailing `…`, lowercases first char unless second char is uppercase (acronym preserved) | confirm_button.rs:233-244; confirm_button_tests.rs:78-85 | "Delete"→"Confirm delete?" ("SSH keys" keeps caps) |
+| armed label default | `"Confirm {lowered verb}?"`, trims trailing `…`, lowercases first char unless second char is uppercase (acronym preserved) | confirm_button.rs:233-244; confirm_button_tests.rs:78-85 | "Delete"→"Confirm delete?" ("API keys" keeps caps) |
 
 ### Behaviour & states
 

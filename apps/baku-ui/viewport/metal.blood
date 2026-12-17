@@ -3,12 +3,13 @@ namespace engine
 pub const HAS_SCENE: bool = true
 pub struct Monitor {
     shared: bool = true
+    reversed: Vec<engine.gpu.Buffer> = []
     apps: Vec<App> = [], bank: Vec<Mesh> = [], pixels: Vec<u8> = []
 }
 
 fn Rig.orbiter(c: Rig) -> OrbitCamera {
     OrbitCamera { target: vec3(c.x,c.y,c.z), yaw: c.yaw, pitch: c.pitch, distance: c.distance,
-        fov_y: c.fov, near: c.distance * 0.001, far: c.distance + 200.0 * c.radius }
+        fov_y: c.fov, near: c.near(), far: c.far() }
 }
 
 pub fn Rig.drag(mut c: Rig, dx: f32, dy: f32, pan: bool) {
@@ -69,11 +70,17 @@ pub fn Monitor.take_frame(m: Monitor) -> Option<IOSurface> needs { engine.gpu.Da
 
 // A shared context has no staging buffer. If import or binding fails, migrate
 // this bank once to an ordinary headless renderer before retrying the frame.
+fn release_indices(mut m: Monitor) needs { engine.gpu.Dawn } {
+    for buffer in m.reversed { if buffer.raw != 0 { engine.gpu.Dawn.buffer_release(buffer) } }
+    m.reversed.clear()
+}
+
 fn migrate(mut m: Monitor, w: u64, h: u64) needs { engine.gpu.Dawn } fails { GpuError } {
     let next = App.headless(w.to_u32(),h.to_u32())?
     errdefer { next.close() }
     install_shader(mut next)
     for mesh in m.bank { let _ = next.renderer.add_mesh(mesh)? }
+    release_indices(mut m)
     m.apps[0].close()
     m.apps[0] = move next
     m.shared = false
@@ -83,66 +90,66 @@ pub fn Monitor.fallback(mut m: Monitor, w: u64, h: u64) -> bool needs { engine.g
     (try migrate(mut m,w,h)).is_ok()
 }
 
-// Replace the mesh bank as a unit. The live renderer keeps its pipelines,
-// visibility targets, context and reusable readback allocation across edits.
-fn replace_bank(mut m: Monitor, p: Packet, bytes: [u8]) needs { engine.gpu.Dawn } fails { GpuError } {
-    if m.apps.len() == 0 { open_monitor(mut m)? }
-    let total = 0u64
-    for i in 0..p.parts.len() {
-        let part = p.parts[i]
-        if part.count % 3 != 0 || part.color.len() != 3 || part.bounds.len() != 6 { fail GpuError { stage: .Buffer } }
-        if part.reuse {
-            if i >= m.bank.len() || m.bank[i].vertex_count() != part.count { fail GpuError { stage: .Buffer } }
-        } else {
-            if part.count > bytes.len/32 { fail GpuError { stage: .Buffer } }
-            total += part.count
+// A mesh slot is immutable for one subscription. Transform-only patches
+// update the instance matrix and never re-upload positions or edge masks.
+pub fn Monitor.reset(mut m: Monitor) needs { engine.gpu.Dawn } {
+    release_indices(mut m)
+    if m.apps.len() > 0 {
+        for g in m.apps[0].renderer.meshes {
+            engine.gpu.Dawn.buffer_release(g.vertex)
+            engine.gpu.Dawn.buffer_release(g.index)
         }
+        m.apps[0].renderer.meshes.clear()
     }
-    if total * 32 != bytes.len { fail GpuError { stage: .Buffer } }
-    let start = 0u64
-    let old = m.apps[0].renderer.meshes.len()
-    let changed: Vec<Mesh> = []
-    let next: Vec<GpuMesh> = []
-    errdefer {
-        while m.apps[0].renderer.meshes.len() > old {
-            if (try m.apps[0].renderer.meshes.pop()) is .Ok(g) {
-                engine.gpu.Dawn.buffer_release(g.vertex)
-                engine.gpu.Dawn.buffer_release(g.index)
-            }
-        }
-    }
-    for i in 0..p.parts.len() {
-        let part = p.parts[i]
-        if part.reuse { next.push(m.apps[0].renderer.meshes[i]); continue }
-        let mesh = Mesh.empty()
-        for i in 0..part.count {
-            mesh.indices.push(i.to_u32())
-            for j in 0..8u64 { mesh.vertices.push(scalar32(bytes, start + j*4)) }
-            start += 32
-        }
-        let id = m.apps[0].renderer.add_mesh(mesh)?
-        next.push(m.apps[0].renderer.meshes[id.index()])
-        changed.push(move mesh)
-    }
-    for i in 0..old {
-        if i < p.parts.len() && p.parts[i].reuse { continue }
-        let g = m.apps[0].renderer.meshes[i]
-        engine.gpu.Dawn.buffer_release(g.vertex)
-        engine.gpu.Dawn.buffer_release(g.index)
-    }
-    let bank: Vec<Mesh> = []
-    for i in 0..p.parts.len() {
-        if i < old {
-            if (try m.bank.remove(0)) is .Ok(mesh) && p.parts[i].reuse { bank.push(move mesh) }
-        }
-        if !p.parts[i].reuse && (try changed.remove(0)) is .Ok(mesh) { bank.push(move mesh) }
-    }
-    m.apps[0].renderer.meshes = move next
-    m.bank = move bank
+    m.bank.clear()
 }
 
-pub fn Monitor.upload(mut m: Monitor, p: Packet, bytes: [u8]) -> bool needs { engine.gpu.Dawn } {
-    (try replace_bank(mut m,p,bytes)).is_ok()
+fn word32(b: [u8], i: u64) -> u64 {
+    b[i].to_u64() | (b[i+1].to_u64()<<8) | (b[i+2].to_u64()<<16) | (b[i+3].to_u64()<<24)
+}
+
+fn xyz(b: [u8], i: u64) -> Vec3 { vec3(scalar32(b,i),scalar32(b,i+4),scalar32(b,i+8)) }
+
+pub fn Monitor.store(mut m: Monitor, bytes: [u8]) -> bool needs { engine.gpu.Dawn } {
+    if m.apps.len() == 0 && (try open_monitor(mut m)).is_err() { return false }
+    if bytes.len < 8 { return false }
+    let v = word32(bytes,0)
+    let t = word32(bytes,4)
+    if t == 0 || bytes.len != 8+24*v+13*t { return false }
+    let mesh = Mesh { vertices:Vec.with_capacity<f32>(t*24), indices:Vec.with_capacity<u32>(t*3) }
+    let indices = 8+24*v
+    for face in 0..t {
+        let sides = bytes[indices+t*12+face].to_u32()
+        // Side i joins corner i to i+1; the shader tests the opposite coordinate.
+        let mask = ((sides & 1u32)<<2) | ((sides>>1) & 3u32)
+        for k in 0..3u64 {
+            let j = face*3+k
+            let index = word32(bytes,indices+j*4)
+            if index >= v { return false }
+            let off = 8+index*12
+            mesh.push_vertex(xyz(bytes,off),xyz(bytes,off+12*v),if k == 0 { 1.0 } else { 0.0 },
+                mask.to_f32()*2.0 + (if k == 1 { 1.0 } else { 0.0 }))
+            mesh.indices.push(j.to_u32())
+        }
+    }
+    if (try m.apps[0].renderer.add_mesh(mesh)).is_err() { return false }
+    m.bank.push(move mesh)
+    true
+}
+
+fn part_matrix(part: Part) -> Mat4 {
+    let matrix = Mat4.identity()
+    if part.world.len() == 16 { for i in 0..16u64 { matrix.m[i] = part.world[i] } }
+    matrix
+}
+
+pub fn Monitor.mark_triangle(m: Monitor, part: Part, face: u64, mut zones: Vec<f32>) {
+    if part.slot >= m.bank.len() || face >= m.bank[part.slot].triangle_count() { return }
+    let matrix = part_matrix(part)
+    for k in [0u64,1,1,2,2,0] {
+        let p = matrix.transform_point(m.bank[part.slot].position(face*3+k))
+        zones.push(p.x); zones.push(p.y); zones.push(p.z)
+    }
 }
 
 fn gate_lines(mut o: Overlay, w: f32, h: f32) {
@@ -155,21 +162,53 @@ fn gate_lines(mut o: Overlay, w: f32, h: f32) {
     }
 }
 
+fn mirrored(matrix: Mat4) -> bool {
+    let a = matrix.m
+    vec3(a[0],a[1],a[2]).cross(vec3(a[4],a[5],a[6])).dot(vec3(a[8],a[9],a[10])) < 0.0
+}
+
+// A reflected instance needs opposite winding for back-face culling. Share
+// the vertex buffer, including barycentrics, and cache just a second index
+// buffer. The borrowed mesh descriptors live only for the draw submission.
+fn reflected(mut m: Monitor, slot: u64) -> MeshId needs { engine.gpu.Dawn } fails { GpuError } {
+    while m.reversed.len() <= slot { m.reversed.push(engine.gpu.Buffer { raw:0 }) }
+    let g = m.apps[0].renderer.meshes[slot]
+    if m.reversed[slot].raw == 0 {
+        let indices = Vec.with_capacity<u32>(g.index_count.to_u64())
+        for f in 0..g.index_count.to_u64()/3 {
+            let a = (3*f).to_u32()
+            indices.push(a); indices.push(a+2); indices.push(a+1)
+        }
+        let ib = new_buffer(m.apps[0].renderer.device,indices.len()*4,engine.gpu.USAGE_INDEX | engine.gpu.USAGE_COPY_DST)?
+        engine.gpu.Dawn.write_u32(m.apps[0].renderer.queue,ib,0,indices)
+        m.reversed[slot] = ib
+    }
+    g.index = m.reversed[slot]
+    let id = MeshId.of(m.apps[0].renderer.meshes.len())
+    m.apps[0].renderer.meshes.push(g)
+    id
+}
+
 fn paint_scene(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flagged: Vec<str>, w: u64, h: u64) -> bool needs { engine.gpu.Dawn } fails { GpuError } {
-    if m.apps.len() == 0 || m.bank.len() != p.parts.len() { return false }
+    if m.apps.len() == 0 { return false }
     let .Some(v) = c.resolved(p,w.to_f32(),h.to_f32()) else { return false }
     let view = v.to_view(Light { direction: vec3(-0.55,0.84,0.6) }, Fog { color: vec3(0.105,0.12,0.145), density: 0.0 },0.0)
     if mode != 2 {
-        view.ao = Ao { mode: .Half, radius: c.radius * 0.12 }
-        view.contacts = Contacts { mode: .Fast }
+        view.ao = Ao { mode: .Full, radius: c.ao_radius() }
+        view.contacts = Contacts { mode: .High }
     }
+    let base = m.apps[0].renderer.meshes.len()
+    defer m.apps[0].renderer.meshes.truncate(base)
     let list = DrawList.new()
     for i in 0..p.parts.len() {
         let part = p.parts[i]
         let tint = if mode == 1 { triple(part.color,0) } else if mode == 3 && flagged.contains(part.name) {
             vec3(0.94,0.085,0.034)
         } else { vec3(0.54,0.56,0.6) }
-        list.push(MeshId.of(i),Mat4.identity(),Material { color: tint.to_vec4(1.0), blend: mode == 2,
+        if part.slot >= base { return false }
+        let world = part_matrix(part)
+        let id = if mirrored(world) { reflected(mut m,part.slot)? } else { MeshId.of(part.slot) }
+        list.push(id,world,Material { color: tint.to_vec4(1.0), blend: mode == 2,
             emissive: mode.to_f32(), checker: if part.name == selected { 1.0 } else { 0.0 } })
     }
     let overlay = Overlay.new()
@@ -213,13 +252,16 @@ pub fn Monitor.pick(m: Monitor, p: Packet, c: Rig, u: f32, v: f32) -> str {
     let ray = view.ray(u*view.viewport.width,v*view.viewport.height)
     let nearest = view.lens.far / ray.dir.dot(view.pose.forward)
     let name = ""
-    for i in 0..m.bank.len() {
-        let mesh = m.bank[i]
+    for i in 0..p.parts.len() {
+        if p.parts[i].slot >= m.bank.len() { continue }
+        let mesh = m.bank[p.parts[i].slot]
+        let matrix = part_matrix(p.parts[i])
+        let second = if mirrored(matrix) { 2u64 } else { 1u64 }
         let low = triple(p.parts[i].bounds,0)
         let high = triple(p.parts[i].bounds,3)
         if ray.hit_sphere(low.add(high).scale(0.5),high.sub(low).length()*0.501) is .None { continue }
         for j in 0..mesh.triangle_count() {
-            let t = triangle(ray,mesh.position(j*3),mesh.position(j*3+1),mesh.position(j*3+2))
+            let t = triangle(ray,matrix.transform_point(mesh.position(j*3)),matrix.transform_point(mesh.position(j*3+second)),matrix.transform_point(mesh.position(j*3+(3-second))))
             if t >= 0.0 && t < nearest { nearest = t; name = p.parts[i].name.clone() }
         }
     }
@@ -227,17 +269,48 @@ pub fn Monitor.pick(m: Monitor, p: Packet, c: Rig, u: f32, v: f32) -> str {
 }
 
 pub fn Monitor.close(m: Monitor) needs { engine.gpu.Dawn } {
+    for buffer in m.reversed { if buffer.raw != 0 { engine.gpu.Dawn.buffer_release(buffer) } }
     for a in m.apps { a.close() }
 }
 
 // Solve the four perspective half-space inequalities per part. Framing a
 // whole object includes every material slot and keeps the current orientation.
 pub fn Rig.frame(mut c: Rig, p: Packet, name: str) {
+    let ids = framing_parts(p,name)
+    c.gate = false
+    // Start on the shot's viewing axis, with an orbit pivot in the actual
+    // model. The exact camera crop, lens and roll remain available on C.
+    if name == "" && p.pose.len() == 12 {
+        let a = p.pose
+        let lens = Lens { fov_y:a[9], near:a[10], far:a[11] }
+        if lens.valid() && p.aspect > 0.0 && CameraPose.look_at(triple(a,0),triple(a,3),triple(a,6),0.0) is .Some(pose) {
+            // Props and alternate actors are often parked far outside the set.
+            // Test spheres against the shot frustum with a little overscan, so
+            // a character crossing a frame edge still contributes to the fit.
+            let visible: Vec<u64> = []
+            let sy = 1.15 * std.f32.tan(lens.fov_y*0.5)
+            let sx = sy * p.aspect
+            for i in ids {
+                let low = triple(p.parts[i].bounds,0)
+                let high = triple(p.parts[i].bounds,3)
+                let offset = low.add(high).scale(0.5).sub(pose.eye)
+                let radius = high.sub(low).length()*0.5
+                let depth = offset.dot(pose.forward)
+                if depth+radius < lens.near || depth-radius > lens.far { continue }
+                if std.f32.abs(offset.dot(pose.right)) > depth*sx + radius*std.f32.sqrt(1.0+sx*sx) { continue }
+                if std.f32.abs(offset.dot(pose.up)) > depth*sy + radius*std.f32.sqrt(1.0+sy*sy) { continue }
+                visible.push(i)
+            }
+            if visible.len() > 0 { ids = move visible }
+            c.yaw = std.f32.atan2(-pose.forward.x,-pose.forward.z)
+            c.pitch = std.num.clamp(std.f32.asin(std.num.clamp(-pose.forward.y,-1.0f32,1.0f32)),-1.5f32,1.5f32)
+        }
+    }
     let lo = Vec3.splat(1.0e30)
     let hi = Vec3.splat(-1.0e30)
     let found = false
-    for part in p.parts {
-        if name != "" && part.name != name { continue }
+    for index in ids {
+        let part = p.parts[index]
         let a = triple(part.bounds,0)
         let b = triple(part.bounds,3)
         lo = vec3(std.f32.min(lo.x,a.x),std.f32.min(lo.y,a.y),std.f32.min(lo.z,a.z))
@@ -250,8 +323,8 @@ pub fn Rig.frame(mut c: Rig, p: Packet, name: str) {
     let .Some(v) = cam.resolve(1.0,1.0) else { return }
     let scale = 1.08 / std.f32.tan(c.fov*0.5)
     let distance = 0.01f32 * c.radius
-    for part in p.parts {
-        if name != "" && part.name != name { continue }
+    for index in ids {
+        let part = p.parts[index]
         for i in 0..8u64 {
             let b = part.bounds
             let point = vec3(b[(i%2)*3],b[1+((i/2)%2)*3],b[2+(i/4)*3]).sub(cam.target)
@@ -301,7 +374,7 @@ test "P-UI-6 pick rays agree with projected pixels and resolve the nearest visib
         }
         mesh.push_triangle(0,1,2)
         m.bank.push(move mesh)
-        p.parts.push(Part { name: "mesh$i", bounds: [-1.0,-1.0,z,1.0,1.0,z], color: [], count: 3 })
+        p.parts.push(Part { name: "mesh$i", slot:i, bounds: [-1.0,-1.0,z,1.0,1.0,z], color: [], count: 3 })
     }
     for seed in 0..201u64 {
         let c = Rig { yaw: (seed%19).to_f32()*0.06-0.5, pitch: (seed%17).to_f32()*0.05-0.42 }
@@ -310,4 +383,19 @@ test "P-UI-6 pick rays agree with projected pixels and resolve the nearest visib
         assert m.pick(p,c,q.x/1600.0,q.y/1000.0) == "mesh1"
         assert m.pick(p,c,0.02,0.05) == ""
     }
+}
+
+test "P-UI-8 shot axis excludes parked actors and backdrop from depth and visibility" {
+    let p = Packet { aspect:1.78,pose:[0.0,1.0,8.0,0.0,1.0,7.0,0.0,1.0,0.0,0.5,0.05,500.0] }
+    p.parts.push(Part { name:"Floor",color:[],count:6,bounds:[-250.0,-0.2,-250.0,250.0,0.0,250.0] })
+    p.parts.push(Part { name:"Off stage",color:[],count:3,bounds:[0.0,-40.0,0.0,1.0,-39.0,1.0] })
+    p.parts.push(Part { name:"Hero",color:[],count:3,bounds:[-1.0,0.0,-1.0,1.0,2.0,1.0] })
+    let c = Rig { canvas:1.25 }
+    c.frame(p,"")
+    assert c.radius < 2.0 && c.distance < 5.0 && c.y == 1.0 && c.yaw == 0.0
+    assert c.ao_radius() < 0.25 && c.near() >= 0.01 && c.far() < 200.0
+    c.frame(p,"Off stage")
+    assert c.y < -39.0
+    c.frame(p,"Floor")
+    assert c.radius > 250.0
 }

@@ -9,6 +9,7 @@ if [[ ! -d "$repo/.git" ]]; then
   exit 1
 fi
 mkdir -p target
+scripts/fixture.sh
 stage="$(mktemp -d "$PWD/target/pkg.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 git -C "$repo" archive "$rev" pkg/{abi,image,ui,ui_authority,ui_doc,ui_handoff,ui_render_plan,ui_kit} | tar xf - -C "$stage"

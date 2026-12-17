@@ -1,9 +1,9 @@
 # Worker reports
 
-The unedited output of the 25 research workers behind
-[`../UI-UX-RESEARCH.md`](../UI-UX-RESEARCH.md), one file each, as returned on
+The reports of the 25 research workers behind
+[`../UI-UX-RESEARCH.md`](../UI-UX-RESEARCH.md), one file each, from
 2026-12-16. `w01`–`w15` searched the web; `w16`–`w25` read
-`anomalyco/anomaly-rune-ui` and the pinned `pkg/ui` + `pkg/ui_kit`.
+the shared design system and the pinned `pkg/ui` + `pkg/ui_kit`.
 
 `url-status.txt` is the HTTP status of every URL the web workers cited,
 fetched once with `curl -L`: 119 × 200, 16 × 202 (a forum's bot check),
