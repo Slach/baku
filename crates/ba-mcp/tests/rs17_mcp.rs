@@ -1835,6 +1835,17 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                 assert!(validate_params(&args, &spec.params_schema).is_empty());
                 continue;
             }
+            if matches!(spec.name.as_str(), "render.frame" | "render.sequence") && key == "bloom" {
+                assert!(props.get(&key).is_none());
+                let mut args = json!({"bloom":{"strength":0.4}});
+                if spec.name == "render.sequence" {
+                    args["out_dir"] = json!("frames");
+                }
+                for contract in [&schema, &spec.params_schema] {
+                    assert!(validate_params(&args, contract).is_empty());
+                }
+                continue;
+            }
             if spec.name == "render.sequence" && key == "farm_calibration" {
                 assert!(props.get(&key).is_none());
                 assert_ne!(schema["additionalProperties"], false);
@@ -1847,7 +1858,10 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
             // Per-request extension restrictions are advanced parameters:
             // documented by full describe, accepted by the open wire schema.
             if matches!(spec.name.as_str(), "script.run" | "session.open")
-                && matches!(key.as_str(), "disable_extension" | "no_default_extensions")
+                && matches!(
+                    key.as_str(),
+                    "disable_extension" | "no_default_extensions" | "offline_assets"
+                )
             {
                 assert!(props.get(&key).is_none());
                 assert_ne!(schema["additionalProperties"], false);
