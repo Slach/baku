@@ -50,6 +50,14 @@ fn Rig.resolved(c: Rig, p: Packet, w: f32, h: f32) -> Option<ResolvedView> {
             projection.m[8] = cam.shift_x
             projection.m[9] = cam.shift_y
         }
+        // Leave the authored gate intact and render overscan into the
+        // rest of the pane. Scale the shift as well as the focal terms.
+        let sx = std.f32.min(1.0,cam.aspect*h/w)
+        let sy = std.f32.min(1.0,w/(h*cam.aspect))
+        for i in 0..4u64 {
+            projection.m[i*4] = projection.m[i*4]*sx
+            projection.m[i*4+1] = projection.m[i*4+1]*sy
+        }
         v.view_proj = projection.mul(v.view)
         return .Some(v)
     }
@@ -180,49 +188,95 @@ fn camera_points(cam: SceneCamera, depth: f32) -> Vec<Vec3> {
     let x = basis.right.scale(half*cam.aspect)
     let y = basis.up.scale(half)
     let mid = basis.eye.add(basis.forward.scale(depth)).add(x.scale(cam.shift_x)).add(y.scale(cam.shift_y))
-    let top = mid.add(y.scale(1.14))
-    let side = basis.right.scale(half*0.33)
+    let top = mid.add(y.scale(1.15))
+    let side = basis.right.scale(half*0.42)
     [basis.eye,mid.sub(x).sub(y),mid.add(x).sub(y),mid.add(x).add(y),mid.sub(x).add(y),
-        top.sub(side),top.add(side),top.add(y.scale(0.46))]
+        top.sub(side),top.add(side),top.add(y.scale(0.58))]
 }
 
-fn camera_line(mut o: Overlay, v: ResolvedView, start: Vec3, end: Vec3, active: bool) {
-    // Clip before perspective division, including when orbit crosses a gizmo.
+// A metre-sized body for a room, scaled down for tabletop scenes.
+// The focal length controls the aperture, never the nominal icon length.
+fn icon_depth(c: Rig) -> f32 { std.num.clamp(c.radius*0.28,0.02f32,1.05f32) }
+
+copy enum Guide { Body, Ray, Frame }
+
+fn camera_line(mut o: Overlay, v: ResolvedView, start: Vec3, end: Vec3, active: bool, scale: f32, guide: Guide) {
     let da = start.sub(v.pose.eye).dot(v.pose.forward)
     let db = end.sub(v.pose.eye).dot(v.pose.forward)
     let near = v.lens.near
     if std.f32.max(da,db) < near || std.f32.min(da,db) > v.lens.far { return }
     let a = if da < near { start.add(end.sub(start).scale((near-da)/(db-da))) } else { start }
     let b = if db < near { end.add(start.sub(end).scale((near-db)/(da-db))) } else { end }
-    if v.project(a) is .Some(p) && v.project(b) is .Some(q) {
-        o.line(p.x,p.y,q.x,q.y,2.4,vec4(0.015,0.018,0.025,if active { 0.86 } else { 0.56 }))
-        let ink = if active { vec4(1.0,0.58,0.12,1.0) } else { vec4(0.84,0.9,1.0,0.96) }
-        o.line(p.x,p.y,q.x,q.y,if active { 1.55 } else { 1.0 },ink)
+    let .Some(p) = v.project(a) else { return }
+    let .Some(q) = v.project(b) else { return }
+    let amber = vec4(1.0,0.57,0.07,1.0)
+    if guide is .Body {
+        // A dual-tone stroke stays distinct on both lit and shadowed clay.
+        let rim = if active { vec4(0.17,0.07,0.01,0.86) } else { vec4(0.97,0.98,1.0,0.66) }
+        let ink = if active { amber } else { vec4(0.17,0.22,0.30,0.76) }
+        o.line(p.x,p.y,q.x,q.y,scale*(if active { 2.8 } else { 2.1 }),rim)
+        o.line(p.x,p.y,q.x,q.y,scale*(if active { 1.7 } else { 1.05 }),ink)
+        return
+    }
+    let faint = if active { vec4(0.96,0.46,0.04,0.55) } else { vec4(0.13,0.18,0.28,0.18) }
+    if guide is .Frame {
+        o.line(p.x,p.y,q.x,q.y,scale*0.8,faint)
+        return
+    }
+    // Dash in screen space so zoom never turns the guides into solid lines.
+    // Bound work even if a segment projects far outside the pane.
+    let dx = q.x-p.x
+    let dy = q.y-p.y
+    let length = std.f32.sqrt(dx*dx+dy*dy)
+    if !(length > 0.001) { return }
+    let step = std.f32.max(10.0*scale/length,1.0/256.0)
+    let t = 0.0f32
+    while t < 1.0 {
+        let to = std.f32.min(1.0,t+0.48*step)
+        o.line(p.x+t*dx,p.y+t*dy,p.x+to*dx,p.y+to*dy,scale*0.85,faint)
+        t += step
     }
 }
 
 fn camera_gizmos(mut o: Overlay, v: ResolvedView, p: Packet, c: Rig) {
     let viewed = if c.gate { c.current(p).name.clone() } else { "" }
-    for cam in p.cameras {
-        if cam.name == viewed { continue }
-        let active = cam.name == p.camera
-        let pt = camera_points(cam,std.f32.max(0.02,c.radius*0.105))
-        if pt.len() != 8 { continue }
-        for i in 0..4u64 {
-            camera_line(mut o,v,pt[0],pt[i+1],active)
-            camera_line(mut o,v,pt[i+1],pt[1+(i+1)%4],active)
+    let depth = icon_depth(c)
+    // Draw the active camera last, above intersecting guides.
+    for highlight in [false,true] {
+        for cam in p.cameras {
+            let active = cam.name == p.camera
+            if active != highlight || cam.name == viewed { continue }
+            let pt = camera_points(cam,depth)
+            if pt.len() != 8 { continue }
+            let far = camera_points(cam,depth*2.65)
+            for i in 0..4u64 {
+                let j = 1+(i+1)%4
+                camera_line(mut o,v,pt[i+1],far[i+1],active,c.scale,.Ray)
+                camera_line(mut o,v,far[i+1],far[j],active,c.scale,.Frame)
+                camera_line(mut o,v,pt[0],pt[i+1],active,c.scale,.Body)
+                camera_line(mut o,v,pt[i+1],pt[j],active,c.scale,.Body)
+            }
+            if active && v.project(pt[5]) is .Some(a) && v.project(pt[6]) is .Some(b) && v.project(pt[7]) is .Some(t) {
+                let ink = vec4(1.0,0.57,0.07,1.0)
+                o.tri(a.x,a.y,ink,b.x,b.y,ink,t.x,t.y,ink)
+            }
+            for i in 0..3u64 { camera_line(mut o,v,pt[5+i],pt[5+(i+1)%3],active,c.scale,.Body) }
         }
-        for i in 0..3u64 { camera_line(mut o,v,pt[5+i],pt[5+(i+1)%3],active) }
     }
 }
 
-fn gate_lines(mut o: Overlay, w: f32, h: f32) {
+fn gate_lines(mut o: Overlay, aspect: f32, scale: f32) {
+    let w = std.f32.min(o.width,o.height*aspect)
+    let h = w/aspect
+    let x = (o.width-w)*0.5
+    let y = (o.height-h)*0.5
     let ink = vec4(1.0,1.0,1.0,0.46)
-    o.frame(w*0.05,h*0.05,w*0.9,h*0.9,1.2,ink)
+    o.frame(x,y,w,h,scale,vec4(0.09,0.11,0.14,0.7))
+    o.frame(x+w*0.05,y+h*0.05,w*0.9,h*0.9,scale,ink)
     for i in 1..3u64 {
         let f = i.to_f32()/3.0
-        o.rect(w*f,0.0,1.0,h,ink)
-        o.rect(0.0,h*f,w,1.0,ink)
+        o.rect(x+w*f,y,scale,h,ink)
+        o.rect(x,y+h*f,w,scale,ink)
     }
 }
 
@@ -256,7 +310,10 @@ fn reflected(mut m: Monitor, slot: u64) -> MeshId needs { engine.gpu.Dawn } fail
 fn paint_scene(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flagged: Vec<str>, w: u64, h: u64) -> bool needs { engine.gpu.Dawn } fails { GpuError } {
     if m.apps.len() == 0 { return false }
     let .Some(v) = c.resolved(p,w.to_f32(),h.to_f32()) else { return false }
-    let view = v.to_view(Light { direction: vec3(-0.55,0.84,0.6) }, Fog { color: vec3(0.105,0.12,0.145), density: 0.0 },0.0)
+    // The clear is visible above finite ground planes. Match unoccluded
+    // upward-facing clay at grazing incidence; keep wire contrast in Wire.
+    let sky = if mode == 2 { vec3(0.105,0.12,0.145) } else { vec3(0.84,0.86,0.90) }
+    let view = v.to_view(Light { direction: vec3(-0.55,0.84,0.6) }, Fog { color:sky,density:0.0 },0.0)
     if mode != 2 && (!c.gate || c.current(p).ortho == 0.0) {
         view.ao = Ao { mode: .Full, radius: c.ao_radius() }
         view.contacts = Contacts { mode: .High }
@@ -278,7 +335,7 @@ fn paint_scene(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, flag
     let overlay = Overlay.new()
     overlay.begin(w.to_f32(),h.to_f32())
     camera_gizmos(mut overlay,v,p,c)
-    if c.gate { gate_lines(mut overlay,w.to_f32(),h.to_f32()) }
+    if c.gate { gate_lines(mut overlay,c.current(p).aspect,c.scale) }
     if mode == 3 {
         for j in 0..p.zones.len()/6 {
             if v.project(triple(p.zones,j*6)) is .Some(a) && v.project(triple(p.zones,j*6+3)) is .Some(b) {
@@ -313,7 +370,8 @@ fn triangle(ray: Ray, a: Vec3, b: Vec3, c: Vec3) -> f32 {
 }
 
 pub fn Monitor.pick(m: Monitor, p: Packet, c: Rig, u: f32, v: f32) -> str {
-    let .Some(view) = c.resolved(p, c.aspect(p)*1000.0,1000.0) else { return "" }
+    let pane = if c.canvas > 0.0 { c.canvas } else { c.aspect(p) }
+    let .Some(view) = c.resolved(p,pane*1000.0,1000.0) else { return "" }
     let ray = screen_ray(view.view_proj,u*view.viewport.width,v*view.viewport.height,view.viewport.width,view.viewport.height)
     let nearest = view.lens.far / ray.dir.dot(view.pose.forward)
     let name = ""
@@ -343,6 +401,7 @@ pub fn Monitor.close(m: Monitor) needs { engine.gpu.Dawn } {
 pub fn Rig.frame(mut c: Rig, p: Packet, name: str) {
     let ids = framing_parts(p,name)
     c.gate = false
+    if name == "" { c.fov = Rig {}.fov }
     // Start on the shot's viewing axis, with an orbit pivot in the actual
     // model. The exact camera crop, lens and roll remain available on C.
     if name == "" && p.pose.len() == 12 {
@@ -396,6 +455,29 @@ pub fn Rig.frame(mut c: Rig, p: Packet, name: str) {
             let x = std.f32.abs(point.dot(v.pose.right)) / c.aspect(p)
             let y = std.f32.abs(point.dot(v.pose.up))
             distance = std.f32.max(distance,std.f32.max(x,y)*scale - point.dot(v.pose.forward))
+        }
+    }
+    // If the fitted eye would sit almost on the scene camera, its body
+    // swamps the set. Step back along the same axis and solve the field of
+    // view again, keeping the same subject extents and orbit pivot.
+    if name == "" && p.pose.len() == 12 && p.cameras.len() > 0 {
+        let offset = triple(p.pose,0).sub(cam.target)
+        let behind = -offset.dot(v.pose.forward)
+        let depth = icon_depth(c)
+        if std.f32.abs(distance-behind) < 2.0*depth && offset.cross(v.pose.forward).length() < c.radius {
+            let back = std.f32.min(distance*1.65,behind+depth*5.0)
+            let t = 0.0f32
+            for index in ids {
+                let b = p.parts[index].bounds
+                for i in 0..8u64 {
+                    let point = vec3(b[(i%2)*3],b[1+((i/2)%2)*3],b[2+(i/4)*3]).sub(cam.target)
+                    let x = std.f32.abs(point.dot(v.pose.right)) / c.aspect(p)
+                    let y = std.f32.abs(point.dot(v.pose.up))
+                    t = std.f32.max(t,1.08*std.f32.max(x,y)/(back+point.dot(v.pose.forward)))
+                }
+            }
+            distance = back
+            c.fov = 2.0*std.f32.atan(t)
         }
     }
     c.distance = distance
@@ -481,4 +563,29 @@ test "P-UI-10 projected frustum corners agree with the selected camera including
     }
     let .Some(top) = v.project(pt[7]) else { assert false; return }
     assert top.y < 0.0 && std.f32.abs(top.x-600.0) < 0.01
+}
+
+test "P-UI-11 studio camera guides follow the lens, hide self and preserve gate in overscan" {
+    let cam = SceneCamera { name:"A",lens:26.0,aspect:2.0,pose:[0.0,0.0,5.0,0.0,0.0,4.0,0.0,1.0,0.0,0.666,0.01,100.0] }
+    let p = Packet { camera:"A",cameras:[cam.clone()] }
+    let c = Rig { gate:true,choice:1,radius:3.5,canvas:1.0 }
+    let d = icon_depth(c)
+    assert d > 0.95 && d < 1.0 && icon_depth(Rig { radius:200.0 }) <= 1.05
+    let body = camera_points(cam,d)
+    let far = camera_points(cam,d*2.65)
+    let .Some(v) = c.resolved(p,1000.0,1000.0) else { assert false; return }
+    for i in 1..5u64 {
+        let .Some(a) = v.project(body[i]) else { assert false; return }
+        let .Some(b) = v.project(far[i]) else { assert false; return }
+        assert std.f32.abs(a.x-b.x) < 0.01 && std.f32.abs(a.y-b.y) < 0.01
+        assert std.f32.abs(std.f32.abs(a.y-500.0)-250.0) < 0.01
+    }
+    let o = Overlay.new()
+    o.begin(1000.0,1000.0)
+    camera_gizmos(mut o,v,p,c)
+    assert o.vertex_count() == 0
+    c.gate = false
+    let .Some(orbit) = c.resolved(p,1000.0,1000.0) else { assert false; return }
+    camera_gizmos(mut o,orbit,p,c)
+    assert o.vertex_count() > 0
 }

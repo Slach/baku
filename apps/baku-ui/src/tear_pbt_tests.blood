@@ -1137,3 +1137,26 @@ test "P-UI-10 Camera dropdown, single camera and Render gestures keep the orbit"
         }
     }
 }
+
+test "P-UI-11 live pane follows both backing dimensions and keeps the HUD over the picture" {
+    let vp = SceneView {}
+    assert size_scene(mut vp,1440.0,900.0,ui.PixelSize { w:2880,h:1800 },0.5)
+    assert vp.pixel_w == 2175 && vp.pixel_h == 1703
+    assert !size_scene(mut vp,1440.0,900.0,ui.PixelSize { w:2880,h:1800 },0.5)
+    vp.rig.gate = true
+    assert size_scene(mut vp,1440.0,1080.0,ui.PixelSize { w:2880,h:2160 },0.5)
+    assert vp.pixel_w == 2175 && vp.pixel_h == 2063
+    assert size_scene(mut vp,1440.0,1080.0,ui.PixelSize { w:1440,h:1080 },1.0)
+    assert vp.pixel_w == 1087 && vp.pixel_h == 1031 && vp.rig.scale == 1.0
+    assert !size_scene(mut vp,0.0,0.0,ui.PixelSize { w:0,h:0 },1.0)
+}
+
+test "P-UI-11 camera record uses authored sensor fit and lens" {
+    let m = world_matrix(parse("[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]"))
+    let .Some(wide) = camera_record("Wide",parse("{\"sensor_width\":32,\"lens_mm\":26}"),m,2.0) else { assert false; return }
+    let .Some(long) = camera_record("Long",parse("{\"sensor_width\":32,\"lens_mm\":85}"),m,2.0) else { assert false; return }
+    let w = std.f32.tan(wide.pose[9]*0.5)*wide.aspect
+    let t = std.f32.tan(long.pose[9]*0.5)*long.aspect
+    assert std.f32.abs(w*26.0-16.0) < 0.001 && std.f32.abs(t*85.0-16.0) < 0.001
+    assert w/t > 3.26
+}

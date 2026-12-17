@@ -119,6 +119,11 @@ menu, focal-length labels, one-camera toggle, orbit and shading exits from
 Render. On Metal the projected corners of a rolled camera must land on its
 own frame, with the up marker outside the top edge.
 
+**P-UI-11** checks backing dimensions on Retina and standard displays and
+changes height alone. Lens checks compare a wide and telephoto view on the
+same sensor. The Metal test projects both ends of each extended corner ray
+into a square viewport, verifies the authored gate and checks self-hiding.
+
 For a live regression, build the [Metal viewer](README.md#live-scene-on-apple-silicon)
 and observe a disposable session with `--scene-stats` and a separate UI home.
 Add, move and remove a visible object from a second client. Compare inventory,

@@ -52,8 +52,12 @@ answer the first. Keep the other two in one 48 pt bar.
   not rendering or explicit selection. C shows the authored camera gate.
 - A camera choice changes only the view. Show the full lens list beneath
   the picker, with Free Orbit first. A single camera is a named toggle.
-  Project wireframe frames, sight lines and up marks from the same axes
-  as the view. Hide the camera we are looking through.
+  Build each camera body and its dashed continuation from the same lens,
+  sensor fit, shift and axes as its view. Reserve amber and a filled up mark
+  for the active camera. Hide the camera we are looking through.
+- Size live rendering to the full backing-pixel pane under the HUD. Extend
+  the clay horizon to the top edge. In a camera view, render beyond the
+  outlined gate instead of adding bars or stretching the shot.
 - Render is a toggle, not a workspace. Its label stays fixed. Shading,
   orbit, pan and dolly resume live interaction.
 - Scale zoom, depth precision and ambient occlusion to the subject. Preserve

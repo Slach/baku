@@ -286,19 +286,17 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
             connect(mut s,mut link)
             w.invalidate()
         }
-        if live_view(s) {
-            let aspect = std.num.max(1.0f32,w.slab.v.vw-SIDE-s.kit.hair) / std.num.max(1.0f32,w.slab.v.vh-HEADER-s.kit.hair)
-            if aspect != s.vp.rig.canvas {
-                s.vp.rig.canvas = aspect
-                if s.vp.fitted && !s.vp.rig.gate && s.vp.version > 0 { frame_scene(mut s,false) }
-                s.vp.dirty = true
-            }
+        if live_view(s) && size_scene(mut s.vp,w.slab.v.vw,w.slab.v.vh,sh.pixel_size(),s.kit.hair) {
+            if s.vp.fitted && !s.vp.rig.gate && s.vp.version > 0 { frame_scene(mut s,false) }
         }
         let before_frame = s.vp.presented
         let orbiting = benchmark && s.vp.version > 0
         let begin = if orbiting { std.sys.Clock.now() } else { 0u64 }
         if orbiting {
-            if resize { s.vp.max_width = [640u64,1280,961,1152][measured % 4] }
+            if resize {
+                s.vp.pixel_w = [640u64,1280,961,1152][measured % 4]
+                s.vp.pixel_h = (s.vp.pixel_w.to_f32()/s.vp.rig.canvas+0.5).to_u64()
+            }
             if measured == 20 { started = begin }
             s.vp.rig.drag(0.002,0.0,false)
             s.vp.dirty = true

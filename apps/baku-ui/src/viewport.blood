@@ -3,7 +3,7 @@ namespace baku
 pub struct SceneView {
     packet: engine.Packet = engine.Packet {}, rig: engine.Rig = engine.Rig {}
     offline: bool = false, fitted: bool = true
-    max_width: u64 = 1280, presented: u64 = 0
+    pixel_w: u64 = 1, pixel_h: u64 = 1, presented: u64 = 0
     shading: u64 = 0, version: u64 = 0, dirty: bool = false
     surface: ViewportSurface = ViewportSurface {}, preview: ViewportSurface = ViewportSurface {}
     session: str = ""
@@ -89,7 +89,7 @@ fn scene_action(mut s: Studio, action: str) {
         "orbit" => s.vp.rig.drag(0.08,0.0,false)
         "frame" => frame_scene(mut s,true)
         "all" => frame_scene(mut s,false)
-        "reset" => { s.vp.rig = engine.Rig { canvas:s.vp.rig.canvas }; frame_scene(mut s,false) }
+        "reset" => { s.vp.rig = engine.Rig { canvas:s.vp.rig.canvas,scale:s.vp.rig.scale }; frame_scene(mut s,false) }
         "refresh" => { s.vp.refresh = true }
         _ => ()
     }
@@ -107,6 +107,23 @@ fn over_hud(w: ui.slab.Window<Msg>, x: f32, y: f32) -> bool {
     false
 }
 
+// Size the actual pane, not the entire window or the film resolution.
+// Both dimensions matter: a same-aspect resize still needs a new surface.
+fn size_scene(mut vp: SceneView, width: f32, height: f32, pixels: ui.PixelSize, hair: f32) -> bool {
+    if width <= SIDE+hair || height <= HEADER+hair || pixels.w == 0 || pixels.h == 0 { return false }
+    let sx = pixels.w.to_f32()/width
+    let sy = pixels.h.to_f32()/height
+    let w = std.num.max(1u64,((width-SIDE-hair)*sx+0.5).to_u64())
+    let h = std.num.max(1u64,((height-HEADER-hair)*sy+0.5).to_u64())
+    if vp.pixel_w == w && vp.pixel_h == h && vp.rig.scale == sy { return false }
+    vp.pixel_w = w
+    vp.pixel_h = h
+    vp.rig.canvas = w.to_f32()/h.to_f32()
+    vp.rig.scale = sy
+    vp.dirty = true
+    true
+}
+
 fn canvas_rect(w: f32, h: f32, aspect: f32, fit: bool) -> ui.Rect {
     if !fit { return ui.Rect.new(0.0,0.0,w,h) }
     let iw = std.num.min(w,h*aspect).floor()
@@ -116,7 +133,7 @@ fn canvas_rect(w: f32, h: f32, aspect: f32, fit: bool) -> ui.Rect {
 
 fn scene_input(mut s: Studio, gpu: engine.Monitor, window: ui.slab.Window<Msg>, input: ui.slab.Input, mods: u32, width: f32, height: f32) -> bool {
     if !live_view(s) || s.desk.panel == WORKSPACES || s.vp.version == 0 { return false }
-    let area = canvas_rect(width-SIDE-s.kit.hair,height-HEADER-s.kit.hair,s.vp.surface.aspect,s.vp.rig.gate)
+    let area = canvas_rect(width-SIDE-s.kit.hair,height-HEADER-s.kit.hair,s.vp.surface.aspect,false)
     let iw = area.w
     let ih = area.h
     let left = area.x
@@ -210,10 +227,10 @@ fn scene_canvas(s: Studio, mut v: ui.slab.View<Msg>, width: f32, height: f32) {
     let k = s.kit
     let preview = s.vp.cycles && !s.vp.preview.image.is_none()
     let picture = if preview { s.vp.preview } else { s.vp.surface }
-    let frame = canvas_rect(width,height,picture.aspect,preview || s.vp.rig.gate)
+    let frame = canvas_rect(width,height,picture.aspect,preview)
     let stack = v.stack("canvas",.Fill,.Fill)
     paint(mut v,DEEP,0.0)
-    ax(mut v,"viewport.3d","3D scene","3d session=${s.live.session} connection=${connection(s)} mode=${shading(s.vp)} selected=${s.object} objects=${s.vp.packet.objects.len()} revision=${s.vp.version} pose=${std.json.encode(scene_pose(s.vp))} findings=${std.json.encode(s.findings)}")
+    ax(mut v,"viewport.3d","3D scene","3d session=${s.live.session} connection=${connection(s)} mode=${shading(s.vp)} selected=${s.object} objects=${s.vp.packet.objects.len()} revision=${s.vp.version} pixels=${s.vp.pixel_w}x${s.vp.pixel_h} pose=${std.json.encode(scene_pose(s.vp))} findings=${std.json.encode(s.findings)}")
     let image = v.col("monitor",.Fill,.Fill,0.0)
     if !picture.image.is_none() {
         v.pad(ui.slab.Insets { left:frame.x,top:frame.y,right:0.0,bottom:0.0 })
@@ -302,9 +319,8 @@ fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut
     if poll_preview(mut s,mut link,mut sh) { changed = true }
     if poll_lint(mut s,mut link,gpu) { changed = true }
     if s.vp.dirty && s.vp.version > 0 {
-        let aspect = s.vp.rig.aspect(s.vp.packet)
-        let w = std.num.clamp((960.0*aspect).to_u64(),1u64,s.vp.max_width)
-        let h = std.num.clamp((w.to_f32()/aspect + 0.5).to_u64(),1u64,960u64)
+        let w = s.vp.pixel_w
+        let h = s.vp.pixel_h
         if present_scene(s,mut gpu,mut sh,w,h) {
             s.vp.presented += 1
             s.vp.surface = ViewportSurface { image: ui.ImageId.external(SCENE_SLOT), aspect: w.to_f32()/h.to_f32() }

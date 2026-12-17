@@ -79,8 +79,9 @@ project inventory on Linux and macOS.
   A manual orbit is preserved through resize. **C** toggles the scene camera.
   For multiple cameras, use **Camera ▾** to choose a lens or **Free Orbit**.
   A single camera has a named toggle. The scene camera is amber; each
-  frustum shows the frame and up direction. The current view hides its own
-  frustum. View changes are local and do not edit the session.
+  frustum shows the frame, up direction and a faint extension of the field
+  of view. The current view hides its own frustum. The gate outlines the shot;
+  the rest of the pane shows overscan. View changes do not edit the session.
 - **Clay** uses studio illumination, full-resolution ambient occlusion and
   high-quality contact shadows. The viewport smooths the visibility masks
   before applying them to the light, leaving material edges sharp.
@@ -104,6 +105,8 @@ project inventory on Linux and macOS.
   client only requests local lint after a quiet interval or an explicit
   action. Use `--scene-stats` to see incoming revision and buffer sizes.
 - On Metal, Dawn renders directly into a new IOSurface for each update.
+  Its dimensions track both backing-pixel dimensions of the viewport, even
+  across same-aspect resizes. The HUD overlays that surface.
   `take_iosurface()` waits for the producer queue. `bind_external` retains
   the completed surface in slot 2, and the viewer immediately releases its
   own reference, even on bind failure. Replacing the slot lets in-flight
