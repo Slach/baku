@@ -229,3 +229,48 @@ fn batch_reapply_and_late_failure_preserve_scene() {
         });
     }).property_id("P-MATERIAL-4").seed(0xa821).runs(12).check();
 }
+
+#[test]
+fn paired_presets_share_packed_planes_and_keep_lint_clean() {
+    if std::env::var("BA_TEAR_GPU").as_deref() != Ok("1") {
+        return;
+    }
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            for (const name of ["Wall","Frame","Trim"]) {
+                await bpy.ops.mesh.primitive_cube_add();
+                C.active_object.name=name;
+                C.active_object.data.materials.append(D.materials.new(name));
+            }
+        "#);
+        for cmd in ["scene.inspect", "session.info"] {
+            let flat = s.ok(cmd, json!({}));
+            assert_eq!(flat["flat_materials"].as_array().unwrap().len(), 3);
+            assert!(
+                flat["next_step"]
+                    .as_str()
+                    .unwrap()
+                    .contains("material.build")
+            );
+        }
+        let params = json!({"lint":true,"materials":[
+            {"name":"Wall","preset":"brick","jointless":true,"resolution":1024},
+            {"name":"Frame","preset":"metal_painted","pigment":[0.2,0.1,0.05],"resolution":1024},
+            {"name":"Trim","preset":"metal_painted","pigment":[0.1,0.3,0.4],"resolution":1024}
+        ]});
+        let first = s.ok("material.build", params.clone());
+        assert_eq!(first["lint"]["findings"], json!([]), "{first}");
+        assert_eq!(
+            first["materials"][1]["images"],
+            first["materials"][2]["images"]
+        );
+        let info = s.ok("session.info", json!({"digest":true}));
+        assert!(info.get("next_step").is_none());
+        assert_eq!(first, s.ok("material.build", params));
+        assert_eq!(
+            info["digest"],
+            s.ok("session.info", json!({"digest":true}))["digest"]
+        );
+    });
+}

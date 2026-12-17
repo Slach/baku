@@ -95,22 +95,22 @@ pub fn generate_group(recipes: &[Recipe<'_>]) -> Result<Vec<(Maps, Timings)>> {
         *lock = Some(Gpu::new().context("initializing material GPU")?);
     }
     let gpu = lock.as_ref().unwrap();
-    // Scope validation per submitting thread. Each submission resolves its
-    // timestamps into private staging before another command can reuse them.
-    let run = |(recipe, kind): (Recipe<'_>, u32)| {
+    // Each lane owns its query set and resolve buffer: in particular a
+    // concurrent pass must never reset the other lane's in-flight queries.
+    let run = |lane: usize, (recipe, kind): (Recipe<'_>, u32)| {
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let result = gpu.run(recipe, kind);
+        let result = gpu.run(lane, recipe, kind);
         if let Some(e) = pollster::block_on(scope.pop()) {
             anyhow::bail!("{e}");
         }
         result
     };
     if jobs.len() == 1 {
-        return Ok(vec![run(jobs[0])?]);
+        return Ok(vec![run(0, jobs[0])?]);
     }
     thread::scope(|s| {
-        let first = s.spawn(|| run(jobs[0]));
-        let second = run(jobs[1]);
+        let first = s.spawn(|| run(0, jobs[0]));
+        let second = run(1, jobs[1]);
         Ok(vec![
             first
                 .join()
@@ -124,7 +124,7 @@ struct Gpu {
     queue: wgpu::Queue,
     adapter: String,
     pipeline: wgpu::ComputePipeline,
-    clock: Option<(wgpu::QuerySet, Buffer)>,
+    clock: Option<[(wgpu::QuerySet, Buffer); 2]>,
 }
 
 fn buffer(device: &wgpu::Device, size: u64, usage: Usage) -> Buffer {
@@ -173,14 +173,16 @@ impl Gpu {
             anyhow::bail!("{e}");
         }
         let clock = (!features.is_empty()).then(|| {
-            (
-                device.create_query_set(&wgpu::QuerySetDescriptor {
-                    label: None,
-                    ty: wgpu::QueryType::Timestamp,
-                    count: 2,
-                }),
-                buffer(&device, 256, Usage::QUERY_RESOLVE | Usage::COPY_SRC),
-            )
+            std::array::from_fn(|_| {
+                (
+                    device.create_query_set(&wgpu::QuerySetDescriptor {
+                        label: None,
+                        ty: wgpu::QueryType::Timestamp,
+                        count: 2,
+                    }),
+                    buffer(&device, 256, Usage::QUERY_RESOLVE | Usage::COPY_SRC),
+                )
+            })
         });
         Ok(Self {
             device,
@@ -191,7 +193,7 @@ impl Gpu {
         })
     }
 
-    fn run(&self, recipe: Recipe<'_>, kind: u32) -> Result<(Maps, Timings)> {
+    fn run(&self, lane: usize, recipe: Recipe<'_>, kind: u32) -> Result<(Maps, Timings)> {
         let Recipe {
             size,
             seed,
@@ -200,6 +202,7 @@ impl Gpu {
             ..
         } = recipe;
         let d = &self.device;
+        let clock = self.clock.as_ref().map(|pair| &pair[lane]);
         let period = (size - 1).max(1);
         let params = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -236,12 +239,10 @@ impl Gpu {
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("material"),
-                timestamp_writes: self.clock.as_ref().map(|(q, _)| {
-                    wgpu::ComputePassTimestampWrites {
-                        query_set: q,
-                        beginning_of_pass_write_index: Some(0),
-                        end_of_pass_write_index: Some(1),
-                    }
+                timestamp_writes: clock.map(|(q, _)| wgpu::ComputePassTimestampWrites {
+                    query_set: q,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
                 }),
             });
             pass.set_pipeline(&self.pipeline);
@@ -253,7 +254,7 @@ impl Gpu {
             enc.copy_buffer_to_buffer(plane, 0, &staging, dest, plane.size());
             dest += plane.size();
         }
-        if let Some((queries, resolve)) = &self.clock {
+        if let Some((queries, resolve)) = clock {
             enc.resolve_query_set(queries, 0..2, resolve, 0);
             enc.copy_buffer_to_buffer(resolve, 0, &staging, offset, 16);
         }
@@ -269,7 +270,7 @@ impl Gpu {
         })?;
         rx.recv_timeout(Duration::from_secs(5))??;
         let view = slice.get_mapped_range()?;
-        let kernel_ms = self.clock.as_ref().and_then(|_| {
+        let kernel_ms = clock.and_then(|_| {
             let ticks: &[u64] = bytemuck::cast_slice(&view[offset as usize..]);
             Some(
                 ticks[1].checked_sub(ticks[0])? as f64

@@ -238,7 +238,10 @@ pub(super) fn suggest(out: &mut Value) {
         let mut names = Vec::new();
         for i in 0..materials.len()?.min(96) {
             let mat = materials.at(i)?;
-            if mat.int("users")? == 0 || mat.opt("library")?.is_some() {
+            if mat.int("users")? == 0
+                || mat.opt("library")?.is_some()
+                || mat.boolean("is_grease_pencil") == Ok(true)
+            {
                 continue;
             }
             if let Some(tree) = mat.opt("node_tree")? {
@@ -284,6 +287,13 @@ fn resolve(materials: R, spec: &Spec) -> Result<Target, CommandError> {
         .is_some_and(|n| n > 0);
     let previous = materials.named(&spec.name).map_err(failed)?;
     if let Some(mat) = previous
+        && mat.boolean("is_grease_pencil") == Ok(true)
+    {
+        return Err(invalid(
+            "Grease Pencil materials do not use a Principled surface",
+        ));
+    }
+    if let Some(mat) = previous
         && mat.opt("library").map_err(failed)?.is_some()
     {
         return Err(invalid(format!("material '{}' is linked", spec.name)));
@@ -298,6 +308,7 @@ fn resolve(materials: R, spec: &Spec) -> Result<Target, CommandError> {
 #[derive(Default)]
 struct Batch {
     indexed: bool,
+    enabled: Vec<R>,
     created: Vec<R>,
     added: Vec<R>,
     staged: Vec<graph::Edit>,
@@ -319,6 +330,9 @@ impl Batch {
         }
         for edit in self.staged {
             edit.cancel();
+        }
+        for mat in self.enabled {
+            let _ = mat.set_bool("use_nodes", false);
         }
         for mat in self.added {
             let _ = materials.exec("remove", &[Arg::Ptr(mat), Arg::Bool(true)]);
@@ -415,7 +429,12 @@ impl Batch {
                     mat
                 }
             };
-            mat.set_bool("use_nodes", true)?;
+            if !mat.boolean("use_nodes")? {
+                mat.set_bool("use_nodes", true)?;
+                if target.previous.is_some() {
+                    self.enabled.push(mat);
+                }
+            }
             let tree = mat.ptr("node_tree")?;
             for image in images::owned(tree)? {
                 self.retired.insert(image.0.to_bits(), image);

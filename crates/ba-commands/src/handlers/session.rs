@@ -480,6 +480,7 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
             result["object_count"] = json!(object_count);
             result["filepath"] = json!((!filepath.is_empty()).then_some(filepath));
             result["dirty"] = json!(dirty);
+            super::material::suggest(&mut result);
             crate::set_dirty_override(Some(dirty));
             Ok(result)
         }

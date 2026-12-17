@@ -363,6 +363,31 @@ fn dispatch_expands_home_for_every_path_parameter() {
             })
         );
         assert_eq!(built["images"].as_object().unwrap().len(), 5);
+        let mut batch = json!({"materials":[
+            {"name":"Relative","images":{"albedo":"//frames/frame.png"}},
+            {"name":"Home","images":{"height":path}}
+        ]});
+        ba_commands::expand_path_params(
+            "material.build",
+            &mut batch,
+            probe.abs("example.blend").to_str().unwrap(),
+        )
+        .unwrap();
+        for (i, key) in [(0, "albedo"), (1, "height")] {
+            assert_eq!(
+                batch["materials"][i]["images"][key],
+                json!(probe.home("frames/frame.png"))
+            );
+        }
+        let output = ok!("material.build", batch);
+        assert_eq!(
+            output["materials"][0]["images"]["albedo"],
+            built["images"]["albedo"]
+        );
+        assert_eq!(
+            output["materials"][1]["images"]["height"],
+            built["images"]["height"]
+        );
 
         // render.contact_sheet: `path` plus every `images` shape, no render at all.
         for n in [1, 2] {

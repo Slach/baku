@@ -183,6 +183,21 @@ impl Graph {
         output(node, "Z")
     }
 
+    fn texture(&mut self, label: &str, image: R, coords: Signal, projected: bool) -> Rna<Signal> {
+        let n = self.node("ShaderNodeTexImage", label, 3)?;
+        self.property(n, "image", Arg::Ptr(image))?;
+        self.property(n, "extension", Arg::Str("REPEAT"))?;
+        self.property(n, "interpolation", Arg::Str("Linear"))?;
+        if projected {
+            self.property(n, "projection", Arg::Str("BOX"))?;
+            self.property(n, "projection_blend", Arg::Num(0.25))?;
+        } else {
+            self.property(n, "projection", Arg::Str("FLAT"))?;
+        }
+        self.input(n, "Vector", coords)?;
+        output(n, "Color")
+    }
+
     fn shader(&mut self, spec: &Spec, images: &BTreeMap<String, R>) -> Rna<R> {
         let units =
             (crate::handlers::asset::unit_scale_cm(R::context()?.ptr("scene")?) / 100.) as f32;
@@ -206,6 +221,7 @@ impl Graph {
         let cloud = output(variation, "Fac")?;
         let mut sample = world;
         if triplanar
+            && spec.images.is_empty()
             && matches!(
                 spec.preset.as_deref(),
                 Some(
@@ -232,6 +248,43 @@ impl Graph {
             self.feed(ins.at(1)?, output(warp, "Vector")?)?;
             sample = output(add, "Vector")?;
         }
+        // Blend a second registration of the same packed planes in broad,
+        // non-periodic islands. Keep the transition narrow to preserve grain.
+        // Offsetting masonry by whole bricks keeps every joint aligned.
+        let phase = if triplanar
+            && spec.images.is_empty()
+            && matches!(
+                spec.preset.as_deref(),
+                Some(
+                    "wood"
+                        | "brick"
+                        | "metal_painted"
+                        | "metal_rusted"
+                        | "wet_asphalt"
+                        | "stone"
+                        | "plaster"
+                )
+            ) {
+            let brick = spec.preset.as_deref() == Some("brick");
+            let offset = self.node("ShaderNodeVectorMath", "BA Alternate Tile", 4)?;
+            self.property(offset, "operation", Arg::Str("MULTIPLY_ADD"))?;
+            let ins = offset.ptr("inputs")?;
+            self.feed(ins.at(0)?, sample)?;
+            self.property(
+                ins.at(1)?,
+                "default_value",
+                Arg::Array(&[if brick { 1. } else { 1.313 }; 3]),
+            )?;
+            self.property(
+                ins.at(2)?,
+                "default_value",
+                Arg::Array(&[0.375, 0.625, 0.375]),
+            )?;
+            let mask = self.math(4, "MULTIPLY_ADD", &[cloud, Scalar(12.), Scalar(-5.5)], true)?;
+            Some((output(offset, "Vector")?, mask))
+        } else {
+            None
+        };
         let mut maps = BTreeMap::new();
         for (key, label) in [
             ("albedo", "BA Albedo Map"),
@@ -245,29 +298,37 @@ impl Graph {
             let Some(&image) = images.get(key) else {
                 continue;
             };
-            let n = self.node("ShaderNodeTexImage", label, 3)?;
-            self.property(n, "image", Arg::Ptr(image))?;
-            self.property(n, "extension", Arg::Str("REPEAT"))?;
-            self.property(n, "interpolation", Arg::Str("Linear"))?;
-            // Geometry masks are atlas data. Never apply tile scale to them.
-            if triplanar && !matches!(key, "curvature" | "ao") {
-                self.property(n, "projection", Arg::Str("BOX"))?;
-                self.property(n, "projection_blend", Arg::Num(0.25))?;
-                self.input(n, "Vector", sample)?;
+            // Atlas masks never tile. The spare tangent-space normal is
+            // editable but unused by box projection; retain its simple input
+            // so the material preflight recognizes it as intentionally spare.
+            let projected = triplanar && !matches!(key, "curvature" | "ao");
+            let vector = if !projected {
+                uv
+            } else if key == "normal" {
+                world
             } else {
-                self.property(n, "projection", Arg::Str("FLAT"))?;
-                self.input(n, "Vector", uv)?;
+                sample
+            };
+            let mut value = self.texture(label, image, vector, projected)?;
+            if let Some((alternate, mask)) = phase
+                && !matches!(key, "normal" | "curvature" | "ao")
+            {
+                let other = self.texture(&format!("{label} Alternate"), image, alternate, true)?;
+                value = self.mix(5, "MIX", mask, value, other)?;
             }
-            maps.insert(key, output(n, "Color")?);
+            maps.insert(key, value);
         }
 
         let base = self.control(
             "BA Color",
-            Rgb(spec.color.unwrap_or(if maps.contains_key("albedo") {
-                [1.; 3]
-            } else {
-                [0.8; 3]
-            })),
+            Rgb(spec
+                .color
+                .or(spec.pigment.filter(|_| !maps.contains_key("albedo")))
+                .unwrap_or(if maps.contains_key("albedo") {
+                    [1.; 3]
+                } else {
+                    [0.8; 3]
+                })),
         )?;
         let tint = self.control("BA Tint", Rgb(spec.tint.unwrap_or([1.; 3])))?;
         let mut color = self.mix(4, "MULTIPLY", Scalar(1.), base, tint)?;
@@ -293,8 +354,6 @@ impl Graph {
                 albedo
             };
             color = self.mix(5, "MULTIPLY", Scalar(1.), surface, color)?;
-        } else if let Some(pigment) = spec.pigment {
-            color = self.mix(5, "MULTIPLY", Scalar(1.), Rgb(pigment), tint)?;
         }
         if spec.preset.is_some() && triplanar {
             let light = self.math(
@@ -441,15 +500,20 @@ impl Graph {
             ("Roughness", rough),
             ("Metallic", metal),
             ("Coat Weight", coat),
+            (
+                "Sheen Weight",
+                Scalar(if spec.preset.as_deref() == Some("fabric") {
+                    0.18
+                } else {
+                    0.
+                }),
+            ),
             ("Alpha", Scalar(1.)),
             ("Emission Strength", Scalar(0.)),
             ("Transmission Weight", Scalar(0.)),
             ("IOR", Scalar(1.5)),
         ] {
             self.input(bsdf, name, value)?;
-        }
-        if spec.preset.as_deref() == Some("fabric") {
-            self.input(bsdf, "Sheen Weight", Scalar(0.18))?;
         }
         // Tangent-space +Y normals are meaningful only in UV space. Never
         // interpret a blended box-projected RGB vector as a tangent normal.

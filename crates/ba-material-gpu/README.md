@@ -70,9 +70,11 @@ return await ba.material.build({lint:true, materials:[
   `pigment` recolors by luminance; `tint` multiplies afterwards. `coat`
   sets the minimum clearcoat before dust and layer adjustments.
 - The source tiles are periodic by design. Triplanar presets vary tone across
-  repeats. Irregular surfaces also use a shared coordinate warp, while
-  masonry, grain and fabric preserve direction. Distinct seed/scale choices
-  still matter for prominent repeating features.
+  repeats. Irregular surfaces also use a shared coordinate warp. Prominent
+  features such as grain, stone veins and worn paint blend two registrations
+  of the same maps without packing extra images. Brick offsets follow whole
+  courses. Supplying custom maps disables drift and alternate registration.
+  Distinct seed/scale choices still matter on large continuous surfaces.
 ## Reproducing the GPU measurements
 
 `cargo run --release -p ba-material-gpu --example bench -- wet_asphalt 9 42` warms the device,
