@@ -1844,6 +1844,17 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                 }
                 continue;
             }
+            if spec.name == "render.contact_sheet" && key == "variants" {
+                // Keep the compact surface open to detailed ba_describe parameters.
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                let args = json!({"variants":[{"label":"Wet","material":"Paint","overrides":{"wetness":0.9}}]});
+                for contract in [&schema, &spec.params_schema] {
+                    assert!(validate_params(&args, contract).is_empty());
+                }
+                assert!(!validate_params(&json!({"variants":[]}), &spec.params_schema).is_empty());
+                continue;
+            }
             if spec.name == "image.save" && matches!(key.as_str(), "raw" | "bit_depth") {
                 // Full describe owns the optional raw encoding controls. Both
                 // schemas must accept a data map without growing tools/list.
