@@ -276,15 +276,22 @@ fn client_scenario(socket: &Path, root: &Path) {
     let bloom = ok(
         &mut stream,
         "render.frame",
-        json!({"path":out, "width":32, "height":18, "samples":1, "device":"CPU", "bloom":true}),
+        json!({"path":out, "width":32, "height":18, "samples":1, "device":"CPU", "bloom":true,
+            "view":{"location":[0,-5,2], "target":[0,0,1]}}),
     );
     assert_eq!(bloom["device"], "CPU");
     let settings = ok(
         &mut stream,
         "script.run",
-        json!({"code":"return [C.scene.render.compositor_device,C.scene.cycles.is_property_set('denoising_use_gpu')]"}),
+        json!({"code":r#"
+            const s=C.scene;
+            const curves=s.animation_data.action.layers[0].strips[0].channelbags[0].fcurves;
+            const key=Array.from(curves).find(c=>c.data_path==='render.compositor_device');
+            return [s.render.compositor_device,s.cycles.is_property_set('denoising_use_gpu'),
+                s.compositing_node_group===null,D.node_groups.get('Baku Bloom')===null,key.mute];
+        "#}),
     );
-    assert_eq!(settings["result"], json!(["GPU", false]));
+    assert_eq!(settings["result"], json!(["GPU", false, true, true, false]));
 
     // Process GPU device observation exists only on Linux and macOS.
     #[cfg(any(target_os = "linux", target_os = "macos"))]

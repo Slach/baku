@@ -2942,6 +2942,10 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         render_device_report(eng, &engine_name, params["device"].as_str());
     drop(_wireframe);
     drop(film);
+    // The view can own the RNA table shared by both compositor guards.
+    // Restore the temporary tree and its animation before closing that table.
+    drop(_compositor);
+    drop(_bloom);
     drop(camera);
     drop(view);
     drop(device);
