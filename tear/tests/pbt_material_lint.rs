@@ -102,3 +102,67 @@ t.nodes.new("ShaderNodeTexImage").image=D.images.new("Orphan",8,8);
     .runs(32)
     .check();
 }
+
+#[tear_pbt::test(profile = "pr")]
+fn hero_controls_and_exemptions() {
+    property(
+        r#gen::tuple((
+            r#gen::u8_range(0..=4),
+            r#gen::u8_range(1..=8),
+            r#gen::bool(),
+        )),
+        |_, (role, scale, plastic)| {
+            shared_engine(move |engine| {
+                let mut s = Scene::new(engine);
+                s.ok(
+                    "script.run",
+                    json!({"params":{"role":role,"scale":scale,"plastic":plastic},"code":r#"
+const me=D.meshes.new("Panel"),o=D.objects.new("Hero",me);
+C.scene.collection.objects.link(o);
+me.from_pydata([[0,0,0],[1,0,0],[0,1,0]],[],[[0,1,2]]);
+o.scale=[params.scale,1,1];
+const m=D.materials.new(["Enamel","Clay","Crystal","Glow","Backdrop"][params.role]);
+me.materials.append(m);
+const t=m.node_tree,n=t.nodes,p=n.get("Principled BSDF");
+p.inputs["Roughness"].default_value=params.plastic ? 0.5 : 0.35;
+if(params.role===2) p.inputs["Transmission Weight"].default_value=1;
+if(params.role===3) {
+    p.inputs["Emission Color"].default_value=[1,1,1,1];
+    p.inputs["Emission Strength"].default_value=2;
+}
+const coords=n.new("ShaderNodeTexCoord"),noise=n.new("ShaderNodeTexNoise");
+t.links.new(coords.outputs["Object"],noise.inputs["Vector"]);
+t.links.new(noise.outputs["Color"],p.inputs["Base Color"]);
+C.view_layer.update();
+"#}),
+                );
+                let report = s.ok("scene.lint", json!({"materials":true}));
+                let mut got: Vec<_> = report["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["kind"].as_str().unwrap())
+                    .collect();
+                got.sort_unstable();
+                let mut expected = Vec::new();
+                if role == 0 && plastic {
+                    expected.push("material_default_roughness");
+                }
+                if role == 0 && scale > 1 {
+                    expected.push("material_nonuniform_scale");
+                }
+                assert_eq!(got, expected, "{report}");
+            });
+        },
+    )
+    .example((0, 2, true))
+    .example((0, 1, false))
+    .example((1, 2, true))
+    .example((2, 2, true))
+    .example((3, 2, true))
+    .example((4, 2, true))
+    .property_id("P-LINT-10")
+    .seed(0xBA_11_10)
+    .runs(32)
+    .check();
+}

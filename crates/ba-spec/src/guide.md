@@ -7,6 +7,7 @@ Model
   Open a .blend once. Edit the live scene with
   bpy-identical JavaScript in script.run (D = bpy.data, C = bpy.context; no Python), save,
   render, look at the images. Never reopen a source .blend twice.
+  For texture work, start with await ba.material.build({name:'ExistingMaterial',preset:'wood',scale:1.5}) to replace a shared shader in place with packed PBR maps. Add object:'Hull' for baked wear/grime. See ba describe material.build --full for brick, wet_asphalt, metal_painted, fabric and more; check scene.lint materials:true and compare render.contact_sheet variants.
   A round is one script.run. For a milestone copy and preview, use post:
   {root:"//",code:"D.objects.get('Hero').location=[1,0,0]",
    post:{save:"//take01.blend",preview:{reference:"//target.png"},
@@ -451,7 +452,6 @@ CLI
   Mesh: ba mesh.remesh --object Hero --voxel_size_mm 1; ba mesh.boolean --a A --b B --op difference; ba mesh.decimate --object Hero --ratio 0.5 (ba mesh <verb> ... routes too); ba describe mesh.remesh|mesh.boolean|mesh.decimate.
   Texture: ba texture extract photo.png --box 20,30,400,410 --tileable --delight --pbr-out mat (or ba texture delight photo.png --pbr-out mat).
   Bake: ba texture project model.glb --material Skin --views cameras.json --delight --pbr-out face. Script with root: await ba.texture.project({mesh:"model.glb",views:"cameras.json",out:"face",pbr:true}); also texture.extract/delight. MCP: ba_describe {command:"texture.project"}.
-  Look-dev: await ba.material.build({name:'Wall',object:'Facade',preset:'brick',scale:2}) packs PBR maps in metres; ba describe material.build --full for wear/grime layers. Check scene.lint materials:true and compare render.contact_sheet variants.
   Map bake: ba bake.maps --low HeroLow --high HeroHigh --directory maps --maps '["normal","ao"]' bakes scene mesh objects on the GPU to directory/{map}.{ext} and returns paths plus metrics; ba describe bake.maps lists maps and settings.
   Local QA: ba image stats frame.png --box 0,0,399,299 --luma-above 200 --mask 'r>80,g<25,b<40' (inclusive pixels).
   Compare two files with ba image diff A B or find freezes with ba image diff --sequence 'frame_*.exr' (clipped sRGB8).

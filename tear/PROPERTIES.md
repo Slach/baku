@@ -72,6 +72,9 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
   penetration and binding. Keep the same curls hitting the shoulder, deep hair,
   stamp/glasses, torso/pillar and garment/skin crossings actionable.
 
+- **P-LINT-9** Check the sampled UV layer, missing map, stretch, image roles and disconnected images.
+- **P-LINT-10** Vary object scale and default roughness on a hero and four exempt shader roles.
+
 ### P-FR framing (`ba-protocol::framing`, messages)
 - **P-FR-1** `read_frame(encode_frame(v)) == Some(v)` for any JSON value under the limit
   (nested, unicode, escapes, numbers that round-trip).
@@ -205,6 +208,12 @@ The glass test shares its fixture with the legacy P-FLUID-GPU-15.
 - **P-BAKE-6** Settings defaults, snake_case Map names, Format names/extensions, validation bounds and rejected unknown fields match the public contract.
 - **P-BAKE-7** Open sky and enclosed receivers yield exact AO, known interior thickness and a finite fully occluded bent normal.
 - **P-BAKE-8** An invalid second command restores overwritten map bytes, removes new files and rolls back Blender image creation.
+
+### P-MATERIAL packed surfaces and variants
+- **P-MATERIAL-1** Reassign packed maps twice and attempt a missing input. Check image roles, slots and graph size.
+- **P-MATERIAL-2** Reject oversized textures before opening a device.
+- **P-MATERIAL-3** With BA_TEAR_GPU=1, compare each preset's five PNGs across runs, both pairs of opposite edges, and decoded normal lengths.
+- **P-MATERIAL-VARIANTS** Reverse the requested rows; tile pixels reverse exactly. Compare scene digests on success and failure.
 
 ### P-REMESH GPU remeshing and QEM (`tests/pbt_remesh_gpu.rs`)
 - **P-REMESH-GPU-1** Remeshing closed boxes and spheres in dual-contour and surface-nets modes yields finite, valid, outward-wound closed 2-manifolds.
@@ -492,6 +501,7 @@ Each daemon model opens fresh daemons per trial in the trial's own runtime direc
 | Test id | GPU | Properties |
 |---|---|---|
 | `snapshots` | no | **M-SNAP-1** restoring any snapshot gives exactly the saved state (model, bpy probe, and `snapshot.diff` against it empty). **M-SNAP-2** `snapshot.diff` live-vs-snapshot equals the model's diff. **M-SNAP-3** undo (`steps`) walks parents exactly as the model's history. **M-SNAP-4** (not covered: the snapshot branch commands and `snapshot.list` were removed with the command cut). **M-SNAP-5** session.save → session.open round-trips the state as Blender's save does: data-blocks nothing uses are not written. |
+| `material` | no | **M-MAT-1** Verify solid controls, shader connectivity, repeated builds and assignment. **M-MAT-2** Invalid builds and aborted programs preserve the model. |
 | `authoring` | no | **M-AUTH-1** after every op, `scene.inspect` agrees with the model (objects, types, transforms, parents, collections, visibility, materials, modifiers, constraints, custom props, drivers, keyframes). **M-AUTH-2** an independent `bpy.data` probe through `script.run` agrees with the model. **M-AUTH-3** a program the model knows Blender refuses fails with the documented code and leaves the scene unchanged (rolled back). Ops, as `script.run` programs (bpy): object create/transform/look-at/apply-transform/rename/parent/hide/custom props/collection/delete/duplicate/join, mesh from_pydata, materials and slots, material node trees, modifier add/set/remove/apply, constraint add/set/remove, rig controls/drivers, keyframes/F-modifiers; session reset/save/open. |
 | `render` | no (Cycles CPU, tiny) | **M-REN-1** a warm render after any op sequence equals a cold render of the same saved state in a fresh daemon (the stale-render class). **M-REN-2** `render.frame` with a preview preset leaves render settings unchanged. **M-REN-3** contact-sheet tiles equal the frames rendered alone and the layout matches. **M-REN-4** stats are in range and `is_blank` holds exactly for empty frames. GPU-free that means Cycles CPU only: M-REN-1, M-REN-2 through render.frame's per-call overrides, M-REN-4 and M-REN-5 (stock Cycles CPU); the preview presets and contact sheets have no Cycles mode and a GPU-free daemon refuses Workbench/EEVEE, so M-REN-2 (preview, contact sheet) and M-REN-3 run in `render_gpu`. **M-REN-6** a GPU-free daemon refuses every GPU-only request (Workbench/EEVEE previews, frames and contact sheets, `session.ping {"init_gpu": true}`, render.frame `device: "GPU"`) with `INVALID_STATE` and the opt-in hint, leaves the scene and its render settings unchanged, and never has a GPU device open. |
 | `render_gpu` | yes | M-REN-1..4 with workbench / eevee_fast / eevee_full, render.frame and render.sequence; EEVEE renders from different processes (M-REN-1, M-REN-5) are compared within `PixelTolerance::CROSS_PROCESS` (stock EEVEE isn't reproducible across processes), everything else exactly. **M-REN-5** our render equals stock Blender's (`~/opt/blender/blender -b`, the same 5.3.0) render of the same saved .blend with the same engine, samples and resolution, within a small stated tolerance, over generated scenes that vary material features: backface culling (inverted-hull outlines), blend/alpha modes, transparency, displacement, SSS, emission, and generated node trees. |
