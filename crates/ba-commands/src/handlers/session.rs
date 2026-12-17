@@ -239,6 +239,7 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         // Readable, so a caller can tell why a recipe key changed: what `gpu` hashes.
         info["producer"]["renderer"] = gpu;
     }
+    super::material::suggest(&mut info);
     Ok(info)
 }
 
@@ -461,6 +462,7 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
     let mut result = json!({"path": path, "object_count": objects, "dirty": false});
     let Some(prior) = prior else {
         // A plain open: the file is loaded, nothing ran, and the session is clean.
+        super::material::suggest(&mut result);
         crate::set_dirty_override(Some(false));
         return Ok(result);
     };

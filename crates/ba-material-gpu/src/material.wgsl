@@ -6,6 +6,8 @@ struct Params {
     seed: u32,
     preset: u32,
     period: u32,
+    jointless: u32,
+    turns: u32,
 }
 @group(0) @binding(0) var<uniform> cfg: Params;
 @group(0) @binding(1) var<storage, read_write> albedo: array<array<u32, 3>>;
@@ -99,7 +101,12 @@ fn crack(uv: vec2u, warp: vec2i) -> i32 {
     return mask8(256 - (root(second) - root(first)) * 15);
 }
 
-fn material(px: vec2u) -> Surface {
+fn material(coord: vec2u) -> Surface {
+    // Rotate the source, before deriving normals. Box projection keeps the
+    // same orientation on all three axes and seam endpoints still coincide.
+    var px = coord;
+    if (cfg.turns & 1u) != 0u { px = vec2u(coord.y, (cfg.period - coord.x) % cfg.period); }
+    if (cfg.turns & 2u) != 0u { px = (vec2u(cfg.period) - px) % cfg.period; }
     let uv = px * 65536u / cfg.period;
     let x = i32(uv.x);
     let y = i32(uv.y);
@@ -108,7 +115,11 @@ fn material(px: vec2u) -> Surface {
     let grit = noise(uv, vec2u(128u), 1777u);
     let sand = noise(uv, vec2u(512u), 3331u);
     let grain = i32(hash(px, 5711u) >> 24u) - 128;
-    let patina = cloud / 5 + mid / 8 + grit / 12;
+    // Warp the large stain field with two independent finer bands.
+    let warped = vec2u((vec2i(uv) + vec2i(mid * 23 + sand, grit * 7 - mid * 12)) & vec2i(65535));
+    let bloom = noise(warped, vec2u(8u), 2011u);
+    let tide = noise(warped, vec2u(2u, 4u), 9541u);
+    let patina = cloud / 6 + bloom / 8 + mid / 8 + grit / 12;
     let fine = sand / 8 + grain / 14;
     var s: Surface;
     switch cfg.preset {
@@ -118,42 +129,48 @@ fn material(px: vec2u) -> Surface {
             let joint = mask8(256 - abs(((x + grit / 3) & 16383) - 8192) * 3);
             let stain = mask8((-cloud - mid / 4 - 35) * 5);
             let tone = patina + fine - pit / 4 + fleck / 8 - stain / 15 - joint / 11;
-            s.color = vec3i(163, 160, 152) + vec3i(tone);
+            s.color = vec3i(149, 145, 136) + vec3i(tone + tide / 9, tone, tone - tide / 8);
             s.height = 140 + patina + fine - pit / 3 + fleck / 11 - joint / 10;
-            s.rough = 193 + fine + pit / 8 - fleck / 6;
+            s.rough = 190 + fine + pit / 8 - fleck / 5 + bloom / 4;
         }
         case 1u: { // Running bond, bevels, crumbling edges and recessed mortar
             let row = y >> 12u;
             let bx = x + (row & 1) * 4096;
             let kiln = i32(hash(vec2u(u32(bx >> 13u) & 7u, u32(row)), 19u) >> 24u) - 128;
             let edge = min(4096 - abs((bx & 8191) - 4096), 2048 - abs((y & 4095) - 2048));
-            let brick = mask8(edge - 160 + grit + sand / 2);
-            let clay = vec3i(162, 76, 48) + vec3i(kiln / 3, kiln / 5, kiln / 7);
-            s.color = tint(vec3i(176, 169, 150), clay, brick) + vec3i(patina + fine);
-            s.height = 52 + brick / 2 + fine + grit / 8 + (kiln * brick) / 2560;
-            s.rough = 221 - brick / 8 + fine + mid / 8;
+            let spall = mask8((-bloom - grit / 2 - sand / 2 - 60) * 6);
+            let brick = select(mask8(edge - 175 + grit / 2 + sand / 2 - spall), 256, cfg.jointless != 0u);
+            let fired = select(kiln, tide / 3, cfg.jointless != 0u);
+            let clay = vec3i(141, 69, 43) + vec3i(fired / 3, fired / 5, fired / 8);
+            let lime = mask8((tide + mid / 2 + sand / 2 - 60) * 4);
+            let pores = mask8((-sand + grain / 2 - 80) * 9);
+            let face = tint(clay, vec3i(181, 149, 110), lime / 2);
+            let joint = vec3i(130, 123, 109) - vec3i(spall / 7 + abs(grit) / 6);
+            s.color = tint(joint, face, brick) + vec3i(patina + fine - pores / 5);
+            s.height = 55 + brick / 2 + fine + grit / 7 + (fired * brick) / 2048 - (pores + spall) * brick / 1792;
+            s.rough = 225 - brick / 6 + fine + bloom / 4 + pores / 8;
         }
         case 2u, 11u: { // Bitumen with gravel. Water fills hollows first.
             let gravel = mask8((sand + grit / 2 + grain / 4 - 10) * 4);
-            let tone = fine + gravel / 5 + grit / 10 + mid / 12;
-            s.color = vec3i(51, 52, 54) + vec3i(tone);
+            let tone = fine + gravel / 8 + grit / 11 + mid / 10 + bloom / 10;
+            s.color = vec3i(48, 49, 51) + vec3i(tone + gravel / 30, tone, tone - gravel / 35);
             s.height = 99 + patina + fine + gravel / 4 + grain / 8;
             s.rough = 219 - gravel / 7 + fine;
             if cfg.preset == 11u {
-                let pool = mask8(135 - cloud * 4 - mid - grit / 2 - gravel / 3);
+                let pool = mask8(166 - cloud * 2 - tide * 2 - bloom * 2 - mid - grit / 2 - gravel / 3);
                 let d = feature(uv, vec2u(8u), 987u, 39u);
                 let r = root(d.x * d.x + d.y * d.y);
                 let ripple = (wave(r * 7 + mid / 4) - 128) * mask8(d.z - r) / 4096;
                 s.color = tint(s.color, vec3i(26, 32, 39) + vec3i(tone / 5 + ripple / 4), pool);
-                s.height = lerp(s.height, 136 + ripple + cloud / 16, pool);
-                s.rough = lerp(119 + fine - gravel / 6, 19 + abs(ripple), pool);
+                s.height = lerp(s.height, 136 + ripple + bloom / 32, pool);
+                s.rough = lerp(118 + fine - gravel / 6 + mid / 5, 16 + abs(ripple) + abs(bloom) / 11, pool);
             }
         }
         case 3u: { // Lime plaster with sweeping trowel marks
             let stroke = noise(uv, vec2u(8u, 64u), 915u);
             let ridge = mask8(255 - abs(stroke + cloud / 2 - 20) * 16);
-            let split = crack(uv, vec2i(mid * 6 + grit * 2, stroke * 5 + sand)) * mask8(95 + cloud * 3) / 256;
-            s.color = vec3i(227, 215, 194) + vec3i((patina + fine) / 2 + ridge / 25 - split / 3);
+            let split = crack(uv, vec2i(mid * 6 + grit * 2, stroke * 5 + sand)) * mask8(121 + bloom * 3 + tide) / 256;
+            s.color = vec3i(212, 201, 181) + vec3i(patina + fine / 2 + ridge / 19 - split / 2);
             s.height = 128 + patina + fine + stroke / 5 + ridge / 9 - split / 5;
             s.rough = 206 + grain / 10 - ridge / 9 + stroke / 8;
         }
@@ -164,58 +181,66 @@ fn material(px: vec2u) -> Surface {
             let tone = line / 4 + brush / 7 + grain / 20 - cut / 6;
             s.color = vec3i(194, 198, 202) + vec3i(tone);
             s.height = 140 + line / 6 + brush / 11 - cut / 6 + grain / 25;
-            s.rough = 83 - tone / 2 + brush / 8 + cut / 9;
+            s.rough = 82 - tone / 2 + brush / 8 + cut / 9 + bloom / 4 + patina / 2;
             s.metal = 255;
         }
         case 5u: { // Chipped enamel revealing bright metal underneath
-            let wear = cloud / 2 + mid + grit / 2 + sand / 3;
-            let chip = mask8((wear - 80) * 14);
-            let rim = mask8(256 - abs(wear - 79) * 18);
-            s.color = tint(vec3i(37, 106, 135), vec3i(173, 170, 151), chip)
-                + vec3i(patina / 2 + fine / 2 + rim / 7);
-            s.height = 159 + fine / 2 + rim / 11 - chip / 4;
-            s.rough = 92 + mid / 8 + fine + chip / 4 + rim / 6;
-            s.metal = min(255, chip);
+            let wear = tide / 2 + bloom + mid / 2 + grit / 2 + sand / 3;
+            let chip = mask8((wear - 98) * 18);
+            let rim = mask8(256 - abs(wear - 91) * 14);
+            let streak = noise(uv, vec2u(128u, 8u), 1709u);
+            let oxide = mask8(76 + streak * 2 + grit + cloud);
+            let steel = tint(vec3i(165, 163, 151), vec3i(86, 42, 19), oxide);
+            let paint = tint(vec3i(28, 79, 91), vec3i(114, 63, 31), rim / 2);
+            s.color = tint(paint, steel, chip) + vec3i(patina / 2 + fine / 2 + streak / 15);
+            s.height = 156 + fine / 2 + rim / 9 - chip / 4 + grit / 14;
+            s.rough = 88 + mid / 7 + fine + chip / 5 + rim / 5 + streak / 6 + bloom / 5;
+            s.metal = min(255, chip * (256 - oxide) / 256);
         }
         case 6u: { // Flaky oxide, dark pits and remaining steel
-            let corrosion = cloud + mid + grit / 2 + sand / 3;
+            let corrosion = cloud + bloom / 2 + mid + grit / 2 + sand / 3;
             let rust = mask8(221 + corrosion * 4);
             let pit = mask8((corrosion - 80) * 5);
-            let oxide = tint(vec3i(181, 86, 35), vec3i(73, 37, 23), pit);
+            let oxide = tint(vec3i(152, 71, 29), vec3i(73, 37, 23), pit);
             s.color = tint(vec3i(119, 122, 120), oxide, rust) + vec3i(fine + grit / 5);
             s.height = 91 + rust / 4 - pit / 3 + grit / 6 + fine;
             s.rough = 85 + rust / 2 + fine;
             s.metal = 255 - min(255, rust);
         }
         case 7u: { // Growth rings bending around elliptical knots
-            let d = feature(uv, vec2u(4u, 8u), 831u, 14u);
+            let d = feature(uv, vec2u(4u, 8u), 831u, 26u);
             let knot = mask8(d.z - root(d.x * d.x + d.y * d.y));
             let fiber = noise(uv, vec2u(8u, 512u), 373u);
             let figure = noise(uv, vec2u(2u, 16u), 112u);
-            let rings = wave(y / 4 + cloud * 2 + figure * 2 + mid / 3 + knot * 3 + fiber / 4);
+            let sweep = noise(uv, vec2u(2u, 4u), 2333u);
+            let phase = y / 4 + cloud * 3 + figure * 3 + sweep * 7 + mid / 3 + knot * 4;
+            let rings = wave(phase + fiber / 6);
+            let ray = mask8((fiber + grain / 3 - 63) * 6);
             let latewood = mask8((rings - 174) * 3);
-            let stain = mask8(latewood / 2 + knot + 70 - cloud / 3 - figure / 2);
-            s.color = tint(vec3i(210, 153, 91), vec3i(91, 43, 18), stain)
+            let stain = mask8(latewood / 3 + knot + 81 - cloud / 3 - figure / 2 + ray / 4 + wave(phase / 4) / 6);
+            s.color = tint(vec3i(185, 127, 73), vec3i(59, 25, 12), stain)
                 + vec3i(fiber / 6 + grain / 22);
             s.height = 158 - latewood / 9 - knot / 8 + fiber / 8 + grain / 27;
-            s.rough = 137 - latewood / 9 + fiber / 5 + fine / 2;
+            s.rough = 114 - latewood / 10 + fiber / 5 + fine / 2 + ray / 6 + patina;
         }
         case 8u: { // Plain weave: alternating warp/weft, spun thread highlights
-            let warp = (((x >> 9u) ^ (y >> 9u)) & 1) == 0;
-            let across = select(y, x, warp);
-            let along = select(x, y, warp);
+            let u = x + mid / 2 + grit / 4;
+            let v = y + bloom + sand / 8;
+            let warp = (((u >> 9u) ^ (v >> 9u)) & 1) == 0;
+            let across = select(v, u, warp);
+            let along = select(u, v, warp);
             let crown = 256 - wave(across);
             let twist = wave(across * 6 + along * 2 + grit / 2);
             let yarn = crown / 3 + twist / 10 + grain / 11 - wave(along) / 12;
-            s.color = select(vec3i(58, 79, 115), vec3i(97, 120, 154), warp)
-                + vec3i(yarn / 2 + patina / 3);
+            s.color = select(vec3i(133, 122, 103), vec3i(181, 166, 140), warp)
+                + vec3i(yarn / 2 + patina + grit / 7);
             s.height = 62 + yarn + fine;
             s.rough = 226 - yarn / 3 + grain / 10;
         }
         case 9u: { // Folded mineral veins and quartz inclusions
-            let strata = noise(uv, vec2u(8u), 1283u);
+            let strata = noise(warped, vec2u(4u, 16u), 1283u);
             let seam = abs(strata + cloud / 2 + mid / 4 + grit / 9 + sand / 16);
-            let vein = mask8(256 - seam * 13);
+            let vein = mask8(256 - seam * 19) * mask8(160 + tide + bloom) / 256;
             let quartz = mask8(256 - abs(seam - 22) * 40);
             s.color = tint(vec3i(170, 167, 157), vec3i(64, 60, 56), vein)
                 + vec3i(patina + fine / 2 + quartz / 5);
@@ -225,12 +250,13 @@ fn material(px: vec2u) -> Surface {
         default: { // Glazed ceramic tiles with rounded shoulders and flecks
             let tile = i32(hash(uv >> vec2u(13u), 247u) >> 24u) - 128;
             let edge = 4096 - max(abs((x & 8191) - 4096), abs((y & 8191) - 4096));
-            let glaze = mask8((edge - 110) * 3);
+            let glazed = cfg.jointless != 0u;
+            let glaze = select(mask8((edge - 125 + grit / 5) * 2), 256, glazed);
             let fleck = mask8((-sand - grit / 3 - 91) * 10);
-            let enamel = vec3i(173, 202, 193) + vec3i(tile / 8 + patina / 3 - fleck / 4);
+            let enamel = vec3i(173, 202, 193) + vec3i(select(tile / 6, 0, glazed) + patina / 2 - fleck / 3);
             s.color = tint(vec3i(118, 113, 106) + vec3i(fine), enamel, glaze);
-            s.height = 53 + glaze / 3 + mask8(edge / 3) / 7 + mid / 21 - fleck / 26;
-            s.rough = lerp(194 + fine, 42 + mid / 11 + fleck / 5, glaze);
+            s.height = 53 + glaze / 3 + select(mask8(edge / 3) / 5, 50, glazed) + mid / 21 - fleck / 26;
+            s.rough = lerp(194 + fine, 45 + mid / 10 + bloom / 8 + fleck / 5, glaze);
         }
     }
     s.height = clamp(s.height, 0, 255);

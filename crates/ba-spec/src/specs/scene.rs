@@ -546,6 +546,8 @@ fn inspect_result_schema() -> Value {
             },
             "objects_total": {"type": "integer", "description": "Object count in the scene before filters."},
             "objects_omitted": {"type": "integer", "description": "Selected rows left out of the compact response, after applying filters and limit."},
+            "flat_materials":{"type":"array","items":{"type":"string"},"description":"Up to 32 used local materials with simple surfaces."},
+            "next_step":{"type":"string","description":"Optional batch texturing suggestion."},
             "materials_omitted": {"type": "integer", "description": "Materials left out of the compact overview."},
             "more": crate::more_schema()
         },

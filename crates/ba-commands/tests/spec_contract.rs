@@ -270,8 +270,20 @@ fn material_build_is_discoverable_but_not_a_new_tool_or_a_file_capability() {
     );
     for preset in ba_material_gpu::PRESETS {
         ba_spec::check(name, &json!({"name":"Trial","preset":preset}), schema).unwrap();
+        ba_spec::check(
+            name,
+            &json!({"materials":[{"name":"Trial","preset":preset}],"lint":true}),
+            schema,
+        )
+        .unwrap();
     }
     for invalid in [
+        json!({"materials":[]}),
+        json!({"materials":[{"name":"A"}],"preset":"wood"}),
+        json!({"materials":[{"name":"A"},{"roughness":0.1}]}),
+        json!({"name":"Trial","lint":true}),
+        json!({"materials":[{"name":"A","rotation":15}]}),
+        json!({"materials":[{"name":"A","images":{"norml":"bump.png"}}]}),
         json!({"name":"Trial","resolution":8192}),
         json!({"name":"Trial","scale":0}),
         json!({"name":"Trial","layers":[{"mask":"ao","strength":1.1}]}),

@@ -46,16 +46,47 @@ pub struct Timings {
     pub encode_ms: f64,
 }
 
+/// One recipe per independent GPU dispatch. Jointless surfaces are intended
+/// for modeled masonry or glazed pottery, where the geometry supplies edges.
+#[derive(Clone, Copy)]
+pub struct Recipe<'a> {
+    pub preset: &'a str,
+    pub size: u32,
+    pub seed: u32,
+    pub jointless: bool,
+    pub quarter_turns: u32,
+}
+
 pub fn generate_timed(preset: &str, size: u32, seed: u32) -> Result<(Maps, Timings)> {
-    let kind = PRESETS
-        .iter()
-        .position(|&s| s == preset)
-        .with_context(|| format!("unknown material preset: {preset}"))?;
+    let recipe = Recipe {
+        preset,
+        size,
+        seed,
+        jointless: false,
+        quarter_turns: 0,
+    };
+    Ok(generate_group(&[recipe])?.remove(0))
+}
+
+/// Keep at most two transfers and sets of encoders in flight. The command
+/// packs each group before requesting the next, even for a whole scene.
+pub fn generate_group(recipes: &[Recipe<'_>]) -> Result<Vec<(Maps, Timings)>> {
     ensure!(
-        (1..=4096).contains(&size),
-        "material size must be in 1..=4096"
+        (1..=2).contains(&recipes.len()),
+        "expected one or two recipes"
     );
-    // Serialize the entire working set even when multiple callers share the device.
+    let mut jobs = Vec::new();
+    for &recipe in recipes {
+        let kind = PRESETS
+            .iter()
+            .position(|&s| s == recipe.preset)
+            .with_context(|| format!("unknown material preset: {}", recipe.preset))?;
+        ensure!(
+            (1..=4096).contains(&recipe.size),
+            "material size must be in 1..=4096"
+        );
+        jobs.push((recipe, kind as u32));
+    }
     static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
     let mut lock = GPU
         .lock()
@@ -64,14 +95,30 @@ pub fn generate_timed(preset: &str, size: u32, seed: u32) -> Result<(Maps, Timin
         *lock = Some(Gpu::new().context("initializing material GPU")?);
     }
     let gpu = lock.as_ref().unwrap();
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let result = gpu.run(size, seed, kind as u32);
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        anyhow::bail!("{e}");
+    // Scope validation per submitting thread. Each submission resolves its
+    // timestamps into private staging before another command can reuse them.
+    let run = |(recipe, kind): (Recipe<'_>, u32)| {
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result = gpu.run(recipe, kind);
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            anyhow::bail!("{e}");
+        }
+        result
+    };
+    if jobs.len() == 1 {
+        return Ok(vec![run(jobs[0])?]);
     }
-    result
+    thread::scope(|s| {
+        let first = s.spawn(|| run(jobs[0]));
+        let second = run(jobs[1]);
+        Ok(vec![
+            first
+                .join()
+                .map_err(|_| anyhow::anyhow!("material worker panic"))??,
+            second?,
+        ])
+    })
 }
-
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -144,12 +191,26 @@ impl Gpu {
         })
     }
 
-    fn run(&self, size: u32, seed: u32, kind: u32) -> Result<(Maps, Timings)> {
+    fn run(&self, recipe: Recipe<'_>, kind: u32) -> Result<(Maps, Timings)> {
+        let Recipe {
+            size,
+            seed,
+            jointless,
+            quarter_turns,
+            ..
+        } = recipe;
         let d = &self.device;
         let period = (size - 1).max(1);
         let params = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            contents: bytemuck::cast_slice(&[size, seed, kind, period]),
+            contents: bytemuck::cast_slice(&[
+                size,
+                seed,
+                kind,
+                period,
+                u32::from(jointless),
+                quarter_turns,
+            ]),
             usage: Usage::UNIFORM,
         });
         // At most 48 MiB per binding, 144 MiB total results plus one staging copy.
@@ -258,7 +319,12 @@ fn encode(data: &[u8], size: u32, stride: usize) -> Result<Maps> {
         let mut enc = png::Encoder::new(&mut out, size, size);
         enc.set_color(color);
         enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fastest);
+        // Noisy RGB planes take longer to compress than to transfer.
+        enc.set_compression(if color == png::ColorType::Rgb {
+            png::Compression::NoCompression
+        } else {
+            png::Compression::Fastest
+        });
         if srgb {
             enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
         }

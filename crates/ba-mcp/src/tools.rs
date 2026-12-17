@@ -587,6 +587,13 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
             props.remove("solver_used");
             props.remove("fallback_reason");
         }
+        if matches!(
+            spec.name.as_str(),
+            "scene.inspect" | "session.open" | "session.info"
+        ) {
+            props.remove("flat_materials");
+            props.remove("next_step");
+        }
         props.remove("kernel_compile_ms");
         props.remove("device_fallback_reason");
         props.remove("degraded_warnings");

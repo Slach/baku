@@ -5,7 +5,18 @@ description: Drive headless Blender 5.3 with Baku (the `ba` CLI). Open a .blend 
 
 # Baku
 
-**Look-dev:** Start with `await ba.material.build({name:'ExistingMaterial',preset:'wood',scale:1.5})` to replace a shared shader in place with packed PBR maps. Add `object:'Hull'` for baked wear/grime. See `ba describe material.build --full` for brick, wet_asphalt, metal_painted, fabric and more; check scene.lint materials:true and compare render.contact_sheet variants.
+**Texturing an existing scene? Use the built-in material batch first.** No extension search or node boilerplate needed. In one `ba script` replace shared materials by exact name (all users, no slot edits). Use `session.open`'s flat material list or `return [...D.materials].map(m=>m.name)`. Inspect a render before customizing individual hero shaders.
+
+```js
+return await ba.material.build({lint:true, materials:[
+  {name:"Cladding",preset:"brick",scale:1.8,grime:.4},
+  {name:"Frame",preset:"metal_painted",pigment:[.16,.05,.018],wear:.7,grime:.5},
+  {name:"Deck",preset:"wood",scale:1.2,rotation:90,seed:7,coat:.18},
+  {name:"Trim",color:[.09,.07,.03],metallic:.9,roughness:.34}
+]})
+```
+
+Packed 2K GPU presets: `brick` (8×16 running bond), `ceramic` (glazed tiles), `wood` (figured, grain across), `fabric` (128 yarns), `plaster` (hairline cracks), `concrete`, `stone`, `asphalt`, `wet_asphalt` (broken puddles), `metal_painted` (chipped enamel), `metal_rusted`, `metal_brushed`. Set `jointless:true` on brick or ceramic for individually modeled pieces. `scale` = metres per world tile; `rotation` = quarter turns in degrees (0, ±90, ±180, ±270). `pigment` sets linear RGB while keeping texture value variation; `tint` multiplies. `wear`, `grime`, `wetness`, `dust`, `coat` are 0–1; omit roughness/metallic to keep maps. Shared finishes use Cycles pointiness and noise; `object` assigns the active slot and enables curvature/AO baking on a valid UV atlas. Add `layers:[{mask:"height",invert:true,strength:.6,color:[.035,.02,.01]}]` for ground dirt. The graph stays editable: customize `node_tree.nodes.get("Principled BSDF")` for special effects after building; rebuilding replaces it. Compare with `render.contact_sheet` variants. `ba describe material.build --full` for details.
 
 ```sh
 ba script scene.js --root .
@@ -28,7 +39,7 @@ Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bp
 
 ## The loop
 
-1. **Search and reuse first.** Run `ba extension list --query "<task>"` (MCP: `ba_describe {topic:"extensions",query:"<task>"}`), then use matching operations via `ba.extensions.use`. Check asset libraries, real Blender Cloth (`bake.physics` with `kind:"CLOTH"`) and `ba fluid presets` (JS: `ba.fluid.presets()`). Never hand-code complex anatomy, footwear, tailored garments or fluids with JS vertex math.
+1. **Search and reuse first.** For materials use the built-in batch above. For other tasks run `ba extension list --query "<task>"` (MCP: `ba_describe {topic:"extensions",query:"<task>"}`), then use matching operations via `ba.extensions.use`. Check asset libraries, real Blender Cloth (`bake.physics` with `kind:"CLOTH"`) and `ba fluid presets` (JS: `ba.fluid.presets()`). Never hand-code complex anatomy, footwear, tailored garments or fluids with JS vertex math.
 2. **Open once, read once.** Unless already open, use `ba.session.open({path})` or `ba.session.reset({width,height,fps})` for an empty scene. Inspect with `ba.scene.inspect({})`, then work live. **Before Cycles**, aim for a <1 s check on the key objects: `ba.camera.project({objects,exact:true,occlusion:true})` for cropping and visibility, `ba.scene.overlaps({objects,exact:true})` for intersections. Check a `render.frame` with `preset:"wireframe"` or `"workbench"`; fix problems first.
 3. **Keep the script as source.** Keep edits in Psychoscript ES modules, one `script.run` per round. Use `snapshot.save` before risky changes and `snapshot.restore` to roll back. Save reusable hero assets separately from each shot’s `.blend`; rerender only changed shots or frame ranges. Keep milestone files, not a numbered `.blend` per experiment.
 4. **Review four angles in one sheet.** Pass `views` to `render.contact_sheet` for Hero, Macro Close-Up, Side Silhouette and Ground Contact without creating cameras. Inspect clipping, seams, silhouette and floating feet before a full sequence.

@@ -25,6 +25,8 @@ struct State {
 #[derive(Serialize, Deserialize)]
 enum Op {
     Build { target: usize, tenths: [u8; 5] },
+    Batch,
+    RejectBatch,
     Invalid,
     Missing,
     Rollback,
@@ -116,6 +118,8 @@ impl AppTest for Material {
         ]);
         vec![
             Choice::generated("build", g::object([("Build", fields)])).weight(10),
+            Choice::exact(Op::Batch).weight(5),
+            Choice::exact(Op::RejectBatch).weight(3),
             Choice::exact(Op::Invalid).weight(2),
             Choice::exact(Op::Missing).weight(2),
             Choice::exact(Op::Rollback).weight(4),
@@ -147,6 +151,34 @@ impl AppTest for Material {
                 }
                 return Ok(reply);
             }
+            Op::Batch => {
+                let mut rows = Vec::new();
+                for (i, object) in OBJECTS.iter().enumerate() {
+                    let name = format!("Batch{i}");
+                    let v = ((ctx.step + i) % 10) as f64 / 10.;
+                    rows.push(json!({"name":name,"object":object,"color":[v,0.,1.],"roughness":v,"metallic":1.}));
+                    ctx.state.slots[i] = vec![name.clone()];
+                    ctx.state.materials.insert(name, [v, 0., 1., v, 1.]);
+                }
+                let p = json!({"materials":rows});
+                let first = c.ok("material.build", p.clone())?;
+                let before = verify(c, &ctx.state, "M-MAT-1")?;
+                let second = c.ok("material.build", p)?;
+                let after = verify(c, &ctx.state, "M-MAT-1")?;
+                if before != after || first != second {
+                    return Err(Failure::mismatch(
+                        "M-MAT-1@batch-repeat",
+                        json!([before, first]),
+                        json!([after, second]),
+                    ));
+                }
+                return Ok(second);
+            }
+            Op::RejectBatch => {
+                let p = json!({"materials":[{"name":"Batch0","object":"Right","metallic":0.},
+                    {"name":"Unbakeable","layers":[{"mask":"cavity","strength":1.,"roughness":1.}]}]});
+                c.err("M-MAT-2", "material.build", p, ErrorCode::ValidationError)?;
+            }
             Op::Invalid => {
                 let name = ctx
                     .state
@@ -164,7 +196,7 @@ impl AppTest for Material {
             Op::Rollback => {
                 // The sentinel proves the build actually assigned the temporary material.
                 let code = r#"
-                    await ba.material.build({name:'Temporary', object:'Left', metallic:1});
+                    await ba.material.build({materials:[{name:'Temporary', object:'Left', metallic:1},{name:'Batch1',object:'Right',roughness:0.02}]});
                     throw new Error('undo:' + D.objects.get('Left').active_material.name);
                 "#;
                 let p = json!({"atomic":true,"code":code});

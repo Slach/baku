@@ -66,6 +66,13 @@ struct Spec {
     images: BTreeMap<String, String>,
     color: Option<Color>,
     tint: Option<Color>,
+    pigment: Option<Color>,
+    #[serde(default)]
+    jointless: bool,
+    #[serde(default)]
+    rotation: f32,
+    #[serde(default)]
+    coat: f32,
     roughness: Option<f32>,
     metallic: Option<f32>,
     #[serde(default)]
@@ -85,6 +92,16 @@ fn invalid(message: impl ToString) -> CommandError {
         ErrorCode::ValidationError,
         format!("material.build: {}", message.to_string()),
     )
+}
+
+fn at_row(batch: bool, index: usize, mut error: CommandError) -> CommandError {
+    let path = if batch {
+        format!("params.materials[{index}]")
+    } else {
+        "params".into()
+    };
+    error.message = format!("{path}: {}", error.message);
+    error
 }
 
 fn failed(message: impl ToString) -> CommandError {
@@ -108,8 +125,13 @@ impl Spec {
             }
         }
         let spec: Self = serde_json::from_value(p).map_err(invalid)?;
-        if spec.name.trim().is_empty() || spec.name.contains('\0') {
-            return Err(invalid("expected a nonempty material name"));
+        // Blender 5.3 truncates ID names to 255 UTF-8 bytes. Reject truncation
+        // before staging even the first graph: adding and removing temporary
+        // nodes can advance the tree's serialized node identifiers.
+        if spec.name.trim().is_empty() || spec.name.contains('\0') || spec.name.len() > 255 {
+            return Err(invalid(
+                "expected a nonempty material name of at most 255 UTF-8 bytes",
+            ));
         }
         if let Some(preset) = &spec.preset
             && !ba_material_gpu::PRESETS.contains(&preset.as_str())
@@ -119,6 +141,14 @@ impl Spec {
                 ba_material_gpu::PRESETS.join(", ")
             )));
         }
+        if spec.rotation != 0. && (spec.preset.is_none() || spec.rotation % 90. != 0.) {
+            return Err(invalid(
+                "rotation requires a preset and a multiple of 90 degrees",
+            ));
+        }
+        if spec.jointless && !matches!(spec.preset.as_deref(), Some("brick" | "ceramic")) {
+            return Err(invalid("jointless requires brick or ceramic"));
+        }
         if spec.scale.is_some_and(|s| !s.is_finite() || s <= 0.) {
             return Err(invalid("scale must be positive in meters per tile"));
         }
@@ -127,12 +157,17 @@ impl Spec {
         }
         let unit = |x: f32| (0.0..=1.0).contains(&x);
         let rgb = |color: Color| color.iter().all(|c| c.is_finite() && *c >= 0.);
-        if ![spec.wear, spec.grime, spec.wetness, spec.dust]
+        if ![spec.wear, spec.grime, spec.wetness, spec.dust, spec.coat]
             .into_iter()
             .chain(spec.roughness)
             .chain(spec.metallic)
             .all(unit)
-            || !spec.color.into_iter().chain(spec.tint).all(rgb)
+            || !spec
+                .color
+                .into_iter()
+                .chain(spec.tint)
+                .chain(spec.pigment)
+                .all(rgb)
         {
             return Err(invalid(
                 "use non-negative linear RGB and scalar controls in [0,1]",
@@ -164,7 +199,7 @@ impl Spec {
     }
 
     fn size(&self) -> u32 {
-        self.resolution.unwrap_or(1024)
+        self.resolution.unwrap_or(2048)
     }
 }
 
@@ -194,65 +229,300 @@ fn target(name: &str) -> Result<R, CommandError> {
     Ok(ob)
 }
 
-pub fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let spec = Spec::parse(params)?;
-    let _handles = Handles::acquire().map_err(failed)?;
+/// Offer a batch only for used, local, simple surfaces. A bounded scan keeps
+/// this optional hint cheap on library-heavy files; never fail an open for it.
+pub(super) fn suggest(out: &mut Value) {
+    fn flat() -> Rna<Vec<String>> {
+        let _handles = Handles::acquire()?;
+        let materials = R::data()?.ptr("materials")?;
+        let mut names = Vec::new();
+        for i in 0..materials.len()?.min(96) {
+            let mat = materials.at(i)?;
+            if mat.int("users")? == 0 || mat.opt("library")?.is_some() {
+                continue;
+            }
+            if let Some(tree) = mat.opt("node_tree")? {
+                let nodes = tree.ptr("nodes")?;
+                if nodes.len()? > 2
+                    || !nodes
+                        .items()?
+                        .iter()
+                        .any(|n| n.string("bl_idname").as_deref() == Ok("ShaderNodeBsdfPrincipled"))
+                {
+                    continue;
+                }
+            }
+            names.push(mat.string("name")?);
+            if names.len() == 32 {
+                break;
+            }
+        }
+        Ok(names)
+    }
+    if let Ok(names) = flat()
+        && !names.is_empty()
+    {
+        out["flat_materials"] = json!(names);
+        out["next_step"] = json!(
+            "For textures, replace flat_materials by name in one script: await ba.material.build({materials:[{name:'Panel',preset:'wood',scale:1.4}],lint:true}); compare render.contact_sheet({variants:[...]}). See ba describe material.build."
+        );
+    }
+}
+
+struct Target {
+    object: Option<R>,
+    previous: Option<R>,
+    has_uv: bool,
+}
+
+fn resolve(materials: R, spec: &Spec) -> Result<Target, CommandError> {
     let object = spec.object.as_deref().map(target).transpose()?;
     let has_uv = object
         .map(|ob| ob.ptr("data")?.ptr("uv_layers")?.len())
         .transpose()
         .map_err(failed)?
         .is_some_and(|n| n > 0);
-    let materials = R::data()
-        .and_then(|data| data.ptr("materials"))
-        .map_err(failed)?;
     let previous = materials.named(&spec.name).map_err(failed)?;
     if let Some(mat) = previous
         && mat.opt("library").map_err(failed)?.is_some()
     {
         return Err(invalid(format!("material '{}' is linked", spec.name)));
     }
-    let maps = images::prepare(ctx, &spec, has_uv)?;
-    let material = match previous {
-        Some(mat) => mat,
-        None => materials
-            .make("new", &[Arg::Str(&spec.name)])
-            .map_err(failed)?,
-    };
-    let mut created = Vec::new();
-    let result = (|| -> Rna<Value> {
-        if material.string("name")? != spec.name {
-            return Err("Blender cannot use this exact material name".into());
+    Ok(Target {
+        object,
+        previous,
+        has_uv,
+    })
+}
+
+#[derive(Default)]
+struct Batch {
+    indexed: bool,
+    created: Vec<R>,
+    added: Vec<R>,
+    staged: Vec<graph::Edit>,
+    retired: BTreeMap<u64, R>,
+    slots: Vec<(R, bool, Option<R>)>,
+}
+
+impl Batch {
+    fn rollback(self, materials: R) {
+        for (object, empty, old) in self.slots.into_iter().rev() {
+            if empty {
+                let _ = object
+                    .ptr("data")
+                    .and_then(|d| d.ptr("materials"))
+                    .and_then(|slots| slots.invoke("clear"));
+            } else {
+                let _ = object.set_ptr("active_material", old);
+            }
         }
-        let packed = images::pack(maps, &mut created)?;
-        material.set_bool("use_nodes", true)?;
-        let tree = material.ptr("node_tree")?;
-        let old = images::owned(tree)?;
-        graph::build(tree, &spec, &packed, previous.is_some())?;
-        if let Some(ob) = object {
-            if ob.ptr("material_slots")?.len()? == 0 {
+        for edit in self.staged {
+            edit.cancel();
+        }
+        for mat in self.added {
+            let _ = materials.exec("remove", &[Arg::Ptr(mat), Arg::Bool(true)]);
+        }
+        images::discard_unused(self.created);
+    }
+
+    fn prepare(
+        &mut self,
+        ctx: &CommandContext<'_>,
+        materials: R,
+        specs: &[Spec],
+        targets: &[Target],
+    ) -> Result<Vec<Value>, CommandError> {
+        let mut packed = Vec::new();
+        // Bake each distinct recipe only once. Never pass RNA handles to workers.
+        let mut cache = BTreeMap::new();
+        type Key<'a> = (&'a str, u32, u32, bool, u32);
+        let key = |i: usize| -> Option<Key<'_>> {
+            let spec = &specs[i];
+            Some((
+                spec.preset.as_deref()?,
+                spec.size(),
+                spec.seed,
+                spec.jointless,
+                (spec.rotation / 90.).rem_euclid(4.) as u32,
+            ))
+        };
+        for start in (0..specs.len()).step_by(2) {
+            let range = start..(start + 2).min(specs.len());
+            let mut jobs = Vec::new();
+            for k in range.clone().filter_map(key) {
+                if !cache.contains_key(&k) && !jobs.contains(&k) {
+                    jobs.push(k);
+                }
+            }
+            if !jobs.is_empty() {
+                let recipes: Vec<_> = jobs
+                    .iter()
+                    .map(|&(preset, size, seed, jointless, quarter_turns)| {
+                        ba_material_gpu::Recipe {
+                            preset,
+                            size,
+                            seed,
+                            jointless,
+                            quarter_turns,
+                        }
+                    })
+                    .collect();
+                let maps = ba_material_gpu::generate_group(&recipes)
+                    .map_err(|e| failed(format!("GPU presets: {e:#}")))?;
+                for (k, (maps, _)) in jobs.into_iter().zip(maps) {
+                    let images =
+                        images::pack(images::generated(maps), &mut self.created).map_err(failed)?;
+                    cache.insert(k, images);
+                }
+            }
+            for i in range {
+                let maps = images::prepare(ctx, &specs[i], targets[i].has_uv)
+                    .map_err(|e| at_row(self.indexed, i, e))?;
+                let mut inputs = key(i).map(|k| cache[&k].clone()).unwrap_or_default();
+                inputs.extend(
+                    images::pack(maps, &mut self.created)
+                        .map_err(|e| at_row(self.indexed, i, failed(e)))?,
+                );
+                packed.push(inputs);
+            }
+        }
+        self.stage(materials, specs, targets, packed)
+            .map_err(failed)
+    }
+
+    fn stage(
+        &mut self,
+        materials: R,
+        specs: &[Spec],
+        targets: &[Target],
+        packed: Vec<BTreeMap<String, R>>,
+    ) -> Rna<Vec<Value>> {
+        let mut results = Vec::new();
+        let mut bindings = Vec::new();
+        for ((spec, target), maps) in specs.iter().zip(targets).zip(packed) {
+            let mat = match target.previous {
+                Some(mat) => mat,
+                None => {
+                    let mat = materials.make("new", &[Arg::Str(&spec.name)])?;
+                    self.added.push(mat);
+                    if mat.string("name")? != spec.name {
+                        return Err("Blender cannot use this exact material name".into());
+                    }
+                    if target.object.is_none() {
+                        mat.set_bool("use_fake_user", true)?;
+                    }
+                    mat
+                }
+            };
+            mat.set_bool("use_nodes", true)?;
+            let tree = mat.ptr("node_tree")?;
+            for image in images::owned(tree)? {
+                self.retired.insert(image.0.to_bits(), image);
+            }
+            if let Some(edit) = graph::stage(tree, spec, &maps, target.previous.is_some())? {
+                self.staged.push(edit);
+            }
+            if let Some(ob) = target.object {
+                bindings.push((ob, mat));
+            }
+            let names = maps
+                .iter()
+                .map(|(key, image)| Ok((key, image.string("name")?)))
+                .collect::<Rna<BTreeMap<_, _>>>()?;
+            results.push(json!({"name":spec.name,"images":names}));
+        }
+        for (ob, mat) in bindings {
+            let empty = ob.ptr("material_slots")?.len()? == 0;
+            let old = ob.opt("active_material")?;
+            if empty {
                 ob.ptr("data")?
                     .ptr("materials")?
-                    .exec("append", &[Arg::Ptr(material)])?;
+                    .exec("append", &[Arg::Ptr(mat)])?;
             } else {
-                ob.set_ptr("active_material", Some(material))?;
+                ob.set_ptr("active_material", Some(mat))?;
             }
-        } else if previous.is_none() {
-            material.set_bool("use_fake_user", true)?;
+            self.slots.push((ob, empty, old));
+            if ob.opt("active_material")?.map(|m| m.0) != Some(mat.0) {
+                return Err("material assignment did not stick".into());
+            }
         }
-        images::discard_unused(old);
-        let names = packed
-            .iter()
-            .map(|(key, image)| Ok((key, image.string("name")?)))
-            .collect::<Rna<BTreeMap<_, _>>>()?;
-        Ok(json!({"name": spec.name, "images": names}))
-    })();
-    if result.is_err() {
-        if previous.is_none() {
-            let _ = materials.exec("remove", &[Arg::Ptr(material), Arg::Bool(true)]);
-        }
-        images::discard_unused(created);
+        Ok(results)
     }
+}
+
+pub fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let batch = params.get("materials").is_some();
+    let specs = if batch {
+        if params
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| !matches!(k.as_str(), "materials" | "lint"))
+        {
+            return Err(invalid("put finish properties inside each materials entry"));
+        }
+        let rows = params["materials"]
+            .as_array()
+            .filter(|v| (1..=32).contains(&v.len()))
+            .ok_or_else(|| invalid("expected 1–32 materials"))?;
+        rows.iter()
+            .enumerate()
+            .map(|(i, row)| Spec::parse(row).map_err(|e| at_row(true, i, e)))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        vec![Spec::parse(params).map_err(|e| at_row(false, 0, e))?]
+    };
+    let _handles = Handles::acquire().map_err(failed)?;
+    let materials = R::data().and_then(|d| d.ptr("materials")).map_err(failed)?;
+    let mut names = std::collections::HashSet::new();
+    let mut slots = std::collections::HashSet::new();
+    let mut targets = Vec::new();
+    for (i, spec) in specs.iter().enumerate() {
+        if !names.insert(&spec.name) {
+            return Err(at_row(
+                batch,
+                i,
+                invalid(format!("duplicate material '{}'", spec.name)),
+            ));
+        }
+        let t = resolve(materials, spec).map_err(|e| at_row(batch, i, e))?;
+        if let Some(ob) = t.object {
+            let data = ob.ptr("data").map_err(failed)?;
+            let slot = ob.int("active_material_index").map_err(failed)?;
+            if !slots.insert((data.0.to_bits(), slot)) {
+                return Err(at_row(
+                    batch,
+                    i,
+                    invalid("two entries target the same mesh slot"),
+                ));
+            }
+        }
+        targets.push(t);
+    }
+    let mut txn = Batch {
+        indexed: batch,
+        ..Default::default()
+    };
+    let mut results = match txn.prepare(ctx, materials, &specs, &targets) {
+        Ok(rows) => rows,
+        Err(e) => {
+            txn.rollback(materials);
+            return Err(e);
+        }
+    };
+    for edit in txn.staged {
+        edit.commit().map_err(failed)?;
+    }
+    images::discard_unused(txn.retired.into_values().chain(txn.created).collect());
     crate::eval::mark(ctx.state, crate::eval::Pending::Tagged);
-    result.map_err(failed)
+    if !batch {
+        return Ok(results.remove(0));
+    }
+    let mut out = json!({"materials":results});
+    if params["lint"] == true {
+        out["lint"] =
+            super::spatial::material_lint(ctx).unwrap_or_else(|e| json!({"error":e.message}));
+    }
+    Ok(out)
 }

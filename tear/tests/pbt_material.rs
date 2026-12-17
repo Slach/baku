@@ -185,3 +185,47 @@ fn projection_uses_scene_metres_and_ignores_disabled_units() {
         assert_eq!(inputs[1], 2);
     });
 }
+
+#[tear_pbt::test(profile = "pr")]
+fn batch_reapply_and_late_failure_preserve_scene() {
+    property(r#gen::u8_range(0..=255), |_, value| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            s.js(r#"
+                for(const name of ["Left","Right"]){
+                    await bpy.ops.mesh.primitive_cube_add();
+                    C.active_object.name=name;
+                }
+            "#);
+            let v = f64::from(value)/255.;
+            let batch = json!({"materials":[
+                {"name":"A","object":"Left","color":[v,0,0],"coat":v},
+                {"name":"B","object":"Right","roughness":1.-v}
+            ]});
+            let first = s.ok("material.build",batch.clone());
+            let digest = s.ok("session.info",json!({"digest":true}))["digest"].take();
+            assert_eq!(first,s.ok("material.build",batch.clone()));
+            let probe = r#"return [D.materials.length,D.images.length,...["Left","Right"].map(n=>D.objects[n].active_material.name)]"#;
+            let before = s.js(probe);
+            assert_eq!(before[2],"A");
+            assert_eq!(before[3],"B");
+            assert_eq!(digest,s.ok("session.info",json!({"digest":true}))["digest"]);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gray.png");
+            image::RgbImage::from_pixel(3,3,image::Rgb([value;3])).save(&path).unwrap();
+            for bad in [
+                json!({"name":"Missing","object":"Absent"}),
+                json!({"name":"A"}),
+                json!({"name":"é".repeat(128)}),
+                json!({"name":"Conflict","object":"Left"}),
+                json!({"name":"EmptyAtlas","layers":[{"mask":"ao","strength":1,"coat":1}]}),
+                json!({"name":"MissingMap","images":{"albedo":dir.path().join("absent.png")}}),
+            ] {
+                let spec = json!({"materials":[{"name":"A","object":"Left","metallic":1,"images":{"height":path}},bad]});
+                assert!(s.call("material.build",spec).is_err());
+                assert_eq!(before,s.js(probe));
+                assert_eq!(digest,s.ok("session.info",json!({"digest":true}))["digest"]);
+            }
+        });
+    }).property_id("P-MATERIAL-4").seed(0xa821).runs(12).check();
+}

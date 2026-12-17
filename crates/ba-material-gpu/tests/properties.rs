@@ -139,3 +139,44 @@ fn brick_tone_does_not_step_across_a_mortar_joint() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs GPU"]
+fn concurrent_recipes_keep_plane_order_and_rotate_before_normals() {
+    use ba_material_gpu::{Recipe, generate_group};
+    let n = 257;
+    let recipe = Recipe {
+        preset: "brick",
+        size: n,
+        seed: 91,
+        jointless: true,
+        quarter_turns: 0,
+    };
+    let pair = generate_group(&[
+        recipe,
+        Recipe {
+            quarter_turns: 1,
+            ..recipe
+        },
+    ])
+    .unwrap();
+    let a = decode(&pair[0].0, n);
+    let b = decode(&pair[1].0, n);
+    let tiled = decode(&generate("brick", n, 91).unwrap(), n);
+    assert_ne!(blake3::hash(&a[2]), blake3::hash(&tiled[2]));
+    let w = n as usize;
+    for y in 0..w {
+        for x in 0..w {
+            let i = y * w + x;
+            let j = (w - 1 - x) * w + y;
+            assert_eq!(&b[0][i * 3..][..3], &a[0][j * 3..][..3]);
+            for k in 2..5 {
+                assert_eq!(b[k][i], a[k][j]);
+            }
+            // UV Y points up, PNG rows point down.
+            assert_eq!(b[1][i * 3], a[1][j * 3 + 1]);
+            assert!((i16::from(b[1][i * 3 + 1]) + i16::from(a[1][j * 3]) - 255).abs() <= 1);
+            assert_eq!(b[1][i * 3 + 2], a[1][j * 3 + 2]);
+        }
+    }
+}

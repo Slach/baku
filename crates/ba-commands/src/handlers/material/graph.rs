@@ -197,6 +197,41 @@ impl Graph {
         self.input(scaled, "Scale", frequency)?;
         let world = output(scaled, "Vector")?;
         let triplanar = spec.projection == Projection::Triplanar;
+        // The tile carries fine relief. A separate world-space octave varies
+        // the finish across repeats without distorting brick courses or weave.
+        let variation = self.node("ShaderNodeTexNoise", "BA Surface Variation", 3)?;
+        self.input(variation, "Vector", world)?;
+        self.input(variation, "Scale", Scalar(1.65))?;
+        self.input(variation, "Detail", Scalar(5.))?;
+        let cloud = output(variation, "Fac")?;
+        let mut sample = world;
+        if triplanar
+            && matches!(
+                spec.preset.as_deref(),
+                Some(
+                    "stone"
+                        | "wet_asphalt"
+                        | "asphalt"
+                        | "metal_rusted"
+                        | "metal_painted"
+                        | "concrete"
+                        | "plaster"
+                )
+            )
+        {
+            // Nonperiodic coordinate drift for irregular surfaces. All maps
+            // sample the same displacement so puddles follow the aggregate.
+            let warp = self.node("ShaderNodeVectorMath", "BA Drift", 3)?;
+            self.property(warp, "operation", Arg::Str("SCALE"))?;
+            self.input(warp, "Vector", output(variation, "Color")?)?;
+            self.input(warp, "Scale", Scalar(0.22))?;
+            let add = self.node("ShaderNodeVectorMath", "BA Weather Coordinates", 4)?;
+            self.property(add, "operation", Arg::Str("ADD"))?;
+            let ins = add.ptr("inputs")?;
+            self.feed(ins.at(0)?, world)?;
+            self.feed(ins.at(1)?, output(warp, "Vector")?)?;
+            sample = output(add, "Vector")?;
+        }
         let mut maps = BTreeMap::new();
         for (key, label) in [
             ("albedo", "BA Albedo Map"),
@@ -218,7 +253,7 @@ impl Graph {
             if triplanar && !matches!(key, "curvature" | "ao") {
                 self.property(n, "projection", Arg::Str("BOX"))?;
                 self.property(n, "projection_blend", Arg::Num(0.25))?;
-                self.input(n, "Vector", world)?;
+                self.input(n, "Vector", sample)?;
             } else {
                 self.property(n, "projection", Arg::Str("FLAT"))?;
                 self.input(n, "Vector", uv)?;
@@ -237,7 +272,53 @@ impl Graph {
         let tint = self.control("BA Tint", Rgb(spec.tint.unwrap_or([1.; 3])))?;
         let mut color = self.mix(4, "MULTIPLY", Scalar(1.), base, tint)?;
         if let Some(&albedo) = maps.get("albedo") {
-            color = self.mix(5, "MULTIPLY", Scalar(1.), albedo, color)?;
+            let surface = if let Some(pigment) = spec.pigment {
+                // Normalize luminance around the preset's midtone; leave
+                // exposed substrate untinted on chipped enamel.
+                let gain = match spec.preset.as_deref() {
+                    Some("metal_painted") => 15.,
+                    Some("wood" | "brick" | "metal_rusted") => 8.,
+                    Some("concrete" | "fabric") => 3.5,
+                    Some("asphalt" | "wet_asphalt") => 22.,
+                    _ => 1.9,
+                };
+                let value = self.math(4, "MULTIPLY", &[albedo, Scalar(gain)], false)?;
+                let finish = self.mix(5, "MULTIPLY", Scalar(1.), Rgb(pigment), value)?;
+                if spec.preset.as_deref() == Some("metal_painted") {
+                    self.mix(5, "MIX", maps["metallic"], finish, albedo)?
+                } else {
+                    finish
+                }
+            } else {
+                albedo
+            };
+            color = self.mix(5, "MULTIPLY", Scalar(1.), surface, color)?;
+        } else if let Some(pigment) = spec.pigment {
+            color = self.mix(5, "MULTIPLY", Scalar(1.), Rgb(pigment), tint)?;
+        }
+        if spec.preset.is_some() && triplanar {
+            let light = self.math(
+                5,
+                "MULTIPLY_ADD",
+                &[cloud, Scalar(1.25), Scalar(0.375)],
+                false,
+            )?;
+            color = self.mix(5, "MULTIPLY", Scalar(1.), color, light)?;
+            if spec.preset.as_deref() == Some("wood") || spec.jointless {
+                let island = output(geo, "Random Per Island")?;
+                let contrast = if spec.preset.as_deref() == Some("brick") {
+                    0.95
+                } else {
+                    0.46
+                };
+                let value = self.math(
+                    5,
+                    "MULTIPLY_ADD",
+                    &[island, Scalar(contrast), Scalar(1. - contrast / 2.)],
+                    false,
+                )?;
+                color = self.mix(5, "MULTIPLY", Scalar(1.), color, value)?;
+            }
         }
         let mut rough = self.channel(
             "BA Roughness",
@@ -261,11 +342,25 @@ impl Graph {
         let curve = if let Some(&curve) = maps.get("curvature") {
             curve
         } else {
-            let noise = self.node("ShaderNodeTexNoise", "BA Surface Variation", 3)?;
-            self.input(noise, "Vector", world)?;
-            self.input(noise, "Scale", Scalar(14.))?;
-            self.input(noise, "Detail", Scalar(5.))?;
-            output(noise, "Fac")?
+            // Pointiness is a Cycles mesh approximation, never an atlas.
+            // Break the silhouette with smaller flakes instead of outlining
+            // every edge uniformly. Zero pointiness is also the unsupported
+            // socket fallback on other renderers.
+            let edge = output(geo, "Pointiness")?;
+            let valid = self.math(4, "GREATER_THAN", &[edge, Scalar(0.)], false)?;
+            let edge = self.mix(4, "FLOAT", valid, Scalar(0.5), edge)?;
+            let flake = self.node("ShaderNodeTexNoise", "BA Flakes", 3)?;
+            self.input(flake, "Vector", world)?;
+            self.input(flake, "Scale", Scalar(48.))?;
+            self.input(flake, "Detail", Scalar(4.))?;
+            let broken = self.math(
+                4,
+                "MULTIPLY_ADD",
+                &[output(flake, "Fac")?, Scalar(2.), Scalar(-1.)],
+                false,
+            )?;
+            let bias = self.math(4, "MULTIPLY_ADD", &[edge, Scalar(6.), Scalar(-2.5)], false)?;
+            self.math(4, "ADD", &[bias, broken], true)?
         };
         let convex = self.math(4, "MULTIPLY_ADD", &[curve, Scalar(2.), Scalar(-1.)], true)?;
         let cavity = self.math(4, "MULTIPLY_ADD", &[curve, Scalar(-2.), Scalar(1.)], true)?;
@@ -281,7 +376,25 @@ impl Graph {
         let dirty = self.math(6, "MULTIPLY", &[grime, recess], true)?;
         let powder = self.math(6, "MULTIPLY", &[dust, up], true)?;
 
-        color = self.mix(6, "MIX", worn, color, Rgb([0.62, 0.57, 0.49]))?;
+        let enamel = spec.preset.as_deref() == Some("metal_painted");
+        let worn = if enamel {
+            let chip = self.math(6, "MULTIPLY_ADD", &[worn, Scalar(5.), Scalar(-1.65)], true)?;
+            metal = self.mix(6, "FLOAT", chip, metal, Scalar(0.92))?;
+            chip
+        } else {
+            worn
+        };
+        color = self.mix(
+            6,
+            "MIX",
+            worn,
+            color,
+            Rgb(if enamel {
+                [0.32, 0.28, 0.21]
+            } else {
+                [0.46, 0.39, 0.31]
+            }),
+        )?;
         rough = self.mix(6, "FLOAT", worn, rough, Scalar(0.32))?;
         color = self.mix(7, "MIX", dirty, color, Rgb([0.045, 0.028, 0.016]))?;
         rough = self.mix(7, "FLOAT", dirty, rough, Scalar(0.85))?;
@@ -291,7 +404,8 @@ impl Graph {
         color = self.mix(9, "MIX", powder, color, Rgb([0.48, 0.40, 0.30]))?;
         rough = self.mix(9, "FLOAT", powder, rough, Scalar(0.92))?;
         metal = self.mix(9, "FLOAT", powder, metal, Scalar(0.))?;
-        let mut coat = self.mix(9, "FLOAT", powder, wet, Scalar(0.))?;
+        let sealed = self.math(9, "MAXIMUM", &[wet, Scalar(spec.coat)], true)?;
+        let mut coat = self.mix(9, "FLOAT", powder, sealed, Scalar(0.))?;
 
         let mut col = 10;
         for layer in &spec.layers {
@@ -334,6 +448,9 @@ impl Graph {
         ] {
             self.input(bsdf, name, value)?;
         }
+        if spec.preset.as_deref() == Some("fabric") {
+            self.input(bsdf, "Sheen Weight", Scalar(0.18))?;
+        }
         // Tangent-space +Y normals are meaningful only in UV space. Never
         // interpret a blended box-projected RGB vector as a tangent normal.
         let normal = if !triplanar && let Some(&rgb) = maps.get("normal") {
@@ -344,7 +461,13 @@ impl Graph {
             self.input(node, "Color", rgb)?;
             Some(output(node, "Normal")?)
         } else if let Some(&height) = maps.get("height") {
-            let distance = self.math(4, "MULTIPLY", &[scale, Scalar(0.006 / units)], false)?;
+            let depth = match spec.preset.as_deref() {
+                Some("brick" | "ceramic") if !spec.jointless => 0.018,
+                Some("brick" | "concrete" | "plaster" | "fabric") => 0.010,
+                Some("metal_brushed" | "wood") => 0.003,
+                _ => 0.006,
+            };
+            let distance = self.math(4, "MULTIPLY", &[scale, Scalar(depth / units)], false)?;
             let node = self.node("ShaderNodeBump", "BA Height Bump", 5)?;
             self.property(node, "invert", Arg::Bool(false))?;
             self.input(node, "Height", height)?;
@@ -364,7 +487,39 @@ impl Graph {
     }
 }
 
-pub(super) fn build(tree: R, spec: &Spec, images: &BTreeMap<String, R>, repeat: bool) -> Rna<()> {
+pub(super) struct Edit {
+    nodes: R,
+    old: Vec<R>,
+    added: Vec<(R, String)>,
+    output: R,
+    active: Option<R>,
+}
+impl Edit {
+    pub(super) fn cancel(self) {
+        for (node, _) in self.added.into_iter().rev() {
+            let _ = self.nodes.exec("remove", &[Arg::Ptr(node)]);
+        }
+        if let Some(prior) = self.active {
+            let _ = prior.set_bool("is_active_output", true);
+        }
+    }
+    pub(super) fn commit(self) -> Rna<()> {
+        for node in self.old {
+            self.nodes.exec("remove", &[Arg::Ptr(node)])?;
+        }
+        for (node, name) in self.added {
+            node.set_str("name", &name)?;
+        }
+        self.output.set_bool("is_active_output", true)
+    }
+}
+
+pub(super) fn stage(
+    tree: R,
+    spec: &Spec,
+    images: &BTreeMap<String, R>,
+    repeat: bool,
+) -> Rna<Option<Edit>> {
     let nodes = tree.ptr("nodes")?;
     let old = nodes.items()?;
     let mut graph = Graph {
@@ -381,25 +536,32 @@ pub(super) fn build(tree: R, spec: &Spec, images: &BTreeMap<String, R>, repeat: 
             && graph.added.len() == old.len()
             && graph.connections == graph.links.len()?
         {
-            return Ok(());
+            return Ok(None);
         }
         graph.verify = false;
         graph.added.clear();
     }
+    let active = old
+        .iter()
+        .copied()
+        .find(|n| n.boolean("is_active_output") == Ok(true));
     let output = match graph.shader(spec, images) {
         Ok(out) => out,
         Err(err) => {
             for (node, _) in graph.added.into_iter().rev() {
                 let _ = nodes.exec("remove", &[Arg::Ptr(node)]);
             }
+            if let Some(prior) = active {
+                let _ = prior.set_bool("is_active_output", true);
+            }
             return Err(err);
         }
     };
-    for node in old {
-        nodes.exec("remove", &[Arg::Ptr(node)])?;
-    }
-    for (node, name) in graph.added {
-        node.set_str("name", &name)?;
-    }
-    output.set_bool("is_active_output", true)
+    Ok(Some(Edit {
+        nodes,
+        old,
+        added: graph.added,
+        output,
+        active,
+    }))
 }

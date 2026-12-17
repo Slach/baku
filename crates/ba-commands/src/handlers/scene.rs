@@ -961,7 +961,9 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             .map(Vec::as_slice)
             .unwrap_or_default();
         overview_sections(ctx.engine, &mut out, objects, true)?;
-        return Ok(Value::Object(out));
+        let mut result = Value::Object(out);
+        super::material::suggest(&mut result);
+        return Ok(result);
     }
 
     let mut raw = gather_scene_full(ctx.engine)?;
@@ -996,6 +998,7 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         }
         obj.insert("objects".into(), Value::Array(rows));
     }
+    super::material::suggest(&mut out);
     Ok(out)
 }
 // ---------------------------------------------------------------------------

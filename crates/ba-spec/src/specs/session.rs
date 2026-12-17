@@ -94,6 +94,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "blender_version": {"type": "string"},
                     "uptime_s": {"type": "number", "description": "Since daemon start."},
                     "idle_seconds": {"type": "number", "minimum": 0, "description": "As session.ping reports it; this call is itself a command, so it reports the gap before it."},
+                    "flat_materials":{"type":"array","items":{"type":"string"},"description":"Up to 32 used local materials with simple surfaces."},
+                    "next_step":{"type":"string","description":"Optional batch texturing suggestion."},
                     "gpu": details,
                     "producer":{"type":"object","properties":{"content":{"type":"string","description":"Hash of the scene, its files, config, environment and build: the reusable part of a recipe key."},"gpu":{"type":"string","description":"Hash of the GPU renderer that last ran this session's renders (device, driver, runtimes, Cycles devices), or of the session's class when none has."},"fence":{"type":"string","description":"Hash of the scene's edit generation and file identities: a recipe record must match its probe's."},"renderer":{"type":["object","string"],"description":"What gpu hashes: the renderer's GPU, driver, runtimes and Cycles devices, or the session's class."}},"required":["content","gpu","fence","renderer"]},
                     "command_count": {"type": "integer", "description": "Commands successfully executed in this session; session.ping, job.* and config.* are not counted."},
@@ -227,6 +229,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
+                    "flat_materials":{"type":"array","items":{"type":"string"},"description":"Up to 32 used local materials with simple surfaces."},
+                    "next_step":{"type":"string","description":"Optional batch texturing suggestion."},
                     "object_count": {"type": "integer", "description": "Objects in Main (bpy.data.objects), the count a plain open reports; with run_scripts it is read after the blocks ran, so an object one added is counted."},
                     "dirty": {"type": "boolean", "description": "Whether the opened session has unsaved edits. false for a plain open; with run_scripts, the live flag after the blocks, so a block that changed the scene reports true."},
                     "filepath": {"type": ["string", "null"], "description": "With run_scripts: the .blend the session is on after the blocks (a block may have saved it under another path), or null when it is a scene with no file. A plain open omits it; path is the file that was opened."},

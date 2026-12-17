@@ -498,6 +498,13 @@ pub fn expand_path_params(
     params: &mut Value,
     blend_file: &str,
 ) -> Result<(), CommandError> {
+    if cmd == "material.build"
+        && let Some(rows) = params.get_mut("materials").and_then(Value::as_array_mut)
+    {
+        for row in rows {
+            expand_path_params(cmd, row, blend_file)?;
+        }
+    }
     let Some(map) = params.as_object_mut() else {
         return Ok(());
     };

@@ -10,7 +10,7 @@ use std::path::Path;
 #[cfg(test)]
 mod tests;
 
-type Maps = BTreeMap<String, Vec<u8>>;
+pub(super) type Maps = BTreeMap<String, Vec<u8>>;
 const TAG: &str = "ba_material_image";
 
 pub(super) fn prepare(
@@ -36,20 +36,20 @@ pub(super) fn prepare(
 
     masks(ctx, spec, has_uv, &mut bytes)?;
 
-    if let Some(preset) = &spec.preset {
-        let maps = ba_material_gpu::generate(preset, spec.size(), spec.seed)
-            .map_err(|e| failed(format!("preset '{preset}': {e:#}")))?;
-        for (key, data) in [
-            ("albedo", maps.albedo),
-            ("roughness", maps.roughness),
-            ("normal", maps.normal),
-            ("height", maps.height),
-            ("metallic", maps.metallic),
-        ] {
-            bytes.entry(key.into()).or_insert(data);
-        }
-    }
     Ok(bytes)
+}
+
+pub(super) fn generated(maps: ba_material_gpu::Maps) -> Maps {
+    [
+        ("albedo", maps.albedo),
+        ("roughness", maps.roughness),
+        ("normal", maps.normal),
+        ("height", maps.height),
+        ("metallic", maps.metallic),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v))
+    .collect()
 }
 
 // Shared edges and vertices are legal. A separating edge of either triangle

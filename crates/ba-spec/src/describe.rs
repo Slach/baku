@@ -62,10 +62,10 @@ pub fn short_text(spec: &CommandSpec, more: &str) -> String {
 /// shows one).
 fn parts(spec: &CommandSpec, more: usize) -> (String, Option<&CommandExample>) {
     let room = SHORT_MAX_BYTES.saturating_sub(first_sentence(&spec.summary).len() + more + 3);
-    // Viewpoints are discoverable here rather than in the wire catalogue.
-    // Reserve room for the concrete vector syntax even on a long sheet signature.
+    // Reserve room for concrete batch and viewpoint syntax even on a long
+    // signature. These examples are discoverable off the wire catalogue.
     let reserve = match spec.name.as_str() {
-        "render.frame" | "render.contact_sheet" => {
+        "render.frame" | "render.contact_sheet" | "material.build" => {
             spec.examples.first().map(|e| example_bytes(e) + 16)
         }
         _ => spec.examples.iter().map(example_bytes).min(),

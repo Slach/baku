@@ -25,6 +25,9 @@ mod compare;
 pub(crate) mod evaluate;
 mod evaluated;
 mod lint;
+pub(super) fn material_lint(ctx: &mut CommandContext<'_>) -> Result<Value, CommandError> {
+    lint::handle(ctx, &json!({"materials":true,"top":5}))
+}
 mod pose;
 mod section;
 
