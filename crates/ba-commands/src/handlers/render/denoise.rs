@@ -173,6 +173,24 @@ mod tests {
     #[test]
     #[ignore = "requires an isolated GPU process"]
     fn gpu_oom_restores_unset_before_cpu_retry_and_respects_opt_out() {
+        // Other lib tests use a shared CPU engine. Blender cannot be restarted
+        // after shutdown or initialized twice in one process.
+        const CHILD: &str = "BA_TEST_GPU_OIDN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated GPU OIDN test failed: {status}");
+            return;
+        }
+
         let eng = BlenderEngine::init_default(true).unwrap();
         eng.file_reset(64, 64, 1, 24).unwrap();
         super::super::activate_cycles_device(&eng, "AUTO").unwrap();
