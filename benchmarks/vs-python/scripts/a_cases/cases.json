@@ -1,0 +1,15 @@
+{
+ "a01_linked_socket": "Set default_value on a linked shader input",
+ "a02_range_roughness": "Set Principled Roughness to 99",
+ "a03_nan_location": "Set location.x to NaN",
+ "a04_driven_write": "Write a property that has a driver",
+ "a05_animated_unkeyed": "Write an animated property without keying it, then change frame in the same script",
+ "a06_typo_attr": "Assign to a misspelt property (ob.locaton)",
+ "a07_linked_library_data": "Write to an object linked from a library .blend",
+ "a08_rename_collision": "Rename an object to a name that is already taken",
+ "a09_int_clamp": "Set Subsurf levels to 50 (integer hard limit)",
+ "a10_editmode_vertex_write": "Write mesh vertices through ob.data while the object is in Edit Mode",
+ "a11_evaluated_copy_write": "Write to the evaluated copy of an object instead of the original",
+ "a12_stale_matrix_world": "Read matrix_world right after writing location (read trap, no depsgraph update)",
+ "a05b_animated_unkeyed_write_only": "Write an animated property without keying it (no frame change in the same script)"
+}

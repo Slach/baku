@@ -7,34 +7,96 @@
 
 <p align="center"><b>Blender for coding agents.</b></p>
 
-Baku runs Blender 5.3 headless and keeps it warm, so an agent can build a scene, render it, look at the picture and fix what is wrong, the way a person does at the viewport. The agent drives it from the `ba` CLI or over MCP and writes its edits in [Psychoscript](https://github.com/anomalyco/psychoscript): JavaScript with the names of Blender's Python API, so what a model already knows about `bpy` carries over. There is no Blender window to keep open, no add-on to install and no Python.
+Baku is Blender 5.3 running headless as a warm process that an agent drives from the `ba` CLI or over MCP. The agent writes [Psychoscript](https://github.com/anomalyco/psychoscript): JavaScript with the names of Blender's Python API, so `bpy.data.objects` is `D.objects`.
+
+Blender's Python API was made for a person at a viewport. It accepts writes that have no effect and says nothing, it cannot undo without a window, and checking a scene means writing the check yourself. Baku changes those three things. [Measured against Python](#measured-against-python) shows by how much, and where Python is still the better tool.
 
 <p align="center">
   <img alt="Yellow goo pours onto a glossy one-eyed mushroom toy, spreads over the cap around the eye and drips off the rim" src="assets/readme/pour.webp" width="820">
 </p>
-<p align="center"><sub>Modelled, lit, simulated and rendered through Baku from two scripts: <a href="examples/mushroom.js">examples/mushroom.js</a> builds the toy, <a href="examples/goo.js">examples/goo.js</a> pours the goo.</sub></p>
+<p align="center"><sub><a href="examples/mushroom.js">examples/mushroom.js</a> builds the toy and <a href="examples/goo.js">examples/goo.js</a> pours the goo: 469,564 particles, 120 frames solved in 134 s on an M4 Pro's GPU, rendered in Cycles at 4.7 s a frame.</sub></p>
 
-```sh
-curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh
+[Install](#install) · [Set up your agent](#set-up-your-agent) · Linux x86_64, macOS Apple silicon, Windows x64
+
+## Measured against Python
+
+Stock Blender 5.3.0 on the same M4 Pro, driven two ways: a batch script (`blender -b file.blend --python script.py`) and a warm headless worker that runs Python sent to it over a socket, which is how Blender MCP add-ons work. The scripts and the full results are in [benchmarks/vs-python](benchmarks/vs-python/).
+
+### A write that does nothing is an error
+
+| The script | Python, batch or warm | Baku |
+|---|---|---|
+| sets a colour on a shader socket that is linked | exit 0, no message; the link still wins | error, script rolled back |
+| sets `location.x` to NaN | exit 0; the object's matrix becomes NaN | error, script rolled back |
+| writes a property that a driver controls | exit 0; the value reverts at the next update | error, script rolled back |
+| sets Subsurf `levels` to 50 | exit 0; stored as 11 | error, script rolled back |
+| writes to an object linked from a library | exit 0; changed in memory only | error, script rolled back |
+
+What Baku returns for the first row:
+
+```text
+Error: NodeSocketColor.default_value: socket 'Base Color' of node 'Principled BSDF' in node tree
+'Shader Nodetree' is linked from 'Tint'.Color; disconnect the link to set the default value
 ```
 
-Runs on Linux x86_64, macOS Apple silicon and Windows x64. Then [set up your agent](#set-up-your-agent).
+Neither says anything about a rename that collides and becomes `Target.001`, vertex writes in Edit Mode, writes to an evaluated copy, or Roughness set to 99. Both catch a misspelt property.
 
-## What an agent can do
+### A failed script leaves nothing behind
 
-| | |
-|---|---|
-| **Build and edit scenes** | Blender's data API in JavaScript: meshes, materials, node trees, modifiers, rigs, animation, the compositor. `D` is `bpy.data`, `C` is `bpy.context`. |
-| **Look at its own work** | A preview in milliseconds, a labelled contact sheet of several angles in one call, and a comparison against a reference image that says how far off the framing, exposure and colour are. |
-| **Catch mistakes before the render** | `ba lint` ranks clipping, buried objects and UV problems on the evaluated meshes. Exact gaps in millimetres, cross-sections, and what the camera sees, without rendering. |
-| **Undo anything** | A script that throws leaves the scene and the files it wrote as they were. Named snapshots restore and diff a scene. |
-| **Simulate** | Liquids, smoke and fire on Baku's own GPU solver, with recipes from water and honey to blood. Cloth and rigid bodies baked in one call. |
-| **Make assets** | Replayable sculpt strokes, textures cut and de-lit from photos, GPU-baked normal and AO maps, and export to glTF, USD, Alembic, FBX, OBJ and STL with budgets checked first. |
-| **Render** | Cycles, EEVEE and Workbench. Editing never waits for the GPU, and other machines you pair can render frames for you. |
-| **Finish the film** | `ba edit` cuts shots, mixes and masters the sound to a loudness target and verifies the MP4, with undo, without ffmpeg. |
-| **Work in a team** | Every agent gets its own named session. A task board hands assets from one agent to the next, with review. |
+The same script in each: add five objects, recolour a material, overwrite `tex.png` and `notes.txt`, then throw.
 
-## How a round goes
+| After the failure | Batch | Warm worker | Baku |
+|---|---|---|---|
+| Live scene | none, the process exited | 42 objects, material changed | 37 objects, as before |
+| `tex.png` and `notes.txt` | overwritten | overwritten | restored, same SHA-256 |
+
+A warm worker cannot fall back on Blender's undo. In background mode `bpy.ops.ed.undo()` raises `Operator bpy.ops.ed.undo.poll() failed, context is incorrect`. Saving a checkpoint `.blend` before every script and reopening it on failure brings the scene back and leaves the files overwritten. Baku's failed call took 19 ms on a 421,376-triangle scene, rollback included.
+
+Baku does not roll back a `.blend` the script saved, a frame it rendered, or a file written by one of Blender's own export operators. Those stay on disk.
+
+### Checks are commands
+
+Four defects planted in a scene: one object hovering 3 mm above the floor, one sunk 8 mm into another, one out of frame, one hidden behind another. Both tools found all four at the right size.
+
+| | Python | Baku |
+|---|---|---|
+| Code the caller wrote | 115 lines | 10 lines |
+| Time, warm | 636 ms | 83 ms |
+| Distance between two meshes | sampled, at a density the author picks | exact |
+
+```js
+await ba.spatial.clearance({a: 'CrateHover', b: 'Sweep'});   // gap_mm 2.99991, state NEAR_GAP
+await ba.spatial.clearance({a: 'BlockSunk', b: 'Plinth'});   // signed_distance_mm -8.00001, INTERSECTING
+```
+
+`ba lint` returns its top 20 findings by default. On this scene the toy's own intended crossings filled that list, and the hover only showed with `--top 1000`.
+
+### Speed
+
+Median of 20 rounds on the 421,376-triangle scene, timed from the caller:
+
+| Per round | Batch | Warm worker | Baku |
+|---|---|---|---|
+| Edit | 592 ms | 0.8 ms | 8.9 ms |
+| Edit and solid preview | 736 ms | 48 ms | 73 ms |
+| Edit and Cycles preview, 960×600, 32 samples, GPU | 2018 ms | 1249 ms | 1164 ms |
+
+Baku is much faster than starting Blender for each script. It is not faster than a warm Python worker: edits and solid previews are slower, Cycles is level, and it holds about 1 GiB more memory. Of the 8.9 ms, about 6 ms is the `ba` process starting; MCP was not measured.
+
+### What a script can reach
+
+The Python script, in both arms, read a file outside its folder, wrote one, opened a TCP connection, ran `/usr/bin/id` and read an environment variable. The Baku script found no route to the network, a process or the environment, and `fs` refused absolute paths, `..` and symlinks out of its root. Baku is not a file sandbox, though: Blender's file operators, `session.save`, `render.frame` and `image.save` take any path.
+
+## When Python is the better tool
+
+- You need `numpy`, `bmesh`, an add-on or `.py` tools you already have. Baku has no Python interpreter.
+- The job is one conversion or one render. `blender -b` starts in half a second, and a crash before the save leaves the file untouched.
+- You want the fastest edit loop and a failed script costs you nothing. A warm worker wins the table above.
+- A person wants to watch and steer in the viewport.
+
+We have not measured whether models make more mistakes writing Psychoscript than Python.
+
+## A round
 
 A round is one script. This one opens a file, makes an edit and asks for a preview:
 
@@ -48,9 +110,7 @@ return await ba.render.frame({path: '/work/r1.png', preset: 'workbench'});
 EOF
 ```
 
-The reply is JSON with what changed and where the image is. The agent opens the image, decides what to do next and sends the next script. Blender is already loaded, so the next round starts at once.
-
-When a script fails, the reply says where, how to fix it, and that nothing changed (abridged):
+The reply is JSON: the script's return value, the files it wrote, previews to open and any warnings. A failure names the line and the fix, and says the scene was rolled back (abridged):
 
 ```text
 {"ok": false, "error": {
@@ -61,37 +121,26 @@ When a script fails, the reply says where, how to fix it, and that nothing chang
                the run.",
   "details": {"rolled_back": true, "line": 5, "column": 14}}}
 ```
+
 <p align="center">
   <img alt="The same mushroom as a wireframe preview, a solid preview and the final render" src="assets/readme/previews.jpg" width="820">
 </p>
-
-The toy at the top of this page took these rounds on an M4 Pro:
-
-1. **Build.** One script made 37 objects, materials, lights and a camera, and rendered a draft, in 1.7 s.
-2. **Check.** `render.contact_sheet` rendered four angles in 5.7 s. A solid preview takes under 0.1 s, and a small edit returns in about 10 ms.
-3. **Fix.** The close-up showed the highlight floating off the pupil, which the hero angle hid. Two numbers changed and the sheet came back clean.
-4. **Render.** The final 1600×1000 frame at 200 samples took 11 s.
-5. **Pour.** A second script turned the toy's meshes into colliders and poured goo over it on the GPU fluid solver: 120 frames at 12.5 mm voxels solved in 134 s, then rendered in Cycles at 4.7 s a frame.
+<p align="center"><sub>Three presets of <code>render.frame</code>: wireframe, solid and the scene's own Cycles settings. The toy took 1.7 s to build with a draft render, and 11 s for the final 1600×1000 frame at 200 samples.</sub></p>
 
 <p align="center">
   <img alt="A contact sheet of four angles on the mushroom: hero, eye close-up, three-quarter and ground contact" src="assets/readme/sheet.jpg" width="820">
 </p>
-<p align="center"><sub>The contact sheet from round 2, as Baku wrote it.</sub></p>
-<p align="center">
-  <img alt="The eye close-up before and after the fix: the highlight floats above the pupil, then sits on it" src="assets/readme/fix.jpg" width="560">
-</p>
-<p align="center"><sub>The eye close-up before and after round 3.</sub></p>
+<p align="center"><sub><code>render.contact_sheet</code> as Baku wrote it: four camera positions that are not in the scene, one call, 5.7 s.</sub></p>
 
-## Why not Blender with Python?
+## Also built in
 
-| | `blender -b --python`, or an add-on in an open Blender | Baku |
-|---|---|---|
-| **Start-up** | Blender starts for every script, or a window has to stay open | One warm process per scene; a preview comes back in milliseconds |
-| **What the model's code can reach** | Everything Python can: your files, the network, other programs | The scene and Baku's commands. No network, no shell, no Python; `fs` writes only under the folder you name |
-| **A script fails halfway** | The scene is left half-edited | Scene edits and file writes are rolled back |
-| **Seeing the result** | You write the render, the file handling and the image return | Previews, contact sheets and reference comparison are commands |
-| **Checking the result** | By eye | Lint, clearance, sections and camera coverage return numbers |
-| **Several agents** | One Blender, one scene | A session per agent, with GPU renders queued between them |
+- A GPU solver for liquids, smoke and fire (`ba fluid`). Cloth and rigid bodies bake through `bake.physics`.
+- `ba lint` for clipping, buried objects and UV problems across a frame range, with baselines so only new findings show.
+- `render.frame` with a `reference` image reports how far the framing, exposure and colour are from it.
+- Sculpt strokes that replay, textures cut and de-lit from photos, normal and AO maps baked on the GPU, and export to glTF, USD, Alembic, FBX, OBJ and STL.
+- `ba edit` cuts PNG shots and WAV stems into an MP4 with revision history and a BS.1770-4 loudness target, then verifies the file.
+- `ba worker` pairs machines so idle ones render Cycles frames and contact-sheet tiles.
+- One named session per agent. Editing runs on the CPU and never waits for a render, GPU renders queue for slots, and `ba task` hands work from one agent to another.
 
 ## Install
 
@@ -154,6 +203,7 @@ Set up Baku, a headless Blender for agents
 - [GPU liquids](crates/ba-fluid-gpu/README.md), [cloth](crates/ba-cloth-gpu/README.md) and [rigid bodies](crates/ba-rigid-gpu/README.md).
 - [Baku Edit](DESIGN-AND-BENCH.md): the film editor behind `ba edit`.
 - [Extensions](extensions/README.md): searchable packs of operations that add nothing to the MCP tool list.
+- [Baku against Python](benchmarks/vs-python/): the five experiments behind the tables above, with scripts.
 - [Changelog](changelog/) and [benchmarks](benchmarks/tasks/README.md). The property and model-based tests are in [tear/](tear/).
 
 Baku links Blender and is licensed under the [GPL v3](LICENSE). Blender is a registered trademark of the Blender Foundation; Baku is an independent project.
