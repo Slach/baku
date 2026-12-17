@@ -1,25 +1,25 @@
 namespace baku
 
-fn decimal_field(j: std.json.Value, key: str, fallback: f32) -> f32 {
-    (std.num.parse_f64(get(j,key)) ?? fallback.to_f64()).to_f32()
+struct CameraData {
+    lens: f32 = 0.0, ortho: f32 = 0.0, fit: str = "AUTO"
+    sensor_w: f32 = 36.0, sensor_h: f32 = 24.0
+    near: f32 = 0.01, far: f32 = 1000.0, shift_x: f32 = 0.0, shift_y: f32 = 0.0
 }
 
-fn camera_record(name: str, data: std.json.Value, m: Vec<f32>, aspect: f32) -> Option<engine.SceneCamera> {
+fn camera_record(name: str, data: CameraData, m: Vec<f32>, aspect: f32) -> Option<engine.SceneCamera> {
     if name == "" || m.len() != 16 || aspect <= 0.0 { return .None }
-    let ortho = if std.json.encode(field(data,"is_ortho")) == "false" { 0.0f32 } else { decimal_field(data,"ortho_scale",0.0) }
-    let lens = decimal_field(data,"lens_mm",decimal_field(data,"lens",0.0))
+    let ortho = data.ortho
+    let lens = data.lens
     if lens <= 0.0 && ortho <= 0.0 { return .None }
-    let fit = get(data,"sensor_fit")
-    let vertical = fit == "VERTICAL" || (fit != "HORIZONTAL" && aspect < 1.0)
-    let sensor = if fit == "VERTICAL" { decimal_field(data,"sensor_height",24.0) } else { decimal_field(data,"sensor_width_mm",decimal_field(data,"sensor_width",36.0)) }
+    let vertical = data.fit == "VERTICAL" || (data.fit != "HORIZONTAL" && aspect < 1.0)
+    let sensor = if data.fit == "VERTICAL" { data.sensor_h } else { data.sensor_w }
     let ratio = if vertical { 1.0f32 } else { aspect }
     let fov = if ortho > 0.0 { 0.76f32 } else { 2.0*std.f32.atan(sensor/(2.0*lens*ratio)) }
-    let near = std.f32.max(0.0001,decimal_field(data,"clip_start",0.01))
-    let far = std.f32.max(near+0.01,decimal_field(data,"clip_end",1000.0))
+    let near = std.f32.max(0.0001,data.near)
+    let far = std.f32.max(near+0.01,data.far)
     let pose: Vec<f32> = [m[12],m[13],m[14],m[12]-m[8],m[13]-m[9],m[14]-m[10],m[4],m[5],m[6],fov,near,far]
     .Some(engine.SceneCamera { name:name.clone(), lens, aspect, pose, ortho:ortho/ratio,
-        shift_x:2.0*decimal_field(data,"shift_x",0.0)*ratio/aspect,
-        shift_y:2.0*decimal_field(data,"shift_y",0.0)*ratio })
+        shift_x:2.0*data.shift_x*ratio/aspect,shift_y:2.0*data.shift_y*ratio })
 }
 
 fn active_only(mut p: engine.Packet) {

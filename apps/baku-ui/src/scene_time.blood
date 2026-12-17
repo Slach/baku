@@ -12,10 +12,10 @@ struct SceneTime {
     pending: bool = false, waiting: bool = false, tick: u64 = 0, sent: i64 = 1
 }
 
-fn SceneTime.range(mut t: SceneTime, doc: std.json.Value) {
-    let start = std.num.parse_i64(get(doc,"frame_start")) ?? t.start
-    let end = std.num.parse_i64(get(doc,"frame_end")) ?? t.end
-    let rate = std.num.parse_f64(get(doc,"fps")) ?? t.fps
+fn SceneTime.range(mut t: SceneTime, doc: SceneDelta) {
+    let start = doc.start ?? t.start
+    let end = doc.end ?? t.end
+    let rate = doc.fps ?? t.fps
     if start >= -1048574 && end <= 1048574 && end >= start { t.start = start; t.end = end }
     if rate > 0.0 && rate <= 1000.0 { t.fps = rate }
 }
@@ -109,13 +109,7 @@ fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
         if status == 0 { return changed }
         link.seek.close()
         if link.seek.error == "PERMISSION_DENIED" { deny_control(mut s.vp); leave_render(mut s.vp); return true }
-        if !link.legacy && link.seek.code == "UNKNOWN_COMMAND" && machine_of(s.vp.session) == "local" {
-            link.legacy = true
-            s.vp.time.waiting = false
-            if !link.cache.local { s.vp.time.pending = true }
-        } else if link.legacy {
-            failed = status < 0 || std.json.encode(field(link.seek.header,"ok")) != "true"
-        } else { failed = status < 0 || get(link.seek.header,"frame") != "${s.vp.time.sent}" }
+        failed = status < 0 || link.seek.frame != s.vp.time.sent
         if !failed && link.state.packet.frame == s.vp.time.sent { s.vp.time.waiting = false }
     }
     if s.vp.time.waiting && now-s.vp.time.sent_at > 30000000000 { s.vp.time.waiting = false }
@@ -128,7 +122,7 @@ fn poll_frame(mut s: Studio, mut link: SceneLink) -> bool
         s.vp.time.pending = false
         s.vp.time.sent = s.vp.time.frame
         s.vp.time.waiting = true
-        failed = !link.seek.request(link.root,s.vp.session,Query { cmd:if link.legacy { "script.run" } else { "scene.set_frame" },frame:s.vp.time.frame })
+        failed = !link.seek.request(link.root,s.vp.session,link.registration,Query { cmd:"scene.set_frame",frame:s.vp.time.frame })
     }
     if failed {
         s.vp.time.playing = false

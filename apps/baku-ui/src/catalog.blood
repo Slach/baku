@@ -9,14 +9,12 @@ fn list_live(mut out: Catalog, runtime: str, peer: str) needs { SceneSocket, std
     let rpc = Rpc {}
     defer rpc.close()
     let address = if peer == "" { "" } else { "$peer:" }
-    let connected = rpc.open(runtime,address,"session.list")
+    let connected = rpc.open(runtime,address,Registration {},"session.list")
     // A direct session also answers session.list, without a running broker.
     if !connected && peer == "" {
-        let entries = std.sys.Fs.list("$runtime/sessions") ?? []
-        for file in entries {
-            if file.kind != .File || !file.name.ends_with(".json") { continue }
-            let name = file.name[0..file.name.len-5]
-            if rpc.open(runtime,name,"session.list") { connected = true; break }
+        let registry = live(runtime,"$runtime/farm/status.json","")
+        for entry in registry.registrations {
+            if rpc.open(runtime,entry.name,entry,"session.list") { connected = true; break }
         }
     }
     if !connected {
@@ -34,9 +32,7 @@ fn list_live(mut out: Catalog, runtime: str, peer: str) needs { SceneSocket, std
         std.sys.Sleep.sleep(4000000)
         continue
     }
-    for entry in values(field(rpc.header,"entries")) {
-        if get(entry,"state") != "running" { continue }
-        let name = get(entry,"session")
+    for name in rpc.sessions {
         if name == "" { continue }
         out.rows.push(Destination { kind:"session",title:name.clone(),path:"$address$name" })
     }

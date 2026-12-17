@@ -30,15 +30,20 @@ fn inspector_tabs(s: Studio, mut v: ui.slab.View<Msg>) {
     v.end(move strip)
 }
 
-fn panel_text(value: std.json.Value) -> str {
+fn panel_text(value: WireValue) -> str {
     if value is .Null { return "—" }
-    scalar(value,std.json.encode(value))
+    if value is .List { items } {
+        let words: Vec<str> = []
+        for item in items { words.push(item.text()) }
+        return "[${std.text.join(words,",")}]"
+    }
+    value.text()
 }
 
-fn panel_color(value: std.json.Value) -> u32 {
+fn panel_color(value: WireValue) -> u32 {
     let rgb = 0u32
     for i in 0..3u64 {
-        let channel = std.num.clamp(number_value(value.at(i) ?? .Null),0.0,1.0)
+        let channel = std.num.clamp(number_value(value.at(i)),0.0,1.0)
         rgb = (rgb<<8) | (channel*255.0+0.5).to_u32()
     }
     rgb
@@ -116,7 +121,7 @@ fn parameter(s: Studio, mut v: ui.slab.View<Msg>, i: u64) {
         }
         "select" => {
             for option in c.options {
-                if get(option,"value") == display { word(mut v,"choice",header_name(get(option,"label"),15),12.0,MEDIUM,MUTED); break }
+                if option.value == display { word(mut v,"choice",header_name(option.label,15),12.0,MEDIUM,MUTED); break }
             }
             word(mut v,"expand",if expanded { "▴" } else { "▾" },14.0,MEDIUM,MUTED)
         }
@@ -133,13 +138,13 @@ fn parameter(s: Studio, mut v: ui.slab.View<Msg>, i: u64) {
     } else if c.kind == "select" && expanded {
         for j in 0..c.options.len() {
             let option = c.options[j]
-            let text = get(option,"label")
+            let text = option.label
             button(mut v,s.kit,Btn { key:"panel.option.${c.id}.$j",label:text.clone(),shown:header_name(text,27),fill:true,
-                selected:get(option,"value") == display,ground:CARD,tone:Tone.Ghost,height:26.0 },.Panel { action:"select",i,choice:j })
+                selected:option.value == display,ground:CARD,tone:Tone.Ghost,height:26.0 },.Panel { action:"select",i,choice:j })
         }
     } else if c.kind == "color" && expanded {
         for j in 0..3u64 {
-            let f = number_value(c.value.at(j) ?? .Null)
+            let f = number_value(c.value.at(j))
             let color = [0xf38981u32,0x83dca8,0x80b9ff][j]
             let title = ["Red","Green","Blue"][j]
             label(mut v,"channel$j","$title  ${std.text.fmt_f64_fixed(f,3)}",0.0,18.0,11.0,MONO,color)

@@ -28,7 +28,7 @@ The native shell detects headers **at compile time**, including for headless use
 cd apps/baku-ui
 scripts/blood --version
 scripts/sync-blood-ui.sh
-# Tests also require a watch-capable ba + ba-daemon, Node.js and OpenSSL.
+# Live tests also require BKU1-capable ba + ba-daemon, Node.js and OpenSSL.
 scripts/tear.sh
 scripts/blood build baku.main -o target/baku-ui
 target/baku-ui /absolute/path/to/film --session my-session
@@ -90,10 +90,9 @@ project inventory on Linux and macOS.
   for resident geometry, camera lenses and skinning. It approximates
   preserve-volume rigs and does not replay simulation, shape keys or
   changing topology. See the [wire format](../../SESSION-WATCH.md#offline-timeline-sampling-bakuplayback-pack1).
-- For older daemons, a bounded LRU retains up to 512 poses and mesh-slot
-  references. An uncached pose uses `scene.set_frame`, with one seek in
-  flight. Only an explicit local `UNKNOWN_COMMAND` for that seek enables
-  the compatibility call to `script.run`.
+- If a binary session cannot supply a pack, a bounded LRU retains up to
+  512 poses and mesh-slot references. An uncached pose uses binary
+  `scene.set_frame` with at most one seek in flight.
 - **Outliner**: search the complete session inventory by name or filter
   by type. Expand a collection, parent or name group with its disclosure.
   Search reveals ancestors without changing saved disclosure state. The
@@ -128,7 +127,7 @@ project inventory on Linux and macOS.
   panels. Open a tab or change the selection to load `ext.panel`. The native
   inspector draws headings, sliders with units, switches, selects, RGB
   swatches, action buttons and scalar readouts. A change sends `ext.invoke`
-  with the advertised operation and JSON input. The panel is refreshed
+  with the advertised operation and typed binary input. The panel is refreshed
   after the operation; geometry arrives separately over the existing watch.
   See [session setup and panel schema](../../SESSION-WATCH.md#session-edits-and-extension-panels)
   for extension binding, pairing and control grants.
@@ -136,8 +135,17 @@ project inventory on Linux and macOS.
   (default `~/.baku`) or to `farm/watch.sock` for a paired peer.
   Remote edits use the distinct `farm/control.sock` capability. If control
   is denied, the inspector stays usable in read-only mode. Ready packs
-  still support local playback. The nonblocking reader consumes length-prefixed JSON and binary mesh data,
-  validates sizes, indices and BLAKE3 digests, and applies revisions in order.
+  still support local playback.
+- **Scene protocol**: the daemon and both brokers must implement
+  `baku.bin-rpc/1`. The client sends `BKU1` once per stream after any
+  broker capability. Each little-endian envelope carries an opcode, flags,
+  reserved bytes, request ID and body length. There is no JSON negotiation
+  or fallback. Local session files are read at discovery, outside the codec.
+  The nonblocking reader checks frame IDs, types, limits, string references
+  and alignment. Mesh descriptors point directly into the receive buffer.
+  A raw 32-byte BLAKE3 key identifies each verified mesh. The decoder
+  distinguishes absent sections from empty replacements and keeps the
+  subscription sequence separate from the scene revision.
   Each hash owns one picking mesh and GPU slot for the subscription. Moving
   an instance updates its matrix without uploading its mesh again. The
   client requests local lint on demand to keep the scene thread available
@@ -154,6 +162,13 @@ project inventory on Linux and macOS.
   renderer with `read_pixels` and `upload_external`. A failed take or bind
   reconnects to rebuild the mesh and skin buffers on this device. `--rgba` forces
   the fallback for comparison.
+- Use `--rpc-bench --session NAME` with a release build and a disposable
+  local session. It measures the initial watch response, a changed frame
+  and the first 96-frame playback range. The benchmark changes the frame
+  and requests restoration. Response bytes include framing and any raw data.
+  Header bytes include mesh descriptors, excluding mesh and track buffers.
+  After one warmup, the mean Blood decode times use 21 snapshot and 101
+  delta/pack iterations, excluding I/O, mesh hashing and GPU upload.
 - Use `--pack-bench` with a release build and a Metal window. After
   prefill and 16 warmup frames it verifies 240 local poses, draws and
   native submissions with no pack or frame requests. A second pass times
@@ -203,7 +218,7 @@ target/baku-ui --host render --session layout
 
 `BAKU_ASSETS` is a colon-separated search path. `BAKU_HOSTS` is a
 comma-separated list of authorized farm aliases or peer IDs. Both brokers
-must support the session-watch protocol and be paired using `ba worker`.
+must support the binary session protocol and be paired using `ba worker`.
 The viewer handles camera gestures locally. On disconnect, the last frame
 is marked offline. Reconnecting builds a fresh cache from revision one.
 

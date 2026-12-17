@@ -2,34 +2,29 @@ namespace baku
 
 // Coordinates, sizes and offsets follow the pack producer. Everything in
 // the binary section is little endian; matrix columns are consecutive.
-const PACK_SCHEMA: str = "baku.playback-pack/1"
 const CHUNK_FRAMES: i64 = 96
 const TRACK_BUDGET: u64 = 536870912
 
-@derive(std.Json)
 struct PackOffsets {
     transforms: u64, visibility: u64, camera_lenses: u64, bone_palettes: u64
     skin_joints: u64, skin_weights: u64, rest_positions: u64, rest_normals: u64, bytes: u64
 }
-@derive(std.Json)
 struct TrackInfo { name: str, index: u64 }
-@derive(std.Json)
+@derive(Clone, std.Eq)
 struct BonesInfo { name: str, bone_count: u64, bone_names: Vec<str> }
-@derive(std.Json)
 struct SkinInfo {
-    object_name: str, mesh_hash: str, armature_index: u64, vertex_count: u64, mesh_to_armature: Vec<f32>
+    object_name: str, mesh_hash: MeshKey, armature_index: u64, vertex_count: u64, mesh_to_armature: Vec<f32>
     joints_offset: u64, weights_offset: u64, positions_offset: u64, normals_offset: u64
 }
-@derive(std.Json)
 struct PackHeader {
-    schema: str, scene_revision: u64, frame_start: i64, frame_end: i64, frame_count: u64
+    scene_revision: u64, frame_start: i64, frame_end: i64, frame_count: u64
     fps: f64, include_skin: bool, binary_bytes: u64, offsets: PackOffsets
     animated_objects: Vec<TrackInfo>, animated_cameras: Vec<TrackInfo>
     armatures: Vec<BonesInfo>, skinned_meshes: Vec<SkinInfo>
 }
 
 fn checked_layout(h: PackHeader) -> bool {
-    if h.schema != PACK_SCHEMA || h.frame_start < -1048574 || h.frame_end > 1048574 ||
+    if h.frame_start < -1048574 || h.frame_end > 1048574 ||
         h.frame_end < h.frame_start || h.frame_count != (h.frame_end-h.frame_start+1).to_u64() ||
         h.frame_count > 4096 || h.binary_bytes > SNAPSHOT_LIMIT || h.fps <= 0.0 { return false }
     let a = h.offsets
@@ -82,7 +77,7 @@ struct PlaybackPack {
     revision: u64 = 0, unavailable: bool = false, layout: u64 = 0, current: u64 = NONE
     wanted: i64 = 0, last: i64 = 0, loading: bool = false, uploading: bool = false, uploaded: u64 = 0
     limited: bool = false, tick: u64 = 0, memory: u64 = 0, requests: u64 = 0, played: u64 = 0
-    chunk: MotionChunk = MotionChunk {}, skeleton: str = ""
+    chunk: MotionChunk = MotionChunk {}, skeleton: Vec<BonesInfo> = []
 }
 
 fn PlaybackPack.find(pack: PlaybackPack, frame: i64) -> u64 {
@@ -120,8 +115,7 @@ fn held_track(h: PackHeader, data: [u8], index: u64) -> bool {
 fn prepare_chunk(mut pack: PlaybackPack, state: DeltaState, h: PackHeader, data: [u8]) -> bool {
     if !checked_layout(h) || h.binary_bytes != data.len || h.scene_revision != pack.revision ||
         h.frame_start != pack.wanted || h.frame_end != pack.last || h.include_skin != (pack.chunks.len() == 0) { return false }
-    let signature = std.json.encode(h.armatures)
-    if !h.include_skin && signature != pack.skeleton { return false }
+    if !h.include_skin && h.armatures != pack.skeleton { return false }
     let chunk = MotionChunk { first:h.frame_start,last:h.frame_end,stride:h.animated_objects.len(),
         visibility:h.offsets.visibility,lenses:h.offsets.camera_lenses,bones:h.offsets.bone_palettes }
     let parts = std.Map.new<str,u64>()
@@ -155,7 +149,7 @@ fn prepare_chunk(mut pack: PlaybackPack, state: DeltaState, h: PackHeader, data:
         total += rig.bone_count+1
     }
     if h.include_skin {
-        pack.skeleton = signature
+        pack.skeleton = h.armatures.clone()
         pack.skins.clear()
         for skin in h.skinned_meshes {
             let part = parts.get(skin.object_name) ?? return false
@@ -348,7 +342,7 @@ fn poll_pack(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> boo
         if s.vp.time.dragging { return false }
         let .Some(next) = link.pack.next(s.vp.time) else { return false }
         let q = Query { cmd:"scene.playback_pack",frame:next.first,last:next.last,skin:link.pack.chunks.len() == 0 }
-        if !link.transfer.request(link.root,s.vp.session,q) {
+        if !link.transfer.request(link.root,s.vp.session,link.registration,q) {
             link.pack.unavailable = true
             return false
         }

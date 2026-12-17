@@ -1,0 +1,123 @@
+namespace baku
+
+// Decode straight into the inspector's flat section/control arrays. Only
+// button arguments and readonly values use the recursive value codec.
+fn WireReader.tabs(mut r: WireReader) -> Vec<PanelTab> fails { WireError } {
+    let n = r.count()?
+    let tabs: Vec<PanelTab> = []
+    let seen = std.Set.new<str>()
+    for i in 0..n {
+        let id = r.string()?
+        let _ = r.string()?
+        let _ = r.string()?
+        let _ = r.strings()?
+        if !r.flag()? { continue }
+        let title = r.string()?
+        let icon = r.optional()?
+        let state = r.string()?
+        let actions = r.strings()?
+        if id == "" || state == "" || title.trim() == "" || title.len > 48 || !seen.insert(id.clone()) { continue }
+        tabs.push(PanelTab { id,title,icon,actions })
+    }
+    tabs
+}
+
+fn WireReader.control(mut r: WireReader) -> PanelControl fails { WireError } {
+    let tag = r.byte()?
+    let kinds = ["slider","toggle","select","color","button","readonly"]
+    if tag >= 6 { fail WireError.Invalid }
+    let id = r.string()?
+    let label = r.string()?
+    let op = if tag < 5 { r.string()? } else { "" }
+    let param = if tag < 4 { r.string()? } else { "" }
+    if id == "" || label == "" || (tag < 5 && op == "") || (tag < 4 && param == "") { fail WireError.Invalid }
+    let c = PanelControl { id,label,kind:kinds[tag.to_u64()].clone(),op,param }
+    match tag {
+        0 => {
+            let value = r.single()?.to_f64()
+            c.low = r.single()?.to_f64()
+            c.high = r.single()?.to_f64()
+            c.step = r.single()?.to_f64()
+            c.unit = r.optional()?
+            if c.low >= c.high || c.step <= 0.0 || value < c.low || value > c.high { fail WireError.Invalid }
+            c.value = .Number { value }
+        }
+        1 => { c.value = .Bool { value:r.flag()? } }
+        2 => {
+            let current = r.string()?
+            let n = r.count()?
+            let found = false
+            for i in 0..n {
+                let value = r.string()?
+                if value == current { found = true }
+                c.options.push(PanelChoice { value,label:r.string()? })
+            }
+            if !found { fail WireError.Invalid }
+            c.value = .Str { value:current }
+        }
+        3 => {
+            let items: Vec<WireValue> = []
+            for i in 0..3u64 {
+                let value = r.single()?.to_f64()
+                if value < 0.0 || value > 1.0 { fail WireError.Invalid }
+                items.push(.Number { value })
+            }
+            c.value = .List { items }
+        }
+        4 => {
+            c.value = r.dynamic(1)?
+            if c.value is .Null { c.value = .Object { keys:[],items:[] } }
+            if !(c.value is .Object { .. }) { fail WireError.Invalid }
+        }
+        _ => {
+            c.value = r.dynamic(1)?
+            if (c.value is .Object { .. }) || (c.value is .List { .. }) { fail WireError.Invalid }
+        }
+    }
+    c
+}
+
+fn WireReader.panel(mut r: WireReader) -> PanelPage fails { WireError } {
+    let n = r.count()?
+    let page = PanelPage {}
+    let ids = std.Set.new<str>()
+    for i in 0..n {
+        let id = r.string()?
+        let title = r.string()?
+        if id == "" || title == "" || !ids.insert(id.clone()) { fail WireError.Invalid }
+        let collapsible = r.flag()?
+        let start = page.controls.len()
+        let count = r.count()?
+        for j in 0..count {
+            let c = r.control()?
+            if !ids.insert(c.id.clone()) { fail WireError.Invalid }
+            page.controls.push(c)
+        }
+        page.sections.push(PanelSection { id,title,collapsible,start,end:page.controls.len() })
+    }
+    page
+}
+
+struct WireFinding { severity: str, code: str, message: str, triangle: i64, objects: Vec<str> }
+
+fn WireReader.findings(mut r: WireReader) -> Vec<WireFinding> fails { WireError } {
+    let _ = r.word()?
+    let _ = r.word()?
+    let table = r.strings()?
+    let count = r.count()?
+    let hits: Vec<WireFinding> = []
+    let levels = ["error","warning","info"]
+    for i in 0..count {
+        let level = r.byte()?.to_u64()
+        if level >= levels.len() { fail WireError.Invalid }
+        let code = r.sid(table)?
+        let message = r.sid(table)?
+        let triangle = r.signed()?
+        if triangle < -1 { fail WireError.Invalid }
+        let n = r.count()?
+        let objects: Vec<str> = []
+        for j in 0..n { objects.push(r.sid(table)?) }
+        hits.push(WireFinding { severity:levels[level].clone(),code,message,triangle,objects })
+    }
+    hits
+}

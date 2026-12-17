@@ -104,27 +104,18 @@ fn FrameCache.replay(mut cache: FrameCache, mut vp: SceneView, frame: i64) -> bo
     false
 }
 
-fn patch_has(doc: std.json.Value, key: str) -> bool {
-    let items = field(doc,key)
-    (try items.at(0)).is_ok()
-}
-
-// A frame-only patch never pays for inspecting or rebuilding the hierarchy.
 // Watch outliner arrays are complete replacements, not object patches.
-fn publish_delta(mut s: Studio, mut link: SceneLink, doc: std.json.Value) {
-    let keys = keys_of(doc)
-    let first = link.state.revision == 1
-    let tree = keys.contains("outliner")
-    let moving = keys.contains("frame") && !first
-    let geometry = patch_has(doc,"objects") || patch_has(doc,"removed")
-    let layout = first || tree || keys.contains("blend_path") || (geometry && link.state.packet.objects != s.vp.packet.objects)
-    let edit = !moving || layout || keys.contains("frame_start") || keys.contains("frame_end") || keys.contains("fps")
+fn publish_delta(mut s: Studio, mut link: SceneLink, doc: SceneDelta) {
+    let tree = doc.has_tree
+    let geometry = doc.geometry()
+    let layout = doc.revision == 1 || tree || doc.blend.is_some() || (geometry && link.state.packet.objects != s.vp.packet.objects)
+    let edit = doc.structural() || layout
     if edit { link.cache.invalidate() }
     if tree { link.state.streamed_tree = true }
     if tree || (!link.state.streamed_tree && layout) {
         watch_entities(mut s.vp.tree,link.state.packet,doc)
     }
-    let at = link.cache.store(link.state.packet,edit || geometry || keys.contains("camera") || keys.contains("cameras"))
+    let at = link.cache.store(link.state.packet,edit || geometry || doc.has_camera || doc.has_cameras)
     s.vp.time.range(doc)
     let late = !edit && link.cache.local && s.vp.time.waiting && link.state.packet.frame == s.vp.time.sent
     if late {
@@ -135,12 +126,12 @@ fn publish_delta(mut s: Studio, mut link: SceneLink, doc: std.json.Value) {
     s.vp.time.observe(link.state.packet.frame)
     if edit {
         let p = link.state.packet.clone()
-        adopt_scene(mut s,move p,.Null)
+        adopt_scene(mut s,move p)
         link.cache.displayed = link.cache.serial
     } else {
         link.cache.show(mut s.vp,at)
         s.vp.version += 1
-        if s.linted { lint_report(mut s,.Null) }
+        if s.linted { clear_scene_lint(mut s) }
         if !s.vp.time.playing && !s.vp.time.dragging { s.event = "scene_delta" }
     }
 }

@@ -661,7 +661,9 @@ test "P-UI-6 live delta reconciles inventory, selection, lint and Hex state" {
             let p = engine.Packet { objects: if keep { ["Hero","Stand"] } else { ["Stand"] }, bounds: [x,0.0,0.0,x+1.0,2.0,1.0] }
             let lint = if keep { parse("[{\"severity\":\"error\",\"objects\":[\"Hero\",\"Stand\"],\"kind\":\"clipping\"}]") } else { parse("[]") }
             s.object = "Hero"
-            adopt_scene(mut s,move p,lint)
+            adopt_scene(mut s,move p)
+            lint_report(mut s,lint)
+            choose_object(mut s,s.object.clone())
             assert s.vp.version == i && s.vp.packet.bounds[0] == x && s.vp.dirty
             assert (s.object == "Hero") == keep && (s.finding == 0) == keep
             let ctx = parse(context(s,1000))
@@ -753,7 +755,7 @@ test "P-UI-7 model trace: remote failures, retries and switching never mix conte
             s.vp = SceneView { session:target.clone(),version:serial }
             s.vp.offline = true
             assert connection(s) == "offline" && pulse(s).text == "Offline"
-            adopt_scene(mut s,engine.Packet { objects:["shirt"],bounds:[-1.0,-1.0,0.0,1.0,1.0,2.0] },parse("[]"))
+            adopt_scene(mut s,engine.Packet { objects:["shirt"],bounds:[-1.0,-1.0,0.0,1.0,1.0,2.0] })
             serial += 1
             assert connection(s) == "live" && s.vp.version == serial
             let doc = parse(context(s,42))
@@ -977,24 +979,14 @@ test "P-UI-8 giant planes cannot set hero scale, focus and dolly stay usable" {
     }
 }
 
-test "P-UI-9 split frames, coalesced heartbeats and invalid lengths" {
-    let rpc = Rpc {}
-    for byte in [0u8,0,0,15] {
-        rpc.rx.push_byte(byte)
-        assert rpc.inspect() == 0
-    }
-    rpc.rx.push_str("{\"png_bytes\":3}")
-    rpc.rx.push_byte(1); rpc.rx.push_byte(2)
-    assert rpc.inspect() == 0
-    rpc.rx.push_byte(3)
-    for byte in [0u8,0,0,13] { rpc.rx.push_byte(byte) }
-    rpc.rx.push_str("{\"idle\":true}")
-    assert rpc.inspect() == 1 && rpc.rx.view_of()[rpc.offset+2] == 3
-    rpc.advance()
-    assert rpc.inspect() == 1 && rpc.size == 0 && std.json.encode(field(rpc.header,"idle")) == "true"
-    rpc.advance()
-    for byte in [0u8,64,0,1] { rpc.rx.push_byte(byte) }
-    assert rpc.inspect() == -1
+fn test_world(x: f32, y: f32, z: f32) -> Vec<f32> {
+    world_matrix([1.0f32,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,x,y,z,1.0])
+}
+
+fn test_camera(name: str, lens: f32, aspect: f32, x: f32, y: f32, z: f32) -> engine.SceneCamera {
+    let .Some(cam) = camera_record(name,CameraData { lens,sensor_w:24.0 },test_world(x,y,z),aspect)
+        else { assert false; return engine.SceneCamera { name:"",lens:0.0,aspect:1.0,pose:[] } }
+    cam
 }
 
 test "P-UI-9 vertex bounds, truncated payload and index outside the mesh" {
@@ -1009,22 +1001,25 @@ test "P-UI-9 vertex bounds, truncated payload and index outside the mesh" {
 test "P-UI-9 transforms retain slots and color; removal retains hashes until reconnect" {
     let state = DeltaState {}
     state.meshes.push(MeshInfo { bounds:[0.0,0.0,0.0,1.0,2.0,3.0],count:3,slot:7 })
-    state.hashes.insert("geometry",0)
-    let doc = "{\"schema\":\"baku.scene-delta/1\",\"revision\":"
-    let item = "{\"name\":\"Chair\",\"mesh_hash\":\"geometry\",\"visible\":true,\"matrix_world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],\"material_rgba\":[1,0,0,1]}"
-    assert instance_delta(mut state,parse("${doc}1,\"objects\":[$item],\"frame\":6,\"camera\":{\"name\":\"Main\"}}"))
+    let key = MeshKey { a:5,d:9223372036854775809u64 }
+    state.hashes.insert(key,0)
+    let doc = SceneDelta { revision:1,frame:.Some(6),has_camera:true,camera:.Some(test_camera("Main",35.0,1.5,0.0,2.0,3.0)),
+        objects:[ObjectPatch { name:"Chair",hash:.Some(key),world:test_world(0.0,0.0,0.0),color:[1.0,0.0,0.0] }] }
+    assert instance_delta(mut state,doc)
     assert state.packet.parts[0].bounds[2] == -2.0
-    assert instance_delta(mut state,parse("${doc}2,\"objects\":[{\"name\":\"Chair\",\"matrix_world\":[1,0,0,0,0,1,0,0,0,0,1,0,7,8,9,1]}]}"))
+    assert instance_delta(mut state,SceneDelta { revision:2,objects:[ObjectPatch { name:"Chair",world:test_world(7.0,8.0,9.0) }] })
     assert state.packet.frame == 6 && state.packet.camera == "Main"
     assert state.packet.parts[0].slot == 7 && state.packet.parts[0].color[0] == 1.0
     assert state.packet.bounds[0] == 7.0 && state.packet.bounds[1] == 9.0 && state.packet.bounds[2] == -10.0
-    assert instance_delta(mut state,parse("${doc}3,\"removed\":[\"Chair\"],\"camera\":null}"))
+    assert instance_delta(mut state,SceneDelta { revision:3,removed:["Chair"],has_camera:true })
     assert state.packet.parts.len() == 0 && state.packet.camera == ""
-    assert instance_delta(mut state,parse("${doc}4,\"objects\":[$item]}"))
+    doc.revision = 4
+    assert instance_delta(mut state,doc)
     assert state.packet.parts[0].slot == 7
-    assert !instance_delta(mut state,parse("${doc}6}"))
+    assert !instance_delta(mut state,SceneDelta { revision:6 })
     state = DeltaState {}
-    assert !instance_delta(mut state,parse("${doc}1,\"objects\":[$item]}"))
+    doc.revision = 1
+    assert !instance_delta(mut state,doc)
 }
 
 test "P-UI-10 Open sections and project disclosures never reclassify a hidden file" {
@@ -1092,10 +1087,9 @@ test "P-UI-10 Camera dropdown, single camera and Render gestures keep the orbit"
         s.live.session = "studio"
         s.vp = SceneView { session:"studio",version:1 }
         s.vp.surface = ViewportSurface { image:ui.ImageId.external(ui.ExternalSlot { raw:2 }),aspect:1.5 }
-        let a = "{\"name\":\"Wide\",\"lens_mm\":26,\"aspect\":1.5,\"matrix_world\":[1,0,0,0,0,1,0,0,0,0,1,0,1,2,3,1]}"
-        let b = "{\"name\":\"Detail\",\"lens_mm\":85,\"aspect\":2,\"matrix_world\":[1,0,0,0,0,1,0,0,0,0,1,0,9,8,7,1]}"
         let d = DeltaState {}
-        assert instance_delta(mut d,parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":1,\"camera\":$a,\"cameras\":[$a,$b]}"))
+        assert instance_delta(mut d,SceneDelta { revision:1,has_camera:true,camera:.Some(test_camera("Wide",26.0,1.5,1.0,2.0,3.0)),
+            has_cameras:true,cameras:[test_camera("Wide",26.0,1.5,1.0,2.0,3.0),test_camera("Detail",85.0,2.0,9.0,8.0,7.0)] })
         s.vp.packet = d.packet.clone()
         let w = ui.slab.Window.open<Msg>(node_budget(s.project),900.0,800.0)
         w.prefer(.Instant)
@@ -1152,9 +1146,9 @@ test "P-UI-11 live pane follows both backing dimensions and keeps the HUD over t
 }
 
 test "P-UI-11 camera record uses authored sensor fit and lens" {
-    let m = world_matrix(parse("[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]"))
-    let .Some(wide) = camera_record("Wide",parse("{\"sensor_width\":32,\"lens_mm\":26}"),m,2.0) else { assert false; return }
-    let .Some(long) = camera_record("Long",parse("{\"sensor_width\":32,\"lens_mm\":85}"),m,2.0) else { assert false; return }
+    let m = test_world(0.0,0.0,0.0)
+    let .Some(wide) = camera_record("Wide",CameraData { lens:26.0,sensor_w:32.0 },m,2.0) else { assert false; return }
+    let .Some(long) = camera_record("Long",CameraData { lens:85.0,sensor_w:32.0 },m,2.0) else { assert false; return }
     let w = std.f32.tan(wide.pose[9]*0.5)*wide.aspect
     let t = std.f32.tan(long.pose[9]*0.5)*long.aspect
     assert std.f32.abs(w*26.0-16.0) < 0.001 && std.f32.abs(t*85.0-16.0) < 0.001
@@ -1168,7 +1162,7 @@ test "P-UI-12 Scene start, scrub, step and play are independent of the Edit time
         s.scene = true
         s.live.session = "layout"
         s.vp = SceneView { session:"layout", version:1 }
-        s.vp.time.range(parse("{\"frame_start\":-5,\"frame_end\":495,\"fps\":25}"))
+        s.vp.time.range(SceneDelta { start:.Some(-5),end:.Some(495),fps:.Some(25.0) })
         let w = ui.slab.Window.open<Msg>(node_budget(s.project),900.0,800.0)
         w.prefer(.Instant)
         let sh = ui.slab.FakeShell {}
@@ -1251,22 +1245,29 @@ test "P-UI-12 Outliner filters the full hierarchy and realizes distant results" 
 
 test "P-UI-12 collections keep parent links and the most specific membership" {
     let tree = Outliner {}
-    let objects = parse("[{\"name\":\"stage_table\",\"type\":\"EMPTY\"},{\"name\":\"stage_top\",\"type\":\"MESH\",\"parent\":\"stage_table\"}]")
-    let collections = parse("[{\"name\":\"Set\",\"names\":{\"MESH\":[\"stage_top\"]},\"children\":[{\"name\":\"stage\",\"names\":{\"MESH\":[\"stage_top\"],\"EMPTY\":[\"stage_table\"]}}]}]")
-    inspect_entities(mut tree,values(objects),collections)
+    let doc = SceneDelta { has_tree:true,tree:[
+        EntityNode { name:"stage_table",kind:"EMPTY",collection:"stage" },
+        EntityNode { name:"stage_top",kind:"MESH",collection:"stage",parent:"stage_table" }
+    ] }
+    watch_entities(mut tree,engine.Packet {},doc)
     assert tree.nodes[1].owner == 0
     assert tree.nodes[tree.nodes[0].owner].name == "stage"
     assert tree.nodes[1].prefix == "stage" && tree.counts[0] == 2
 }
 
-fn example_panel() -> std.json.Value {
-    parse(std.text.join(["{\"schema\":\"baku.panel/1\",\"sections\":[{\"id\":\"tools\",\"title\":\"Tools\",\"collapsible\":true,\"controls\":[",
-        "{\"id\":\"amount\",\"type\":\"slider\",\"label\":\"Amount\",\"op\":\"set\",\"param\":\"value\",\"min\":-1,\"max\":1,\"step\":0.25,\"unit\":\"m\",\"value\":0},",
-        "{\"id\":\"enabled\",\"type\":\"toggle\",\"label\":\"Enable\",\"op\":\"set\",\"param\":\"flag\",\"value\":false},",
-        "{\"id\":\"choice\",\"type\":\"select\",\"label\":\"Mode\",\"op\":\"set\",\"param\":\"mode\",\"options\":[{\"label\":\"First\",\"value\":\"a\"},{\"label\":\"Second\",\"value\":\"b\"}],\"value\":\"a\"},",
-        "{\"id\":\"color\",\"type\":\"color\",\"label\":\"Tint\",\"op\":\"set\",\"param\":\"rgb\",\"value\":[0.1,0.2,0.3]},",
-        "{\"id\":\"run\",\"type\":\"button\",\"label\":\"Apply\",\"op\":\"apply\",\"input\":{\"items\":[4,5]}},",
-        "{\"id\":\"state\",\"type\":\"readonly\",\"label\":\"Status\",\"value\":\"Ready\"}]}]}"],""))
+fn example_panel(action: str) -> Rpc {
+    let page = PanelPage { sections:[PanelSection { id:"tools",title:"Tools",collapsible:true,start:0,end:6 }],controls:[
+        PanelControl { id:"amount",label:"Amount",kind:"slider",op:"set",param:"value",low:-1.0,high:1.0,step:0.25,unit:"m",value:.Number { value:0.0 } },
+        PanelControl { id:"enabled",label:"Enable",kind:"toggle",op:"set",param:"flag",value:.Bool { value:false } },
+        PanelControl { id:"choice",label:"Mode",kind:"select",op:"set",param:"mode",value:.Str { value:"a" },
+            options:[PanelChoice { value:"a",label:"First" },PanelChoice { value:"b",label:"Second" }] },
+        PanelControl { id:"color",label:"Tint",kind:"color",op:"set",param:"rgb",value:.List { items:[
+            .Number { value:0.1 },.Number { value:0.2 },.Number { value:0.3 }] } },
+        PanelControl { id:"run",label:"Apply",kind:"button",op:action.clone(),param:"",
+            value:.Object { keys:["items"],items:[.List { items:[.Int { value:4 },.Int { value:5 }] }] } },
+        PanelControl { id:"state",label:"Status",kind:"readonly",op:"",param:"",value:.Str { value:"Ready" } }
+    ] }
+    Rpc { page }
 }
 
 test "P-UI-13 dynamic panel renders typed controls and dispatches declared actions only" {
@@ -1277,8 +1278,8 @@ test "P-UI-13 dynamic panel renders typed controls and dispatches declared actio
         s.vp = SceneView { session:"paired:demo",version:1 }
         let list = next_extension(mut s.vp.ext,0)
         assert list.cmd == "ext.list"
-        let meta = parse("{\"extensions\":[{\"id\":\"absent\"},{\"id\":\"one\",\"panel\":{\"schema\":\"baku.panel/1\",\"title\":\"Editor\",\"state_op\":\"read\",\"actions\":[\"set\",\"apply\"]}}]}")
-        extension_reply(mut s.vp,list,meta,"")
+        let meta = Rpc { tabs:[PanelTab { id:"one",title:"Editor",icon:"",actions:["set","apply"] }] }
+        extension_reply(mut s.vp,list,mut meta,"")
         assert s.vp.ext.tabs.len() == 1
         let w = ui.slab.Window.open<Msg>(node_budget(s.project),1180.0,860.0)
         w.prefer(.Instant)
@@ -1290,12 +1291,12 @@ test "P-UI-13 dynamic panel renders typed controls and dispatches declared actio
         panel_target(mut s.vp.ext,id,"A")
         let stale = next_extension(mut s.vp.ext,1)
         panel_target(mut s.vp.ext,id,"B")
-        extension_reply(mut s.vp,stale,example_panel(),"")
+        let reply = example_panel("apply")
+        extension_reply(mut s.vp,stale,mut reply,"")
         assert s.vp.ext.page.controls.len() == 0
         let read = next_extension(mut s.vp.ext,2)
-        let params = query_params(read,s.live.session)
-        assert read.cmd == "ext.panel" && index(field(params,"selection"),0) == "B" && get(params,"peer") == "paired"
-        extension_reply(mut s.vp,read,example_panel(),"")
+        assert read.cmd == "ext.panel" && read.selection == "B" && machine_of(s.live.session) == "paired"
+        extension_reply(mut s.vp,read,mut reply,"")
         w.invalidate()
         let _ = w.step(s,mut sh,ui.slab.OutlineText {})
         for name in ["amount","enabled","choice","color","run","state"] { assert !ax_id(w,"baku.panel.control.$name").is_none() }
@@ -1322,14 +1323,14 @@ test "P-UI-13 dynamic panel renders typed controls and dispatches declared actio
         assert press(mut w,mut s,"baku.panel.control.run")
         assert s.vp.ext.queue.len() == 5
         let write = next_extension(mut s.vp.ext,100)
-        assert write.cmd == "ext.invoke" && write.operation == "set" && number_value(field(write.input,"value")) == 0.5
-        assert std.json.encode(field(s.vp.ext.queue[0].input,"flag")) == "true"
-        assert get(s.vp.ext.queue[1].input,"mode") == "b"
-        assert number_value(field(s.vp.ext.queue[2].input,"rgb").at(1) ?? .Null) == 1.0
-        assert nth(field(s.vp.ext.queue[3].input,"items"),1) == 5
-        let bad = parse(std.json.encode(example_panel()).replace("\"op\":\"apply\"","\"op\":\"not-declared\""))
-        assert panel_page(s.vp.ext.tabs[0],bad).is_none()
-        extension_reply(mut s.vp,write,.Null,"PERMISSION_DENIED")
+        assert write.cmd == "ext.invoke" && write.operation == "set" && number_value(write.input.member("value")) == 0.5
+        assert s.vp.ext.queue[0].input.member("flag") == WireValue.Bool { value:true }
+        assert s.vp.ext.queue[1].input.member("mode").text() == "b"
+        assert number_value(s.vp.ext.queue[2].input.member("rgb").at(1)) == 1.0
+        assert number_value(s.vp.ext.queue[3].input.member("items").at(1)) == 5.0
+        let bad = example_panel("not-declared")
+        assert !declared_panel(s.vp.ext.tabs[0],bad.page)
+        extension_reply(mut s.vp,write,mut reply,"PERMISSION_DENIED")
         assert s.vp.read_only && s.vp.ext.queue.len() == 0
         panel_click(mut s.vp,"toggle",1,0)
         scene_transport(mut s,"next")
@@ -1350,7 +1351,9 @@ test "P-UI-13 watch metadata replaces whole arrays, preserves partial updates an
     let d = DeltaState {}
     let t = Outliner {}
     let clock = SceneTime {}
-    let doc = parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":1,\"frame_start\":2,\"frame_end\":90,\"fps\":23.976,\"cameras\":[{\"name\":\"A\",\"is_active\":true,\"is_ortho\":false,\"lens_mm\":32,\"sensor_width_mm\":24,\"ortho_scale\":6,\"matrix_world\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,3,1]}],\"outliner\":[{\"name\":\"Lamp\",\"object_type\":\"LIGHT\",\"parent\":null,\"collections\":[\"Stage\"]},{\"name\":\"Prop\",\"object_type\":\"MESH\",\"collections\":[\"Set\"]}]}")
+    let doc = SceneDelta { revision:1,start:.Some(2),end:.Some(90),fps:.Some(23.976),
+        has_camera:true,camera:.Some(test_camera("A",32.0,1.5,0.0,2.0,3.0)),has_cameras:true,cameras:[test_camera("A",32.0,1.5,0.0,2.0,3.0)],
+        has_tree:true,tree:[EntityNode { name:"Lamp",kind:"LIGHT",collection:"Stage" },EntityNode { name:"Prop",kind:"MESH",collection:"Set" }] }
     assert instance_delta(mut d,doc)
     clock.range(doc)
     watch_entities(mut t,d.packet,doc)
@@ -1358,9 +1361,9 @@ test "P-UI-13 watch metadata replaces whole arrays, preserves partial updates an
     assert t.counts[3] == 1 && t.nodes[1].collection == "Set"
     assert d.packet.camera == "A" && d.packet.cameras[0].ortho == 0.0
     assert std.f32.abs(std.f32.tan(d.packet.pose[9]*0.5)-0.25) < 0.001
-    assert instance_delta(mut d,parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":2,\"frame\":10}"))
+    assert instance_delta(mut d,SceneDelta { revision:2,frame:.Some(10) })
     assert d.packet.cameras.len() == 1
-    let empty = parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":3,\"camera\":null,\"cameras\":[],\"outliner\":[]}")
+    let empty = SceneDelta { revision:3,has_camera:true,has_cameras:true,has_tree:true }
     assert instance_delta(mut d,empty)
     watch_entities(mut t,d.packet,empty)
     assert d.packet.cameras.len() == 0 && t.rows.len() == 0
@@ -1380,27 +1383,44 @@ fn receive_fixture(mut r: Rpc) -> bool needs { std.sys.Net, std.sys.Clock, std.s
 
 fn exercise_panel(target: str, root: str, inspect_only: bool)
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Sleep, std.sys.Fs } {
+    let registration = live(root,"$root/farm/status.json",target).registration(target)
     let watch = Rpc {}
     let call = Rpc {}
     defer watch.close()
     defer call.close()
-    assert watch.open(root,target,"session.watch") && receive_fixture(mut watch)
-    let snapshot = watch.header.clone()
-    assert values(field(snapshot,"cameras")).len() >= 2
-    assert values(field(snapshot,"outliner")).len() > values(field(snapshot,"objects")).len()
-    let first = num(snapshot,"frame_start")
-    assert first > 0 && num(snapshot,"frame_end") > first && number_value(field(snapshot,"fps")) > 0.0
+    assert call.open(root,target,registration,"session.list") && receive_fixture(mut call)
+    assert call.sessions.contains(session_of(target))
+    assert call.open(root,target,registration,"scene.snapshot") && receive_fixture(mut call)
+    assert call.delta.objects.len() > 0 && call.delta.meshes.len() > 0
+    for desc in call.delta.meshes {
+        assert mesh_key(std.hash.blake3(call.rx.view_of()[desc.at..desc.at+desc.bytes])) == desc.hash
+    }
+    assert watch.open(root,target,registration,"session.watch") && receive_fixture(mut watch)
+    assert watch.op == OP_DELTA && watch.delta.cameras.len() > 0 && watch.delta.objects.len() > 0
+    assert watch.delta.tree.len() > watch.delta.objects.len()
+    let first = watch.delta.start ?? 0
+    assert first > 0 && (watch.delta.end ?? 0) > first && (watch.delta.fps ?? 0.0) > 0.0
+    let name = watch.delta.objects[0].name.clone()
+    let hash = watch.delta.objects[0].hash
     watch.advance()
+    assert call.request(root,target,registration,Query { cmd:"scene.playback_pack",frame:first,last:first+1,skin:true }) && receive_fixture(mut call)
+    let .Some(pack) = call.pack_header else { assert false; return }
+    assert pack.frame_count == 2 && call.size == pack.binary_bytes
+    if machine_of(target) == "local" {
+        assert call.open(root,target,registration,"scene.lint") && receive_fixture(mut call)
+        assert call.op == 138
+        assert call.request(root,target,registration,Query { cmd:"scene.preview",width:96,height:64 }) && receive_fixture(mut call)
+        assert call.op == 132 && call.size > 8
+    }
     let vp = SceneView {}
-    assert call.open(root,target,"ext.list") && receive_fixture(mut call)
-    panel_list(mut vp.ext,call.header)
+    assert call.open(root,target,registration,"ext.list") && receive_fixture(mut call)
+    extension_reply(mut vp,Query { cmd:"ext.list" },mut call,"")
     assert vp.ext.tabs.len() > 0
     let id = vp.ext.tabs[0].id.clone()
-    let ob = field(snapshot,"objects").at(0) ?? std.json.Value.Null
-    panel_target(mut vp.ext,id,get(ob,"name"))
+    panel_target(mut vp.ext,id,name)
     let read = next_extension(mut vp.ext,0)
-    assert call.request(root,target,read) && receive_fixture(mut call)
-    extension_reply(mut vp,read,call.header,"")
+    assert call.request(root,target,registration,read) && receive_fixture(mut call)
+    extension_reply(mut vp,read,mut call,"")
     let slider = 0u64
     while slider < vp.ext.page.controls.len() && vp.ext.page.controls[slider].kind != "slider" { slider += 1 }
     assert slider < vp.ext.page.controls.len()
@@ -1408,33 +1428,33 @@ fn exercise_panel(target: str, root: str, inspect_only: bool)
     let c = vp.ext.page.controls[slider]
     let x = number_value(original)
     let next = if x+c.step <= c.high { x+c.step } else { x-c.step }
-    panel_set(mut vp.ext,slider,parse(std.json.encode(next)))
+    panel_set(mut vp.ext,slider,.Number { value:next })
     let write = next_extension(mut vp.ext,1)
-    assert call.request(root,target,write)
+    assert call.request(root,target,registration,write)
     let ok = receive_fixture(mut call)
-    extension_reply(mut vp,write,call.header,call.error)
+    let error = call.error.clone()
+    extension_reply(mut vp,write,mut call,error)
     if inspect_only {
         assert !ok && vp.read_only && call.error == "PERMISSION_DENIED"
     } else {
         assert ok && !vp.read_only
         assert receive_fixture(mut watch)
-        assert num(watch.header,"revision") == 2 && watch.size > 0
-        let changed = field(watch.header,"objects").at(0) ?? std.json.Value.Null
-        assert get(changed,"mesh_hash") != get(ob,"mesh_hash") && get(changed,"mesh_hash") != ""
+        assert watch.delta.revision == 2 && watch.size > 0
+        assert watch.delta.objects[0].hash.is_some() && watch.delta.objects[0].hash != hash
         watch.advance()
         panel_set(mut vp.ext,slider,original)
-        assert call.request(root,target,next_extension(mut vp.ext,2)) && receive_fixture(mut call)
+        assert call.request(root,target,registration,next_extension(mut vp.ext,2)) && receive_fixture(mut call)
         assert receive_fixture(mut watch)
         watch.advance()
     }
-    let seek = Query { cmd:"scene.set_frame", frame:first.to_i64()+1 }
-    assert call.request(root,target,seek)
+    let seek = Query { cmd:"scene.set_frame", frame:first+1 }
+    assert call.request(root,target,registration,seek)
     if inspect_only {
         assert !receive_fixture(mut call) && call.error == "PERMISSION_DENIED"
     } else {
-        assert receive_fixture(mut call) && num(call.header,"frame") == first+1
-        assert receive_fixture(mut watch) && num(watch.header,"frame") == first+1
-        assert call.request(root,target,Query { cmd:"scene.set_frame",frame:first.to_i64() }) && receive_fixture(mut call)
+        assert receive_fixture(mut call) && call.frame == first+1
+        assert receive_fixture(mut watch) && watch.delta.frame == .Some(first+1)
+        assert call.request(root,target,registration,Query { cmd:"scene.set_frame",frame:first }) && receive_fixture(mut call)
     }
 }
 
@@ -1452,22 +1472,22 @@ test "P-UI-14 frame-only patches preserve the tree; structural and same-frame ed
     provide { std.sys.SystemFs } {
         let s = sample()
         let link = SceneLink { root:"" }
-        let snapshot = parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":1,\"frame\":1,\"objects\":[],\"outliner\":[{\"name\":\"A\",\"object_type\":\"LIGHT\"}]}")
+        let snapshot = SceneDelta { revision:1,frame:.Some(1),has_tree:true,tree:[EntityNode { name:"A",kind:"LIGHT" }] }
         assert instance_delta(mut link.state,snapshot)
         publish_delta(mut s,mut link,snapshot)
         let epoch = s.vp.tree.epoch
         for i in 2..6u64 {
-            let patch = parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":$i,\"frame\":$i,\"objects\":[],\"meshes\":[],\"removed\":[]}")
+            let patch = SceneDelta { revision:i,frame:.Some(i.to_i64()) }
             assert instance_delta(mut link.state,patch)
             publish_delta(mut s,mut link,patch)
         }
         assert s.vp.tree.epoch == epoch && s.vp.tree.counts[3] == 1
         assert link.cache.frames.len() == 5 && link.cache.requests == 0
-        let edit = parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":6,\"objects\":[],\"camera\":null}")
+        let edit = SceneDelta { revision:6,has_camera:true }
         assert instance_delta(mut link.state,edit)
         publish_delta(mut s,mut link,edit)
         assert link.cache.frames.len() == 1 && !link.cache.replay(mut s.vp,2)
-        let change = parse("{\"schema\":\"baku.scene-delta/1\",\"revision\":7,\"frame\":6,\"outliner\":[]}")
+        let change = SceneDelta { revision:7,frame:.Some(6),has_tree:true }
         assert instance_delta(mut link.state,change)
         publish_delta(mut s,mut link,change)
         assert s.vp.tree.epoch > epoch && !link.cache.replay(mut s.vp,5)
@@ -1516,8 +1536,7 @@ test "P-UI-14 scrubbing coalesces misses; looping wraps at the inclusive end" {
     for i in 0..100u64 { t.seek((3+i%6).to_i64()) }
     assert t.pending && t.frame == 6
     let q = Query { cmd:"scene.set_frame",frame:6 }
-    assert num(query_params(q,"host:room"),"frame") == 6
-    assert query_params(Query { cmd:"script.run",frame:6 },"host:room") is .Null
+    assert control_method(q.cmd) && q.frame == t.frame
 }
 
 fn fixture_matrix(mut bytes: std.bytes.Bytes, x: f32) {
@@ -1532,16 +1551,16 @@ test "P-UI-15 local pack applies poses, visibility, lenses and palette without a
         let p = engine.Packet { camera:"Eye",aspect:2.0 }
         let matrix: Vec<f32> = [1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]
         p.parts.push(engine.Part { name:"Prop",color:[0.3,0.5,0.8],bounds:[0.0,0.0,0.0,1.0,1.0,1.0],world:matrix.clone(),count:3 })
-        let .Some(camera) = camera_record("Eye",parse("{\"lens_mm\":35}"),matrix,2.0) else { assert false; return }
+        let .Some(camera) = camera_record("Eye",CameraData { lens:35.0,sensor_w:32.0 },matrix,2.0) else { assert false; return }
         p.cameras.push(move camera)
         link.state.names.insert("Prop",0)
-        link.state.hashes.insert("shape",0)
-        link.state.instances.push(Instance { name:"Prop",hash:"shape" })
+        link.state.hashes.insert(MeshKey { a:1 },0)
+        link.state.instances.push(Instance { name:"Prop",hash:MeshKey { a:1 } })
         link.state.meshes.push(MeshInfo { slot:0,count:3,bounds:p.parts[0].bounds.clone() })
         link.state.packet = p.clone()
         s.vp.packet = move p
         let h = PackHeader {
-            schema:PACK_SCHEMA,scene_revision:7,frame_start:1,frame_end:2,frame_count:2,fps:30.0,include_skin:true,binary_bytes:536
+            scene_revision:7,frame_start:1,frame_end:2,frame_count:2,fps:30.0,include_skin:true,binary_bytes:536
             offsets:PackOffsets { transforms:0,visibility:384,camera_lenses:392,bone_palettes:408,skin_joints:536,skin_weights:536,rest_positions:536,rest_normals:536,bytes:536 }
             animated_objects:[TrackInfo { name:"Prop",index:0 },TrackInfo { name:"Eye",index:1 },TrackInfo { name:"Rig",index:2 }]
             animated_cameras:[TrackInfo { name:"Eye",index:1 }]
@@ -1598,8 +1617,6 @@ test "P-UI-15 a miss holds the displayed time, coalesces drags and prioritizes t
         assert next.first <= 1000 && next.last == 1049 && s.vp.time.shown == 324
         let cmd = "scene.playback_pack"
         let q = Query { cmd:cmd.clone(),frame:next.first,last:next.last,skin:true }
-        let params = query_params(q,"worker:film")
-        assert !control_method(cmd) && get(params,"peer") == "worker" && get(params,"session") == "film"
-        assert num(params,"frame_end") == 1049 && std.json.encode(field(params,"include_skin")) == "true"
+        assert !control_method(cmd) && q.last == 1049 && q.skin
     }
 }

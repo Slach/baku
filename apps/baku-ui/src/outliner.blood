@@ -1,5 +1,6 @@
 namespace baku
 
+@derive(Clone)
 struct EntityNode {
     name: str, kind: str, parent: str = "", collection: str = "", prefix: str = ""
     kids: Vec<u64> = [], owner: u64 = NONE, matches: u64 = 0, depth: u64 = 0
@@ -162,53 +163,10 @@ fn build_tree(mut t: Outliner, move nodes: Vec<EntityNode>) {
     filter_tree(mut t,true)
 }
 
-// The daemon reports nested collection nodes with names keyed by type.
-// Use the deepest membership once, even when an object is multiply linked.
-fn collection_names(mut by_name: std.Map<str,str>, collections: std.json.Value, depth: u64) {
-    if depth >= 32 { return }
-    for entry in values(collections) {
-        let name = get(entry,"name")
-        let members = field(entry,"names")
-        if name != "" && name != "Scene Collection" {
-            for kind in keys_of(members) {
-                for item in values(field(members,kind)) { by_name.insert(scalar(item,""),name.clone()) }
-            }
-        }
-        collection_names(mut by_name,field(entry,"children"),depth+1)
-    }
-}
-
-fn inspect_entities(mut t: Outliner, objects: Vec<std.json.Value>, collections: std.json.Value) {
-    let by_name = std.Map.new<str,str>()
-    collection_names(mut by_name,collections,0)
+fn watch_entities(mut t: Outliner, p: engine.Packet, doc: SceneDelta) {
+    if doc.has_tree { build_tree(mut t,doc.tree.clone()); return }
     let nodes: Vec<EntityNode> = []
-    for item in objects {
-        let name = get(item,"name")
-        if name == "" { continue }
-        let collection = first(get(item,"collection"),first(index(field(item,"collections"),0),by_name.get(name) ?? ""))
-        nodes.push(EntityNode { name,kind:first(get(item,"object_type"),first(get(item,"type"),"MESH")),parent:get(item,"parent"),collection })
-    }
-    build_tree(mut t,move nodes)
-}
-
-fn watch_entities(mut t: Outliner, p: engine.Packet, doc: std.json.Value) {
-    if field(doc,"outliner") is .List { .. } {
-        inspect_entities(mut t,values(field(doc,"outliner")),field(doc,"collections"))
-        return
-    }
-    let provided = values(field(doc,"entities"))
-    if provided.len() > 0 { inspect_entities(mut t,provided,field(doc,"collections")); return }
-    let nodes: Vec<EntityNode> = []
-    let info = values(field(doc,"objects"))
-    let ids = std.Map.new<str,u64>()
-    for i in 0..info.len() { ids.insert(get(info[i],"name"),i) }
-    for name in p.objects {
-        if ids.get_cloned_str(name) is .Some(i) {
-            let ob = info[i]
-            nodes.push(EntityNode { name:name.clone(),kind:first(get(ob,"object_type"),first(get(ob,"type"),"MESH")),parent:get(ob,"parent"),
-                collection:first(get(ob,"collection"),index(field(ob,"collections"),0)) })
-        } else { nodes.push(EntityNode { name:name.clone(),kind:"MESH" }) }
-    }
+    for name in p.objects { nodes.push(EntityNode { name:name.clone(),kind:"MESH" }) }
     for cam in p.cameras { nodes.push(EntityNode { name:cam.name.clone(),kind:"CAMERA" }) }
     build_tree(mut t,move nodes)
 }

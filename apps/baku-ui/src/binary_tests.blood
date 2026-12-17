@@ -1,0 +1,142 @@
+namespace baku
+
+fn reply_fixture(op: u8, body: [u8]) -> Rpc {
+    let r = Rpc { expected:op }
+    r.rx.push_byte(op); r.rx.push_byte(0); r.rx.push_u16_le(0)
+    r.rx.push_u32_le(1); r.rx.push_u32_le(body.len.to_u32())
+    r.rx.push_bytes(body)
+    r
+}
+
+test "P-UI-16 BKU1 request prefix, broker flags, signed seek and all opcode pairs" {
+    let data = std.bytes.Bytes.new()
+    let seek = Query { cmd:"scene.set_frame",frame:-2 }
+    assert (encode_query(mut data,seek,"r:x","") ?? 0) == 133
+    assert std.bytes.eq(data.view_of(),[66u8,75,85,49,5,2,0,0,1,0,0,0,14,0,0,0,1,0,0,0,114,1,0,0,0,120,254,255,255,255])
+    assert (try encode_query(mut data,seek,"r:x","t")).is_err()
+    assert (try encode_query(mut data,Query { cmd:"scene.lint" },"r:x","")).is_err()
+    let calls = ["session.list","session.watch","scene.snapshot","scene.preview","scene.set_frame",
+        "scene.playback_pack","ext.list","ext.panel","ext.invoke","scene.lint"]
+    for i in 0..calls.len() {
+        data.clear()
+        let q = Query { cmd:calls[i].clone(),frame:1,last:96,skin:true,id:"a",operation:"set",selection:"A",
+            input:.Object { keys:["n"],items:[.Number { value:2.5 }] } }
+        let reply = encode_query(mut data,q,"x","t") ?? 0
+        assert reply == [130u8,131,131,132,133,134,135,136,137,138][i]
+        let b = data.view_of()
+        assert b[4].to_u64() == i+1 && b[5] == 1 && b[20] == 116
+        assert std.bytes.load_u32_le(b,12).to_u64()+16 == b.len
+        if i == 5 { assert std.bytes.eq(b[26..b.len],[1u8,1,0,0,0,1,96,0,0,0,1,1]) }
+    }
+}
+
+test "P-UI-16 incremental frames consume one reply and reject length, id, flags and tag corruption" {
+    let idle = reply_fixture(129,[])
+    let png = reply_fixture(132,[0u8,11,22,33])
+    let frame = png.rx.view_of()
+    for cut in 0..frame.len {
+        let r = Rpc { expected:132 }
+        r.rx.push_bytes(frame[0..cut])
+        assert r.inspect() == 0
+        r.rx.push_bytes(frame[cut..frame.len]); r.rx.push_bytes(idle.rx.view_of())
+        assert r.inspect() == 1 && r.size == 3 && r.rx.view_of()[r.offset+2] == 33
+        r.advance()
+        assert r.inspect() == 1 && r.op == OP_IDLE
+        r.advance()
+        assert r.inspect() == 0
+    }
+    for bad in [0u64,1,2,3,4,8] {
+        let r = reply_fixture(132,[0u8,1])
+        r.rx.put_u32_le(bad,4294967295u32)
+        assert r.inspect() == -1
+    }
+    let extra = reply_fixture(129,[0u8])
+    assert extra.inspect() == -1
+    let truncated = reply_fixture(133,[0u8,1,2])
+    assert truncated.inspect() == -1
+    let wrong = reply_fixture(133,[0u8;12])
+    wrong.expected = 131
+    assert wrong.inspect() == -1
+}
+
+test "P-UI-16 mesh descriptor offsets, 32-byte identity, section flags and interned names" {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(10)
+    for i in 0..4u64 { b.push_u32_le(0) }
+    b.push_byte(0); b.push_u32_le(257)
+    b.push_u32_le(2)
+    b.push_u32_le(4); b.push_str("Mesh")
+    b.push_u32_le(3); b.push_str("Set")
+    b.push_u32_le(0); b.push_u32_le(1)
+    let reference = b.len()
+    b.push_u32_le(0); b.push_byte(10)
+    let raw = [0u8;32]
+    raw[31] = 255
+    b.push_bytes(raw)
+    b.push_u32_le(0); b.push_u32_le(1)
+    b.push_u32_le(0); b.push_byte(0); b.push_u32_le(4294967295u32)
+    b.push_u32_le(1); b.push_u32_le(1)
+    b.push_u64_le(3); b.push_u32_le(2)
+    b.push_bytes(raw); b.push_u32_le(8); b.push_bytes([0u8;8])
+    raw[31] = 254
+    b.push_bytes(raw); b.push_u32_le(8); b.push_bytes([0u8;8])
+    let r = reply_fixture(OP_DELTA,b.view_of())
+    assert r.inspect() == 1 && r.size == 16 && r.delta.scene_revision == 10 && r.delta.revision == 3
+    assert r.delta.tree[0].name == r.delta.objects[0].name && r.delta.tree[0].collection == "Set"
+    assert r.delta.objects[0].hash == .Some(r.delta.meshes[0].hash)
+    assert r.delta.meshes[0].hash != r.delta.meshes[1].hash
+    assert r.delta.meshes[0].at+44 == r.delta.meshes[1].at
+    assert r.delta.meshes[1].at+8 == r.rx.len()
+    for i in 0..b.len() {
+        let broken = reply_fixture(OP_DELTA,b.view_of()[0..i])
+        assert broken.inspect() == -1
+    }
+    b.put_u32_le(reference,2)
+    let bad = reply_fixture(OP_DELTA,b.view_of())
+    assert bad.inspect() == -1
+}
+
+test "P-UI-16 nested input round trip preserves signed numbers, UTF-8 and blobs" {
+    for i in 0..128u64 {
+        let input = WireValue.Object { keys:["x","色"],items:[
+            .Int { value:i.to_i64()-70 },
+            .List { items:[.Number { value:0.25*i.to_f64() },.Bool { value:i%2 == 0 },
+                .Str { value:"灯 $i" },.Null,.Blob { bytes:[0,255,i.to_u8()] }] }] }
+        let bytes = std.bytes.Bytes.new()
+        let left = 262144u64
+        assert (try write_dynamic(mut bytes,input,1,mut left)).is_ok()
+        let reader = WireReader { data:bytes.view_of() }
+        assert (reader.dynamic(1) ?? .Null) == input && reader.at == bytes.len()
+        let cut = WireReader { data:bytes.view_of()[0..i%bytes.len()] }
+        assert (try cut.dynamic(1)).is_err()
+    }
+    let bad = WireReader { data:[7u8,2,0,0,0,1,0,0,0,97,0,1,0,0,0,97,0] }
+    assert (try bad.dynamic(1)).is_err()
+    let utf = WireReader { data:[4u8,1,0,0,0,255] }
+    assert (try utf.dynamic(1)).is_err()
+    let nan = WireReader { data:[3u8,0,0,0,0,0,0,248,127] }
+    assert (try nan.dynamic(1)).is_err()
+}
+
+test "P-UI-16 pack is aligned; camera indices address object tracks, not the table" {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(17); b.push_u32_le(1); b.push_u32_le(1)
+    b.push_u32_le(std.f32.to_bits(24.0)); b.push_u32_le(1)
+    b.push_u32_le(1); b.push_u32_le(2); b.push_str("AA")
+    b.push_u32_le(1); b.push_u32_le(0)
+    b.push_u32_le(1); b.push_u32_le(0)
+    b.push_u32_le(0); b.push_u32_le(0)
+    b.push_byte(1)
+    let pad = b.len()
+    b.push_byte(0)
+    b.push_bytes([0u8;76])
+    let r = reply_fixture(134,b.view_of())
+    assert r.inspect() == 1 && r.size == 76 && r.offset%4 == 0
+    let .Some(h) = r.pack_header else { assert false; return }
+    assert h.animated_cameras[0].name == "AA" && h.offsets.camera_lenses == 68
+    let short = reply_fixture(134,b.view_of()[0..b.len()-1])
+    assert short.inspect() == -1
+    b.put_u16_le(pad,1)
+    let broken = reply_fixture(134,b.view_of())
+    assert broken.inspect() == -1
+}

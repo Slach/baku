@@ -3,10 +3,11 @@ namespace baku
 // The readers are nonblocking and independent. A preview or a lint
 // sweep never takes ownership of the persistent subscription socket.
 struct SceneLink {
+    registration: Registration = Registration {}
     root: str, watch: Rpc = Rpc {}, preview: Rpc = Rpc {}, lint: Rpc = Rpc {}
     seek: Rpc = Rpc {}, panels: Rpc = Rpc {}, sent: Query = Query {}
     pack: PlaybackPack = PlaybackPack {}, transfer: Rpc = Rpc {}
-    cache: FrameCache = FrameCache {}, legacy: bool = false
+    cache: FrameCache = FrameCache {}
     state: DeltaState = DeltaState {}, retry_at: u64 = 0, lint_at: u64 = 0
     disabled: bool = false, wait_ns: u64 = 0, flush_ns: u64 = 0
     trace: bool = false, measure: bool = false, apply_ns: u64 = 0, draw_ns: u64 = 0
@@ -24,7 +25,6 @@ fn SceneLink.close(mut link: SceneLink) needs { std.sys.Net } {
     link.lint.close()
     link.state = DeltaState {}
     link.cache = FrameCache {}
-    link.legacy = false
     link.watch.rx.clear()
     link.retry_at = 0
     link.lint_at = 0
@@ -72,14 +72,15 @@ fn watch_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> b
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, engine.gpu.Dawn } {
     let now = std.sys.Clock.now()
     if now < link.retry_at { return false }
-    if link.watch.raw < 0 && !link.watch.open(link.root,s.vp.session,"session.watch") {
+    if link.watch.raw < 0 { link.registration = s.live.registration(s.vp.session) }
+    if link.watch.raw < 0 && !link.watch.open(link.root,s.vp.session,link.registration,"session.watch") {
         disconnect(mut s,mut link,now)
         return true
     }
     let prior = link.watch.rx.len()/16777216
     let status = link.watch.poll()
     if link.trace && link.watch.rx.len()/16777216 > prior {
-        std.sys.Stdio.eprintln("Receiving ${link.watch.rx.len()} of ${link.watch.size} bytes")
+        std.sys.Stdio.eprintln("Receiving ${link.watch.rx.len()} of ${link.watch.total} bytes")
     }
     if status == 0 { return false }
     if status < 0 {
@@ -96,17 +97,14 @@ fn watch_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor) -> b
     if link.trace {
         std.sys.Stdio.eprintln("Scene revision ${link.state.revision}: ${link.watch.offset} header bytes, ${link.watch.size} mesh bytes, ${link.state.meshes.len()} cached")
     }
-    let header = link.watch.header
-    let fields = keys_of(header)
-    let edited = link.state.revision == 1 || !fields.contains("frame") || fields.contains("outliner") ||
-        fields.contains("frame_start") || fields.contains("frame_end") || fields.contains("fps") ||
-        fields.contains("blend_path") || (patch_has(header,"objects") && link.state.packet.objects != s.vp.packet.objects)
-    if edited || (fields.contains("scene_revision") && link.pack.revision != num(header,"scene_revision")) {
+    let header = link.watch.delta
+    if header.structural() || link.pack.revision != header.scene_revision ||
+        (header.geometry() && link.state.packet.objects != s.vp.packet.objects) {
         pack_reset(mut link,mut s.vp,mut gpu)
-        link.pack.revision = num(link.watch.header,"scene_revision")
+        link.pack.revision = header.scene_revision
         link.pack.unavailable = link.disabled
     }
-    publish_delta(mut s,mut link,link.watch.header)
+    publish_delta(mut s,mut link,header)
     link.watch.advance()
     link.lint.close()
     // Lint shares the daemon scene thread. Run only on explicit request;
@@ -121,7 +119,12 @@ fn poll_preview(mut s: Studio, mut link: SceneLink, mut sh: ui.WindowShell) -> b
     if s.vp.requested {
         if s.vp.time.waiting || s.vp.time.pending || link.seek.raw >= 0 { return false }
         s.vp.requested = false
-        let _ = link.preview.open(link.root,s.vp.session,"scene.preview")
+        let camera = if s.vp.rig.gate { s.vp.rig.current(s.vp.packet).name.clone() } else { "" }
+        if !link.preview.request(link.root,s.vp.session,link.registration,Query { cmd:"scene.preview",camera }) {
+            leave_render(mut s.vp)
+            s.status = "Scene preview unavailable"
+            return true
+        }
     } else if link.preview.raw < 0 { return false }
     let status = link.preview.poll()
     if status == 0 { return false }
@@ -150,23 +153,28 @@ fn poll_lint(mut s: Studio, mut link: SceneLink, gpu: engine.Monitor) -> bool
     }
     if link.lint_at != 0 && std.sys.Clock.now() >= link.lint_at {
         link.lint_at = 0
-        let _ = link.lint.open(link.root,s.vp.session,"scene.lint")
+        let _ = link.lint.open(link.root,s.vp.session,link.registration,"scene.lint")
     }
     if link.lint.raw < 0 { return false }
     let status = link.lint.poll()
     if status == 0 { return false }
     link.lint.close()
     if status < 0 { s.status = first(link.lint.error,"Lint unavailable"); return true }
-    let direct = field(link.lint.header,"result")
-    let report = if direct is .Null { link.lint.header.clone() } else { direct }
-    lint_report(mut s,report)
+    s.findings.clear()
+    s.details.clear()
+    s.finding = NONE
+    s.linted = true
+    s.report_shot = s.project.clips[scene_index(s)].shot.clone()
     s.vp.packet.zones.clear()
     if s.vp.shading == 3 { s.vp.dirty = true }
-    for hit in values(field(report,"findings")) {
-        if get(hit,"triangle") == "" { continue }
-        let name = index(field(hit,"objects"),0)
+    for hit in link.lint.findings {
+        let title = std.text.join(hit.objects," / ")
+        let what = first(hit.message,hit.code)
+        s.findings.push("${hit.severity}  ·  $what  ·  $title")
+        s.details.push(hit.code.clone())
+        if hit.triangle < 0 || hit.objects.len() == 0 { continue }
         for part in s.vp.packet.parts {
-            if part.name == name { gpu.mark_triangle(part,num(hit,"triangle"),mut s.vp.packet.zones) }
+            if part.name == hit.objects[0] { gpu.mark_triangle(part,hit.triangle.to_u64(),mut s.vp.packet.zones) }
         }
     }
     let name = s.object.clone()

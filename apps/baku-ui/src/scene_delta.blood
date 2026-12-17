@@ -2,13 +2,47 @@ namespace baku
 
 // The wire cache is per subscription, including meshes whose final instance
 // was removed. A transform references the mesh hash, never an object index.
+// Keep every digest bit for equality, including embedded zeroes.
+@derive(Copy, std.Eq)
+struct MeshKey { a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0 }
+
+impl std.Hash for MeshKey {
+    fn hash(k: Self) -> u64 { k.a ^ k.b ^ k.c ^ k.d }
+}
+
+fn mesh_key(b: [u8]) -> MeshKey {
+    MeshKey { a:std.bytes.load_u64_le(b,0),b:std.bytes.load_u64_le(b,8),
+        c:std.bytes.load_u64_le(b,16),d:std.bytes.load_u64_le(b,24) }
+}
+
+struct MeshDesc { hash: MeshKey, bytes: u64, at: u64 }
+struct ObjectPatch {
+    name: str, hash: Option<MeshKey> = .None, visible: Option<bool> = .None
+    world: Vec<f32> = [], color: Vec<f32> = []
+}
+struct SceneDelta {
+    revision: u64 = 0, scene_revision: u64 = 0
+    frame: Option<i64> = .None, start: Option<i64> = .None, end: Option<i64> = .None, fps: Option<f64> = .None
+    blend: Option<str> = .None, has_camera: bool = false, has_cameras: bool = false
+    camera: Option<engine.SceneCamera> = .None, cameras: Vec<engine.SceneCamera> = []
+    has_tree: bool = false, tree: Vec<EntityNode> = []
+    objects: Vec<ObjectPatch> = [], removed: Vec<str> = [], meshes: Vec<MeshDesc> = []
+}
+
+fn SceneDelta.geometry(d: SceneDelta) -> bool { d.objects.len() > 0 || d.removed.len() > 0 }
+fn SceneDelta.structural(d: SceneDelta) -> bool {
+    d.revision == 1 || d.frame.is_none() || d.has_tree || d.blend.is_some() ||
+        d.start.is_some() || d.end.is_some() || d.fps.is_some()
+}
+
 struct MeshInfo { bounds: Vec<f32>, count: u64, slot: u64 }
-struct Instance { name: str, hash: str = "", visible: bool = true, world: Vec<f32> = [], color: Vec<f32> = [] }
+@derive(Clone)
+struct Instance { name: str, hash: MeshKey = MeshKey {}, visible: bool = true, world: Vec<f32> = [], color: Vec<f32> = [] }
 
 struct DeltaState {
     streamed_cameras: bool = false, streamed_tree: bool = false
     revision: u64 = 0, bytes: u64 = 0, meshes: Vec<MeshInfo> = []
-    hashes: std.Map<str,u64> = std.Map.new<str,u64>()
+    hashes: std.Map<MeshKey,u64> = std.Map.new<MeshKey,u64>()
     instances: Vec<Instance> = [], names: std.Map<str,u64> = std.Map.new<str,u64>()
     packet: engine.Packet = engine.Packet {}
 }
@@ -44,9 +78,7 @@ fn mesh_info(b: [u8], slot: u64) -> Option<MeshInfo> {
 }
 
 // Blender column-major world transform, converted once to +Y up and -Z forward.
-fn world_matrix(raw: std.json.Value) -> Vec<f32> {
-    let m = std.json.decode<Vec<f32>>(std.json.encode(raw)) ?? []
-    if m.len() != 16 { return [] }
+fn world_matrix(move m: Vec<f32>) -> Vec<f32> {
     for i in 0..4u64 {
         let y = m[4*i+1]
         m[4*i+1] = m[4*i+2]
@@ -66,63 +98,41 @@ fn transform_bounds(local: Vec<f32>, m: Vec<f32>) -> Vec<f32> {
     b
 }
 
-fn camera_delta(mut p: engine.Packet, camera: std.json.Value) {
-    p.pose.clear()
-    p.camera = get(camera,"name")
-    p.lens = (std.num.parse_f64(get(camera,"lens_mm")) ?? 0.0).to_f32()
-    p.aspect = std.num.clamp((std.num.parse_f64(get(camera,"aspect")) ?? 1.5).to_f32(),0.01f32,100.0f32)
-    let m = world_matrix(field(camera,"matrix_world"))
-    if m.len() != 16 || p.lens <= 0.0 { return }
-    // Protocol 1 carries focal length, not sensor fit. Use Blender's 36 mm AUTO.
-    let fov = 2.0*std.f32.atan(18.0/(p.lens*std.f32.max(1.0,p.aspect)))
-    p.pose = [m[12],m[13],m[14],m[12]-m[8],m[13]-m[9],m[14]-m[10],m[4],m[5],m[6],fov,0.01,1000.0]
-}
-
-fn instance_delta(mut d: DeltaState, doc: std.json.Value) -> bool {
-    if num(doc,"revision") != d.revision+1 || get(doc,"schema") != "baku.scene-delta/1" { return false }
-    let fields = keys_of(doc)
-    if fields.contains("objects") && !(field(doc,"objects") is .List { .. }) { return false }
-    if fields.contains("removed") && !(field(doc,"removed") is .List { .. }) { return false }
-    if fields.contains("frame") { d.packet.frame = std.num.parse_i64(get(doc,"frame")) ?? 1 }
-    if fields.contains("camera") {
-        camera_delta(mut d.packet,field(doc,"camera"))
-        if !d.streamed_cameras && d.packet.cameras.len() <= 1 { active_only(mut d.packet) }
+fn instance_delta(mut d: DeltaState, doc: SceneDelta) -> bool {
+    if doc.revision != d.revision+1 { return false }
+    if doc.frame is .Some(n) { d.packet.frame = n }
+    if doc.has_camera {
+        d.packet.camera = ""
+        d.packet.pose.clear()
+        d.packet.lens = 0.0
+        if doc.camera is .Some(cam) {
+            d.packet.camera = cam.name.clone()
+            d.packet.lens = cam.lens
+            d.packet.aspect = cam.aspect
+            d.packet.pose = cam.pose.clone()
+        }
+        if !d.streamed_cameras { active_only(mut d.packet) }
     }
-    if fields.contains("cameras") {
+    if doc.has_cameras {
         d.streamed_cameras = true
-        d.packet.cameras.clear()
-        for raw in values(field(doc,"cameras")) {
-            let m = world_matrix(field(raw,"matrix_world"))
-            let aspect = decimal_field(raw,"aspect",d.packet.aspect)
-            if camera_record(get(raw,"name"),raw,m,aspect) is .Some(cam) {
-                if std.json.encode(field(raw,"is_active")) == "true" {
-                    d.packet.camera = cam.name.clone()
-                    d.packet.lens = cam.lens
-                    d.packet.aspect = cam.aspect
-                    d.packet.pose = cam.pose.clone()
-                }
-                d.packet.cameras.push(move cam)
-            }
-        }
+        d.packet.cameras = doc.cameras.clone()
     }
-    if fields.contains("blend_path") { d.packet.blend = get(doc,"blend_path") }
-    if !patch_has(doc,"objects") && !patch_has(doc,"removed") {
-        d.revision += 1
-        return true
+    if doc.blend is .Some(path) { d.packet.blend = path.clone() }
+    if !doc.geometry() { d.revision += 1; return true }
+    if doc.removed.len() > 0 {
+        let removed = std.Set.new<str>()
+        for name in doc.removed { let _ = removed.insert(name.clone()) }
+        let kept: Vec<Instance> = []
+        for item in d.instances { if !removed.contains(item.name) { kept.push(item.clone()) } }
+        d.instances = move kept
     }
-    for removed in values(field(doc,"removed")) {
-        let name = scalar(removed,"")
-        for i in 0..d.instances.len() {
-            if d.instances[i].name == name { let _ = try d.instances.remove(i); break }
-        }
-    }
-    let compact = !patch_has(doc,"removed") && d.instances.len() == d.packet.parts.len()
+    let compact = doc.removed.len() == 0 && d.instances.len() == d.packet.parts.len()
     if !compact {
         d.names.clear()
         for i in 0..d.instances.len() { d.names.insert(d.instances[i].name.clone(),i) }
     }
-    for item in values(field(doc,"objects")) {
-        let name = get(item,"name")
+    for item in doc.objects {
+        let name = item.name
         if name == "" { return false }
         let i = d.names.get(name) ?? d.instances.len()
         if i == d.instances.len() {
@@ -131,15 +141,10 @@ fn instance_delta(mut d: DeltaState, doc: std.json.Value) -> bool {
             d.names.insert(name.clone(),i)
             compact = false
         }
-        let keys = keys_of(item)
-        if keys.contains("visible") { d.instances[i].visible = std.json.decode<bool>(std.json.encode(field(item,"visible"))) ?? false }
-        if keys.contains("mesh_hash") { d.instances[i].hash = get(item,"mesh_hash") }
-        if keys.contains("matrix_world") { d.instances[i].world = world_matrix(field(item,"matrix_world")) }
-        if keys.contains("material_rgba") {
-            let color = std.json.decode<Vec<f32>>(std.json.encode(field(item,"material_rgba"))) ?? []
-            if color.len() < 3 { return false }
-            d.instances[i].color = [color[0],color[1],color[2]]
-        }
+        if item.visible is .Some(visible) { d.instances[i].visible = visible }
+        if item.hash is .Some(hash) { d.instances[i].hash = hash }
+        if item.world.len() > 0 { d.instances[i].world = item.world.clone() }
+        if item.color.len() > 0 { d.instances[i].color = item.color.clone() }
         if compact {
             let inst = d.instances[i]
             if !inst.visible { compact = false; continue }
@@ -151,7 +156,7 @@ fn instance_delta(mut d: DeltaState, doc: std.json.Value) -> bool {
             d.packet.parts[i].bounds = transform_bounds(mesh.bounds,inst.world)
             d.packet.parts[i].slot = mesh.slot
             d.packet.parts[i].count = mesh.count
-            if keys.contains("material_rgba") { d.packet.parts[i].color = inst.color.clone() }
+            if item.color.len() > 0 { d.packet.parts[i].color = inst.color.clone() }
         }
     }
     if compact {
@@ -186,32 +191,29 @@ fn instance_delta(mut d: DeltaState, doc: std.json.Value) -> bool {
 
 fn accept_frame(mut d: DeltaState, r: Rpc, mut gpu: engine.Monitor) -> bool needs { engine.gpu.Dawn } {
     let payload = r.rx.view_of()
-    let offset = r.offset
-    if r.size > SNAPSHOT_LIMIT || num(r.header,"png_bytes") != 0 { return false }
+    if r.size > SNAPSHOT_LIMIT || r.op != OP_DELTA { return false }
     let first = d.revision == 0
     let start = d.meshes.len()
-    if !patch_has(r.header,"meshes") && !first { return instance_delta(mut d,r.header) }
+    if r.delta.meshes.len() == 0 && !first { return instance_delta(mut d,r.delta) }
     let slot = 0u64
     for m in d.meshes { if m.count > 0 { slot += 1 } }
-    for desc in values(field(r.header,"meshes")) {
-        let hash = get(desc,"mesh_hash")
-        let n = num(desc,"bytes")
-        if d.meshes.len() >= 65536 || d.hashes.contains(hash) || n > payload.len-offset { return false }
+    for desc in r.delta.meshes {
+        let offset = desc.at
+        let hash = desc.hash
+        let n = desc.bytes
+        if d.meshes.len() >= 65536 || d.hashes.contains(hash) || offset > payload.len || n > payload.len-offset { return false }
         let part = payload[offset..offset+n]
-        if hash.len != 64 || std.enc.hex_str(std.hash.blake3(part)) != hash { return false }
+        if mesh_key(std.hash.blake3(part)) != hash { return false }
         let .Some(info) = mesh_info(part,slot) else { return false }
         if info.count > 0 { slot += 1 }
-        d.hashes.insert(hash.clone(),d.meshes.len())
+        d.hashes.insert(hash,d.meshes.len())
         d.meshes.push(move info)
-        offset += n
     }
-    if !instance_delta(mut d,r.header) { return false }
+    if !instance_delta(mut d,r.delta) { return false }
     if first { gpu.reset() }
-    offset = r.offset
-    for i in start..d.meshes.len() {
-        let n = 8+24*le32(payload,offset)+13*le32(payload,offset+4)
-        if d.meshes[i].count > 0 && !gpu.store(payload[offset..offset+n]) { return false }
-        offset += n
+    for i in 0..r.delta.meshes.len() {
+        let desc = r.delta.meshes[i]
+        if d.meshes[start+i].count > 0 && !gpu.store(payload[desc.at..desc.at+desc.bytes]) { return false }
     }
     d.bytes += r.offset+r.size
     true

@@ -279,7 +279,14 @@ fn scene_canvas(s: Studio, mut v: ui.slab.View<Msg>, width: f32, height: f32) {
 }
 
 // Invalidate old lint on a new mesh bank. Evidence arrives separately, keyed by geometry.
-fn adopt_scene(mut s: Studio, move p: engine.Packet, lint: std.json.Value) {
+fn clear_scene_lint(mut s: Studio) {
+    s.linted = false
+    s.finding = NONE
+    s.findings.clear()
+    s.details.clear()
+}
+
+fn adopt_scene(mut s: Studio, move p: engine.Packet) {
     let first = s.vp.packet.parts.len() == 0
     let choice = if s.vp.rig.gate && s.vp.rig.choice > 0 { s.vp.rig.current(s.vp.packet).name.clone() } else { "" }
     s.vp.packet = move p
@@ -288,7 +295,7 @@ fn adopt_scene(mut s: Studio, move p: engine.Packet, lint: std.json.Value) {
     s.vp.offline = false
     s.vp.version += 1
     s.vp.dirty = true
-    lint_report(mut s,lint)
+    clear_scene_lint(mut s)
     let name = if s.vp.packet.objects.contains(s.object) { s.object.clone() } else { "" }
     if name == "" && s.object != "" {
         for node in s.vp.tree.nodes {

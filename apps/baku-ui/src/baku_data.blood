@@ -270,7 +270,18 @@ pub fn load(dir: str) -> Project needs { std.sys.Fs } {
 }
 
 pub struct Worker { id: str, name: str, cycles: str, state: str, rtt: str }
+// Discovery is a local file concern. The socket client only sees the
+// selected registration, never the on-disk document or any project data.
+@derive(Clone)
+struct Registration { name: str = "", socket: str = "", token: str = "" }
+
+fn Live.registration(l: Live, name: str) -> Registration {
+    for entry in l.registrations { if entry.name == name { return entry.clone() } }
+    Registration {}
+}
+
 pub struct Live {
+    registrations: Vec<Registration> = []
     workers: Vec<Worker> = [], jobs: Vec<str> = [], session: str = "", job: str = ""
     sessions: Vec<str> = [], farm: std.json.Value = std.json.Value.Null
     // The active job's verified frames of its total, and when the farm last published (Unix ms).
@@ -295,6 +306,7 @@ pub fn live(home: str, farm_path: str, session: str) -> Live needs { std.sys.Fs 
         let socket = get(data, "socket_path")
         if id == "" || (socket != "" && !(std.sys.Fs.exists(socket) ?? false)) { continue }
         result.sessions.push(id.clone())
+        result.registrations.push(Registration { name:id.clone(),socket,token:get(data,"token") })
         if result.session == "" { result.session = id.clone() }
         if id != result.session { continue }
         for job in values(field(data, "jobs")) {
