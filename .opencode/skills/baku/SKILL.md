@@ -8,13 +8,16 @@ description: Drive headless Blender 5.3 with Baku (the `ba` CLI). Open a .blend 
 **Texturing an existing scene? Use the built-in material batch first.** No extension search or node boilerplate needed. In one `ba script` replace shared materials by exact name (all users, no slot edits). Use `session.open`'s flat material list or `return [...D.materials].map(m=>m.name)`. Inspect a render before customizing individual hero shaders.
 
 ```js
-return await ba.material.build({lint:true, materials:[
+const {lint} = await ba.material.build({lint:true, materials:[
   {name:"Cladding",preset:"brick",scale:1.8,grime:.4},
   {name:"Frame",preset:"metal_painted",pigment:[.16,.05,.018],wear:.7,grime:.5},
   {name:"Deck",preset:"wood",scale:1.2,rotation:90,seed:7,coat:.18},
   {name:"Trim",color:[.09,.07,.03],metallic:.9,roughness:.34}
 ]})
+return lint
 ```
+
+**Fixed-camera finish pass:** When geometry and framing are settled, skip the layout checks below. Read material names and scale together, then do the batch, any bespoke accents and a small Cycles proof in one round. Workbench won't show shader detail. Look at the lit result before adding nodes; keep the generated maps and concentrate custom work on the focal details. Maps are already packed. For a quick adjustment, edit the live controls directly, e.g. `D.materials.get("Frame").node_tree.nodes.get("BA Grime").outputs[0].default_value=.35` (also BA Wear, Wetness, Dust, Scale, Roughness, Metallic; set the last two to -1 for maps). Save and render together once satisfied.
 
 Packed 2K GPU presets: `brick` (8×16 running bond), `ceramic` (glazed tiles), `wood` (figured, grain across), `fabric` (128 yarns), `plaster` (hairline cracks), `concrete`, `stone`, `asphalt`, `wet_asphalt` (broken puddles), `metal_painted` (chipped enamel), `metal_rusted`, `metal_brushed`. Set `jointless:true` on brick or ceramic for individually modeled pieces. `scale` = metres per world tile; `rotation` = quarter turns in degrees (0, ±90, ±180, ±270). `pigment` sets linear RGB while keeping texture value variation; `tint` multiplies. `wear`, `grime`, `wetness`, `dust`, `coat` are 0–1; omit roughness/metallic to keep maps. Shared finishes use Cycles pointiness and noise; `object` assigns the active slot and enables curvature/AO baking on a valid UV atlas. Add `layers:[{mask:"height",invert:true,strength:.6,color:[.035,.02,.01]}]` for ground dirt. The graph stays editable: customize `node_tree.nodes.get("Principled BSDF")` for special effects after building; rebuilding replaces it. Compare with `render.contact_sheet` variants. `ba describe material.build --full` for details.
 
