@@ -1624,17 +1624,6 @@ impl RgbaImage {
     }
 
     #[cfg(test)]
-    fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        let i = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        [
-            self.data[i],
-            self.data[i + 1],
-            self.data[i + 2],
-            self.data[i + 3],
-        ]
-    }
-
-    #[cfg(test)]
     fn set_pixel(&mut self, x: u32, y: u32, color: [u8; 4]) {
         let i = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         self.data[i..i + 4].copy_from_slice(&color);

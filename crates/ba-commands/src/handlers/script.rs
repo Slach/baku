@@ -1461,7 +1461,17 @@ function __proto(t) {
     }
     else if (len < 0) { get = function () { return __dvec(this.__h, i); }; }
     else { get = function () { return __rna.get(this.__h, i); }; }
-    Object.defineProperty(p, d[0], { configurable: true, get, set(v) { __rna.set(this.__h, i, __unwrap(v)); } });
+    // A render-level change across zero can leave the old evaluated subdivision
+    // mesh in a persistent Cycles session. Tag the owning object, not just its
+    // modifier. The RNA call also fences scalar-only renderer mirror replay.
+    if (info.name === "SubsurfModifier" && d[0] === "render_levels") {
+      Object.defineProperty(p, d[0], { configurable: true, get, set(v) {
+        __rna.set(this.__h, i, __unwrap(v));
+        this.id_data.update_tag();
+      } });
+    } else {
+      Object.defineProperty(p, d[0], { configurable: true, get, set(v) { __rna.set(this.__h, i, __unwrap(v)); } });
+    }
   });
   info.funcs.forEach((d, fi) => {
     const name = d[0]; const names = d[1].map((x) => x[0]); const ret = d[2];
