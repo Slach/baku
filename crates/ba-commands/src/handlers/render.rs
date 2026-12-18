@@ -1646,8 +1646,9 @@ impl RgbaImage {
         &self,
         path: &Path,
         channels: ba_imaging::PngChannels,
+        keep_preview: bool,
     ) -> Result<(u64, Option<Vec<u8>>), CommandError> {
-        if self.width.max(self.height) <= ba_imaging::MODEL_IMAGE_MAX_EDGE {
+        if keep_preview && self.width.max(self.height) <= ba_imaging::MODEL_IMAGE_MAX_EDGE {
             let png = ba_imaging::encode_png_rgba8(self.width, self.height, &self.data, channels)
                 .map_err(|e| {
                 CommandError::new(
@@ -2721,9 +2722,11 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             std::thread::scope(|scope| {
                 let writer = std::thread::Builder::new()
                     .name("ba-png".into())
-                    .spawn_scoped(scope, || image.write_png(&temp.0, channels));
+                    .spawn_scoped(scope, || {
+                        image.write_png(&temp.0, channels, attach != "none")
+                    });
                 let Ok(writer) = writer else {
-                    return image.write_png(&temp.0, channels);
+                    return image.write_png(&temp.0, channels, attach != "none");
                 };
                 measured = Some(image.stats_json(channels));
                 writer
@@ -2731,7 +2734,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
                     .map_err(|_| io_err("PNG writer panicked", ""))?
             })
         } else {
-            image.write_png(&temp.0, channels)
+            image.write_png(&temp.0, channels, attach != "none")
         }
         .map_err(|e| rebase_path_in_error(e, &temp.0, &out))?;
         (image, res.render_ms, bytes, png)
@@ -5686,22 +5689,25 @@ pub fn watch_preview_options(
             } else {
                 None
             };
-            let pixels = eng.render_result_pixels(
-                Some(&engine),
-                None,
-                width as i32,
-                height as i32,
-                if engine == "BLENDER_WORKBENCH" {
-                    0
-                } else {
-                    samples.into()
-                },
-                0,
-            );
+            let pixels = denoise::preview(eng, &engine, || {
+                eng.render_result_pixels(
+                    Some(&engine),
+                    None,
+                    width as i32,
+                    height as i32,
+                    if engine == "BLENDER_WORKBENCH" {
+                        0
+                    } else {
+                        samples.into()
+                    },
+                    0,
+                )
+                .map_err(render_err)
+            });
             if let Some(old) = previous {
                 eng.rna_set_str(aa, &old).map_err(map_err)?;
             }
-            pixels.map_err(render_err)
+            pixels
         })?;
         png = ba_imaging::encode_png_rgba8(
             res.width as u32,
@@ -5737,7 +5743,9 @@ mod tests {
         let mut img = RgbaImage::filled(7, 5, [0, 0, 0, 255]);
         img.set_pixel(3, 2, [255, 128, 0, 255]);
         let path = dir.join("test.png");
-        let (bytes, _) = img.write_png(&path, ba_imaging::PngChannels::Rgb).unwrap();
+        let (bytes, _) = img
+            .write_png(&path, ba_imaging::PngChannels::Rgb, true)
+            .unwrap();
         let png = std::fs::read(&path).unwrap();
         assert_eq!(bytes, png.len() as u64);
         assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
@@ -5754,7 +5762,8 @@ mod tests {
         let mut img = RgbaImage::filled(3, 2, [10, 20, 30, 128]);
         img.set_pixel(1, 1, [200, 100, 50, 255]);
         let path = dir.join("rgba.png");
-        img.write_png(&path, ba_imaging::PngChannels::Rgba).unwrap();
+        img.write_png(&path, ba_imaging::PngChannels::Rgba, true)
+            .unwrap();
         let stats = ba_imaging::compute_image_stats(&path).unwrap();
         assert_eq!((stats.width, stats.height), (3, 2));
         let _ = std::fs::remove_dir_all(&dir);

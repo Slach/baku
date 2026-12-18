@@ -86,6 +86,15 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
             json!({"frame_start": 1, "frame_end": 1, "width": 32, "height": 18, "samples": 2,
                    "out_dir": seq.to_string_lossy()}),
         );
+        // Odd source dimensions exercise Blender's rounding. This must
+        // work for BW too, without switching the scene through TARGA.
+        let scaled = dir.join(format!("scaled-{mode}.png"));
+        call(
+            "render.frame",
+            json!({"frame":1,"width":65,"height":37,"percentage":50,"samples":2,"attach":"none","path":scaled}),
+        );
+        let scaled = decoded(&scaled);
+        assert_eq!((scaled.width(), scaled.height()), (32, 18));
         let frame = std::fs::read_dir(&seq)
             .unwrap()
             .flatten()
@@ -93,6 +102,8 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
             .find(|p| p.extension().is_some_and(|x| x == "png"))
             .expect("render.sequence wrote a PNG");
         let (a, b) = (decoded(&still), decoded(&frame));
+        assert_eq!(scaled.color(), a.color());
+        assert_eq!(scaled.as_bytes(), a.as_bytes(), "scaled {mode}");
         let channels = match mode {
             "RGBA" => 4,
             "BW" => 1,
