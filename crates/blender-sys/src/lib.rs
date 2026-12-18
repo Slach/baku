@@ -1299,6 +1299,38 @@ impl BlenderEngine {
         samples: i32,
         simplify_subdiv: i32,
     ) -> Result<(Vec<u8>, BaRenderResult)> {
+        self.render_scaled_pixels(
+            engine,
+            frame,
+            [width, height, 100],
+            samples,
+            simplify_subdiv,
+        )
+    }
+
+    /// Forward the percentage separately: pre-scaling the dimensions would
+    /// change the camera framing and how Blender rounds cropped borders.
+    pub fn render_scaled_pixels(
+        &self,
+        engine: Option<&str>,
+        frame: Option<i32>,
+        [width, height, percentage]: [i32; 3],
+        samples: i32,
+        simplify_subdiv: i32,
+    ) -> Result<(Vec<u8>, BaRenderResult)> {
+        // The shim stores the RGBA byte count in a uint32_t.
+        if width > 0 && height > 0 && percentage > 0 {
+            let scaled = |x| (i64::from(x) * i64::from(percentage) / 100).max(1);
+            if scaled(width)
+                .checked_mul(scaled(height))
+                .is_none_or(|area| area > i64::from(u32::MAX) / 4)
+            {
+                return Err(ShimError {
+                    code: BA_ERR_INVALID_ARG,
+                    message: "Render exceeds the RGBA readback limit".into(),
+                });
+            }
+        }
         let c_eng = match engine {
             Some(e) => Some(cstr(e)?),
             None => None,
@@ -1310,7 +1342,7 @@ impl BlenderEngine {
             use_frame: if frame.is_some() { 1 } else { 0 },
             width,
             height,
-            percentage: 100,
+            percentage,
             samples,
             simplify_subdiv,
             png_compression: 0,
