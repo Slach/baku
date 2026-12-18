@@ -68,6 +68,13 @@ impl Override {
     }
 
     fn restore(&mut self) -> Result<(), CommandError> {
+        if self.installed.is_empty() {
+            return Ok(());
+        }
+        // RenderSettingsGuard replaces the scene's Cycles IDProperty group.
+        // Re-resolve handles through their parent before touching that copy,
+        // even when the last preview setting was explicit (no setter epoch bump).
+        rna::sync(true);
         // Try every key even on failure. Drop retries any failed removals.
         let mut result = Ok(());
         self.installed
@@ -228,6 +235,9 @@ mod tests {
 
         let eng = BlenderEngine::init_default(true).unwrap();
         eng.file_reset(64, 64, 1, 24).unwrap();
+        eng.op_call_json("OBJECT_OT_camera_add", r#"{"location":[0,0,6]}"#, None)
+            .unwrap();
+        eng.rna_set_any_json("scene.camera", r#""Camera""#).unwrap();
         super::super::activate_cycles_device(&eng, "AUTO").unwrap();
         eng.rna_set_str("scene.render.engine", "CYCLES").unwrap();
         eng.rna_set_str("scene.cycles.device", "GPU").unwrap();
@@ -280,6 +290,20 @@ mod tests {
             [("HIGH".into(), true), ("ACCURATE".into(), false)]
         );
         rna::idprop_remove(cycles.0, quality).unwrap();
+        // The native draw replaces the original group. Reading an explicit
+        // prefilter is the final operation before drawing; it doesn't write.
+        cycles.set_str(prefilter, "ACCURATE").unwrap();
+        preview(&eng, "CYCLES", || {
+            eng.render_result_pixels(Some("CYCLES"), None, 64, 64, 2, 0)
+                .map_err(super::super::render_err)
+        })
+        .unwrap();
+        assert_eq!(state(), (false, false));
+        assert_eq!(
+            settings(),
+            [("HIGH".into(), false), ("ACCURATE".into(), true)]
+        );
+        rna::idprop_remove(cycles.0, prefilter).unwrap();
         let previous = fallbacks();
 
         let mut attempts = Vec::new();

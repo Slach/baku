@@ -1461,10 +1461,10 @@ function __proto(t) {
     }
     else if (len < 0) { get = function () { return __dvec(this.__h, i); }; }
     else { get = function () { return __rna.get(this.__h, i); }; }
-    // A render-level change across zero can leave the old evaluated subdivision
+    // Crossing level zero or disabling a modifier can leave the old evaluated
     // mesh in a persistent Cycles session. Tag the owning object, not just its
     // modifier. The RNA call also fences scalar-only renderer mirror replay.
-    if (info.name === "SubsurfModifier" && d[0] === "render_levels") {
+    if ((d[0] === "render_levels" || d[0] === "show_render") && info.name.endsWith("Modifier")) {
       Object.defineProperty(p, d[0], { configurable: true, get, set(v) {
         __rna.set(this.__h, i, __unwrap(v));
         this.id_data.update_tag();

@@ -1318,18 +1318,22 @@ impl BlenderEngine {
         samples: i32,
         simplify_subdiv: i32,
     ) -> Result<(Vec<u8>, BaRenderResult)> {
-        // The shim stores the RGBA byte count in a uint32_t.
-        if width > 0 && height > 0 && percentage > 0 {
-            let scaled = |x| (i64::from(x) * i64::from(percentage) / 100).max(1);
-            if scaled(width)
-                .checked_mul(scaled(height))
-                .is_none_or(|area| area > i64::from(u32::MAX) / 4)
-            {
-                return Err(ShimError {
-                    code: BA_ERR_INVALID_ARG,
-                    message: "Render exceeds the RGBA readback limit".into(),
-                });
-            }
+        // Neither dimension nor scale may implicitly inherit scene values:
+        // the shim multiplies them in signed int and allocates a u32 byte count.
+        let scaled = |x: i32| x.checked_mul(percentage).map(|v| (v / 100).max(1) as u32);
+        if width <= 0
+            || height <= 0
+            || !(1..=i32::from(i16::MAX)).contains(&percentage)
+            || scaled(width)
+                .zip(scaled(height))
+                .and_then(|(w, h)| w.checked_mul(h))
+                .and_then(|area| area.checked_mul(4))
+                .is_none()
+        {
+            return Err(ShimError {
+                code: BA_ERR_INVALID_ARG,
+                message: "Invalid dimensions or scale for RGBA readback".into(),
+            });
         }
         let c_eng = match engine {
             Some(e) => Some(cstr(e)?),

@@ -35,6 +35,7 @@ enum Edit {
     Visibility,
     Frame,
     Modifier,
+    Toggle,
     Rollback,
 }
 
@@ -61,6 +62,9 @@ fn check_history(history: Vec<Edit>) {
                                    else{await bpy.ops.mesh.primitive_cube_add({size:.5,location:[-1,0,0]});C.object.name='Extra';}"
                 }
                 Edit::Visibility => "const o=D.objects.get('Body');o.hide_render=!o.hide_render",
+                Edit::Toggle => {
+                    "const m=D.objects.get('Body').modifiers.get('Round');m.show_render=!m.show_render"
+                }
                 Edit::Modifier => {
                     "const m=D.objects.get('Body').modifiers.get('Round');m.render_levels=1-m.render_levels"
                 }
@@ -118,7 +122,7 @@ fn check_history(history: Vec<Edit>) {
 fn scaled_stills_match_cold_native_frames() {
     use Edit::*;
     let edits = vec![
-        Camera, Light, Material, Geometry, Visibility, Frame, Modifier, Rollback,
+        Camera, Light, Material, Geometry, Visibility, Frame, Modifier, Toggle, Rollback,
     ];
     property(
         r#gen::vec(r#gen::constant_from(edits), 2..=8),
@@ -131,6 +135,7 @@ fn scaled_stills_match_cold_native_frames() {
     )
     // Shrunk counterexample: Cycles retained the rounded silhouette at level zero.
     .example(vec![Camera, Modifier])
+    .example(vec![Camera, Toggle, Toggle])
     .example(vec![
         Camera, Geometry, Material, Visibility, Geometry, Modifier, Frame, Rollback,
     ])

@@ -49,6 +49,20 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
         return;
     }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    // The scaled pixel API must reject implicit scene values and integer
+    // overflow before starting a render or allocating an undersized raster.
+    for size in [
+        [0, 0, 0],
+        [65536, 16385, 0],
+        [65536, 16385, 100],
+        [i32::MAX, 4, 100],
+    ] {
+        let error = eng
+            .render_scaled_pixels(None, None, size, 1, -1)
+            .err()
+            .unwrap();
+        assert_eq!(error.code, blender_sys::BA_ERR_INVALID_ARG);
+    }
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-render-colour-mode");
